@@ -1,0 +1,43 @@
+# Gradle / Android build outputs
+.gradle/
+.gradle-dist/
+.gradle-home/
+.kotlin/
+.idea/
+build/
+app/build/
+dist/
+*.iml
+*.apk
+*.aab
+
+# Local machine & secrets (NEVER commit!)
+local.properties
+local.secrets.properties
+*.secrets.properties
+keystore.properties
+signing/
+*.keystore
+*.jks
+*.p12
+*.pfx
+*.pem
+*.key
+.env
+.env.*
+!.env.example
+
+# OS & logs
+.DS_Store
+Thumbs.db
+*.log
+
+# Python / mock-server local runtime artifacts
+__pycache__/
+*.pyc
+.pytest_cache/
+mock-server/.pytest_cache/
+.venv/
+mock-server/.venv/
+mock-server/fixtures/*.mp4
+mock-server/fixtures/*.png

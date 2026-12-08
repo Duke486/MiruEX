@@ -1,0 +1,489 @@
+package com.spatialmedia.spatial
+
+import com.meta.spatial.core.Entity
+import com.meta.spatial.core.Query
+import com.meta.spatial.core.SystemBase
+import com.meta.spatial.runtime.ButtonBits
+import com.meta.spatial.toolkit.AvatarAttachment
+import com.meta.spatial.toolkit.Controller
+import com.meta.spatial.toolkit.Transform
+import com.spatialmedia.domain.MicroScrubState
+import com.spatialmedia.player.ThumbstickPlaybackAction
+import com.spatialmedia.player.ThumbstickPlaybackController
+import java.util.Locale
+import kotlin.math.abs
+import kotlin.math.asin
+import kotlin.math.atan2
+
+/**
+ * Meta Quest 手柄空间交互系统（严格基于 Meta Spatial SDK 0.15.0 字节码实证 API）。
+ *
+ * 完整交互映射（播放中无论播控栏是否开启均可靠响应）：
+ * - **左右手独立防漂移**：通过 `AvatarAttachment.type`（`left_controller`/`left_hand` vs `right_controller`/`right_hand`）
+ *   自动登记左右手实体 ID 至 `ControllerDriftFilter`，所有播放态摇杆快进、调音与侧键调距均先经过按手隔离的防漂移过滤；
+ * - **侧扳机（`ButtonSqueezeL / ButtonSqueezeR` 按住拖拽）**：
+ *   播放中按住任一手柄侧扳机即可在空间中上下左右 360° 球面环绕移动银幕（含躺姿拉至头顶仰看），
+ *   以 90Hz 原生渲染帧率直驱空间实体；按住侧扳机同时上下推摇杆可实时拉远/拉近银幕距离。
+ * - **B 键（`ButtonB`）**：全局分层返回（关抽屉 → 隐藏播控 → 退出播放 / 关弹窗 → 关设置 → 退详情 / 退子目录）。
+ * - **A 键（`ButtonA`）**：播放中随时一键切换播放/暂停（播控面板已配置 `PanelInputOptions` 仅由扳机点击，绝不双触发）。
+ * - **X 键（`ButtonX`）**：播放中随时一键显隐播控栏。
+ * - **食指扳机（`ButtonTriggerL / ButtonTriggerR`）**：
+ *   - 射线悬停播控或抽屉面板时：由 SDK 原生点击按钮；
+ *   - 未悬停播控或抽屉面板时：点击画面/空白处一键显隐播控栏。
+ * - **4XVR 风格摇杆快进/微进度预览 + 粘性轴锁防串轴调音（`ThumbstickPlaybackController`）**：
+ *   - 左右短拨（`< 240ms`）：瞬移 `±15 秒`；
+ *   - 左右长按（`>= 240ms`）：进入 4XVR 微进度悬浮预览，平滑加速推演目标时间、松手瞬间单次精准跳转；
+ *   - 上下长按（`>= 110ms` 纯垂直确认）：1% 级精细音量调节（0%–100%），水平/垂直严格轴锁 + 160ms 正交冷却零串轴。
+ * - **悬停保活**：任一指针悬停在可见播控/抽屉面板上时节流刷新隐藏倒计时。
+ */
+class CinemaInputSystem(
+    private val isPlayerActive: () -> Boolean,
+    private val isHudVisible: () -> Boolean,
+    private val isPointerHoveringHud: (controllerEntityId: Long) -> Boolean,
+    private val isPointerHoveringDrawer: (controllerEntityId: Long) -> Boolean,
+    private val isPointerHoveringHorizontalDrawer: (controllerEntityId: Long) -> Boolean,
+    private val isAnyPointerHoveringHudOrDrawer: () -> Boolean,
+    private val getCurrentScreenOrbit: () -> Pair<Float, Float>,
+    private val getPlaybackClock: () -> Pair<Long, Long>,
+    private val onScreenOrbitStart: () -> Unit,
+    private val onScreenOrbitFrame: (yawDeg: Float, pitchDeg: Float) -> Unit,
+    private val onScreenOrbitEnd: (yawDeg: Float, pitchDeg: Float) -> Unit,
+    private val onGripDistanceStep: (deltaMeters: Float) -> Unit,
+    private val onVolumeStep: (deltaPercent: Int) -> Unit,
+    private val onBackPressed: () -> Unit,
+    private val onPlayPause: () -> Unit,
+    private val onToggleHud: () -> Unit,
+    private val onSeekStep: (deltaMs: Long) -> Unit,
+    private val onMicroScrubUpdate: (MicroScrubState) -> Unit,
+    private val onMicroScrubCommit: (targetPositionMs: Long) -> Unit,
+    private val onMicroScrubCancel: () -> Unit,
+    private val onHudHoverKeepAlive: () -> Unit
+) : SystemBase() {
+
+    private val controllerQuery = Query.where { has(Controller.id) }
+    private val localControllers = ArrayList<Entity>(4)
+    private val handCache = HashMap<Long, Boolean>(4)
+
+    private val thumbstickController = ThumbstickPlaybackController()
+    private var wasPlaying: Boolean = false
+    private var lastHoverPingMs: Long = 0L
+    private var lastGripDistanceTimeMs: Long = 0L
+
+    // 侧扳机环绕拖拽银幕状态（90Hz 渲染循环内零分配计算）
+    private var draggingControllerId: Long? = null
+    private var dragStartAimYawDeg: Float = 0f
+    private var dragStartAimPitchDeg: Float = 0f
+    private var dragStartScreenYawDeg: Float = 0f
+    private var dragStartScreenPitchDeg: Float = 0f
+    private var lastDragScreenYawDeg: Float = 0f
+    private var lastDragScreenPitchDeg: Float = 0f
+
+    override fun execute() {
+        localControllers.clear()
+        for (entity in controllerQuery.eval()) {
+            if (entity.isLocal()) {
+                localControllers.add(entity)
+            }
+        }
+        val controllerCount = localControllers.size
+        val now = System.currentTimeMillis()
+        val playing = isPlayerActive()
+        val hudVisible = isHudVisible()
+
+        // 仅对尚未缓存的手柄实体解析并登记左右手映射（零每帧 AvatarAttachment JNI 重复查询）
+        for (i in 0 until controllerCount) {
+            val entity = localControllers[i]
+            if (!handCache.containsKey(entity.id)) {
+                val ctrl = entity.tryGetComponent<Controller>() ?: continue
+                resolveAndRegisterIsLeftHand(entity, ctrl)
+            }
+        }
+
+        // 播放状态切换边界：入场重置防漂移守卫（拦截卡死漂移摇杆），退场清理拖拽与微进度状态
+        if (playing && !wasPlaying) {
+            ControllerDriftFilter.resetPlaybackGuards(checkStuckOnEntry = true)
+            resetThumbstickAndCancelScrub()
+        } else if (!playing && wasPlaying) {
+            ControllerDriftFilter.resetPlaybackGuards(checkStuckOnEntry = false)
+            if (draggingControllerId != null) {
+                draggingControllerId = null
+            }
+            resetThumbstickAndCancelScrub()
+        }
+        wasPlaying = playing
+
+        if (!playing) {
+            if (draggingControllerId != null) {
+                draggingControllerId = null
+            }
+            resetThumbstickAndCancelScrub()
+        }
+
+        // 1. 优先处理正在进行的侧扳机银幕环绕拖拽（拖拽期间上下摇杆调距、不调音量、不快进）
+        val activeDragId = draggingControllerId
+        if (playing && activeDragId != null) {
+            resetThumbstickAndCancelScrub()
+            var dragEntity: Entity? = null
+            for (i in 0 until controllerCount) {
+                val candidate = localControllers[i]
+                if (candidate.id == activeDragId) {
+                    dragEntity = candidate
+                    break
+                }
+            }
+            val dragCtrl = dragEntity?.tryGetComponent<Controller>()
+            val stillHolding = dragCtrl != null &&
+                dragCtrl.isActive &&
+                dragCtrl.isDown(GRIP_BITS)
+
+            if (stillHolding) {
+                val pose = dragEntity!!.tryGetComponent<Transform>()?.transform
+                if (pose != null) {
+                    val aim = pose.forward()
+                    val (currAimYaw, currAimPitch) = directionToYawPitchDeg(aim.x, aim.y, aim.z)
+                    val deltaYaw = normalizeDeltaAngleDeg(currAimYaw - dragStartAimYawDeg)
+                    val deltaPitch = currAimPitch - dragStartAimPitchDeg
+
+                    val nextYaw = normalizeAngleDeg(dragStartScreenYawDeg + deltaYaw)
+                        .coerceIn(MIN_ORBIT_YAW_DEG, MAX_ORBIT_YAW_DEG)
+                    val nextPitch = (dragStartScreenPitchDeg + deltaPitch)
+                        .coerceIn(MIN_ORBIT_PITCH_DEG, MAX_ORBIT_PITCH_DEG)
+
+                    lastDragScreenYawDeg = nextYaw
+                    lastDragScreenPitchDeg = nextPitch
+                    onScreenOrbitFrame(nextYaw, nextPitch)
+                }
+
+                // 按住侧扳机时配合过滤后的摇杆上下可实时拉远/拉近银幕距离（支持轻推模拟轴与数字回退）
+                val dragIsLeft = resolveAndRegisterIsLeftHand(dragEntity, dragCtrl!!)
+                val filteredDragMask = resolveEffectiveThumbMask(dragCtrl, dragIsLeft, dragEntity.id, now)
+                if (now - lastGripDistanceTimeMs >= GRIP_DISTANCE_THROTTLE_MS) {
+                    val up = (filteredDragMask and ControllerDriftFilter.DIR_UP) != 0
+                    val down = (filteredDragMask and ControllerDriftFilter.DIR_DOWN) != 0
+                    when {
+                        up && !down -> {
+                            lastGripDistanceTimeMs = now
+                            onGripDistanceStep(+GRIP_DISTANCE_STEP_M)
+                        }
+                        down && !up -> {
+                            lastGripDistanceTimeMs = now
+                            onGripDistanceStep(-GRIP_DISTANCE_STEP_M)
+                        }
+                    }
+                }
+                return
+            } else {
+                draggingControllerId = null
+                onScreenOrbitEnd(lastDragScreenYawDeg, lastDragScreenPitchDeg)
+            }
+        }
+
+        var combinedHorizDir = 0
+        var combinedVertDir = 0
+        var anyControllerHasActiveStick = false
+        var allowHorizCombined = true
+        var allowVertCombined = true
+
+        for (i in 0 until controllerCount) {
+            val entity = localControllers[i]
+            val controller = entity.tryGetComponent<Controller>() ?: continue
+            if (!controller.isActive) continue
+
+            val pointerId = entity.id
+            val isLeftHand = resolveAndRegisterIsLeftHand(entity, controller)
+            val hoveringHud = playing && hudVisible && isPointerHoveringHud(pointerId)
+            val hoveringDrawer = playing && isPointerHoveringDrawer(pointerId)
+            val hoveringAnyPlayerPanel = hoveringHud || hoveringDrawer
+
+            // 2. 侧扳机按下瞬间：开启空间环绕移动银幕
+            if (playing && controller.isPressed(GRIP_BITS)) {
+                val pose = entity.tryGetComponent<Transform>()?.transform
+                if (pose != null) {
+                    val aim = pose.forward()
+                    val (aimYaw, aimPitch) = directionToYawPitchDeg(aim.x, aim.y, aim.z)
+                    val (screenYaw, screenPitch) = getCurrentScreenOrbit()
+                    draggingControllerId = entity.id
+                    dragStartAimYawDeg = aimYaw
+                    dragStartAimPitchDeg = aimPitch
+                    dragStartScreenYawDeg = screenYaw
+                    dragStartScreenPitchDeg = screenPitch
+                    lastDragScreenYawDeg = screenYaw
+                    lastDragScreenPitchDeg = screenPitch
+                    resetThumbstickAndCancelScrub()
+                    onScreenOrbitStart()
+                    return
+                }
+            }
+
+            // 3. B 键：全局分层返回（PanelInputListener 不消费 ButtonB，安全无冲突）
+            if (controller.isPressed(ButtonBits.ButtonB)) {
+                resetThumbstickAndCancelScrub()
+                onBackPressed()
+                return
+            }
+
+            if (!playing) continue
+
+            // 4. 播放态下按钮无论播控栏是否开启均即时生效（HUD 面板已限定仅 Trigger 点击，A/X 绝不冲突！）
+            if (controller.isPressed(ButtonBits.ButtonA)) {
+                onPlayPause()
+                return
+            }
+
+            if (controller.isPressed(ButtonBits.ButtonX)) {
+                onToggleHud()
+                return
+            }
+
+            // 食指扳机键：悬停播控或抽屉面板时交给 SDK 原生点击控件；未悬停面板时一键显隐播控栏
+            if (!hoveringAnyPlayerPanel &&
+                controller.isPressed(ButtonBits.ButtonTriggerR or ButtonBits.ButtonTriggerL)
+            ) {
+                onToggleHud()
+                return
+            }
+
+            // 5. 采集连续模拟摇杆（轻推即生效，无需顶死极限）并按左右手独立应用防漂移过滤，无模拟样本时无缝回退数字方向位
+            if (!controller.isDown(GRIP_BITS)) {
+                val filteredMask = resolveEffectiveThumbMask(controller, isLeftHand, pointerId, now)
+
+                val left = (filteredMask and ControllerDriftFilter.DIR_LEFT) != 0
+                val right = (filteredMask and ControllerDriftFilter.DIR_RIGHT) != 0
+                val up = (filteredMask and ControllerDriftFilter.DIR_UP) != 0
+                val down = (filteredMask and ControllerDriftFilter.DIR_DOWN) != 0
+
+                val handH = when {
+                    right && !left -> 1
+                    left && !right -> -1
+                    else -> 0
+                }
+                val handV = when {
+                    up && !down -> 1
+                    down && !up -> -1
+                    else -> 0
+                }
+
+                val hoveringHorizontalDrawer = hoveringDrawer && isPointerHoveringHorizontalDrawer(pointerId)
+                // 悬停横向队列抽屉时让出左右摇杆；悬停任意可滚动抽屉时让出上下摇杆（且上下滚动抽屉时一并屏蔽同手斜偏左右）
+                val effectiveH = when {
+                    hoveringHorizontalDrawer -> 0
+                    hoveringDrawer && handV != 0 -> 0
+                    else -> handH
+                }
+                val effectiveV = if (hoveringDrawer) 0 else handV
+
+                if (handH != 0 && hoveringHorizontalDrawer) {
+                    allowHorizCombined = false
+                }
+                if (handV != 0 && hoveringDrawer) {
+                    allowVertCombined = false
+                }
+
+                if (effectiveH != 0 || effectiveV != 0) {
+                    anyControllerHasActiveStick = true
+                    if (effectiveH != 0) combinedHorizDir = effectiveH
+                    if (effectiveV != 0) combinedVertDir = effectiveV
+                }
+            }
+        }
+
+        // 6. 驱动 4XVR 风格摇杆状态机（±15s 短拨 / 长按微进度悬浮预览 / 1% 精细音量 + 粘性轴锁防串轴）
+        if (playing) {
+            val (posMs, durMs) = getPlaybackClock()
+            val action = thumbstickController.tick(
+                horizDir = if (anyControllerHasActiveStick) combinedHorizDir else 0,
+                vertDir = if (anyControllerHasActiveStick) combinedVertDir else 0,
+                nowMs = now,
+                currentPositionMs = posMs,
+                durationMs = durMs,
+                allowHorizontal = allowHorizCombined,
+                allowVertical = allowVertCombined
+            )
+            when (action) {
+                ThumbstickPlaybackAction.None -> Unit
+                is ThumbstickPlaybackAction.QuickSeek -> onSeekStep(action.deltaMs)
+                is ThumbstickPlaybackAction.MicroScrubPreview -> onMicroScrubUpdate(action.state)
+                is ThumbstickPlaybackAction.MicroScrubCommit -> onMicroScrubCommit(action.targetPositionMs)
+                ThumbstickPlaybackAction.MicroScrubCancel -> onMicroScrubCancel()
+                is ThumbstickPlaybackAction.VolumeStep -> onVolumeStep(action.deltaPercent)
+            }
+        }
+
+        // 任一手柄或手势射线悬停在可见播控/抽屉面板上时节流刷新保活计时
+        if (playing && isAnyPointerHoveringHudOrDrawer() && now - lastHoverPingMs >= HOVER_KEEP_ALIVE_PING_MS) {
+            lastHoverPingMs = now
+            onHudHoverKeepAlive()
+        }
+    }
+
+    private fun resetThumbstickAndCancelScrub() {
+        if (thumbstickController.reset()) {
+            onMicroScrubCancel()
+        }
+    }
+
+    private fun resolveAndRegisterIsLeftHand(entity: Entity, controller: Controller): Boolean? {
+        val entityId = entity.id
+        handCache[entityId]?.let { return it }
+
+        val attachmentType = entity.tryGetComponent<AvatarAttachment>()
+            ?.type
+            ?.trim()
+            ?.lowercase(Locale.US)
+        val fromAttachment = when {
+            attachmentType == null -> null
+            attachmentType == "left_controller" ||
+                attachmentType == "left_hand" ||
+                attachmentType.contains("left") -> true
+            attachmentType == "right_controller" ||
+                attachmentType == "right_hand" ||
+                attachmentType.contains("right") -> false
+            else -> null
+        }
+        if (fromAttachment != null) {
+            handCache[entityId] = fromAttachment
+            ControllerDriftFilter.registerHandEntity(entityId, fromAttachment)
+            return fromAttachment
+        }
+
+        ControllerDriftFilter.isLeftHandDevice(entityId.toInt())?.let { known ->
+            handCache[entityId] = known
+            return known
+        }
+
+        return when {
+            controller.isDown(LEFT_ONLY_BITS) -> {
+                handCache[entityId] = true
+                ControllerDriftFilter.registerHandEntity(entityId, true)
+                true
+            }
+            controller.isDown(RIGHT_ONLY_BITS) -> {
+                handCache[entityId] = false
+                ControllerDriftFilter.registerHandEntity(entityId, false)
+                false
+            }
+            else -> null
+        }
+    }
+
+    /**
+     * 优先解析 `onPointerEvent` 捕获的连续模拟摇杆向量（垂直调音仅需 ~22% 轻推即响应，彻底摆脱
+     * Quest 数字方向位需推至 ~80% 极限的沉重手感），并施加严格主轴扇区隔离（防串轴）与左右手独立防漂移死区；
+     * 若当前射线未指向任意面板（无近期模拟样本），则自动回退至数字 `ButtonBits` 方向位。
+     */
+    private fun resolveEffectiveThumbMask(
+        controller: Controller,
+        isLeftHand: Boolean?,
+        pointerId: Long,
+        nowMs: Long
+    ): Int {
+        val digitalRaw = readRawThumbMask(controller)
+        val deadzonePercent = if (isLeftHand != null) {
+            ControllerDriftFilter.deadzonePercentForHand(isLeftHand)
+        } else {
+            0
+        }
+        if (deadzonePercent >= 100) return 0
+
+        val analog = ControllerDriftFilter.readFreshAnalogStick(pointerId, nowMs)
+        if (analog != null) {
+            val dz = deadzonePercent / 100f
+            val ax = analog.x
+            val ay = analog.y
+            val absX = abs(ax)
+            val absY = abs(ay)
+            val vertThreshold = maxOf(ANALOG_VOLUME_THRESHOLD, dz + 0.04f).coerceAtMost(0.92f)
+            val horizThreshold = maxOf(ANALOG_SEEK_THRESHOLD, dz + 0.05f).coerceAtMost(0.92f)
+
+            var analogMask = 0
+            // 严格主轴锥角隔离（|主轴| >= |副轴| * 1.35f），轻推调音灵敏的同时绝不误触左右快进
+            if (absY >= vertThreshold && absY >= absX * ANALOG_CARDINAL_DOMINANCE) {
+                analogMask = if (ay > 0f) ControllerDriftFilter.DIR_UP else ControllerDriftFilter.DIR_DOWN
+            } else if (absX >= horizThreshold && absX >= absY * ANALOG_CARDINAL_DOMINANCE) {
+                analogMask = if (ax > 0f) ControllerDriftFilter.DIR_RIGHT else ControllerDriftFilter.DIR_LEFT
+            }
+
+            if (analogMask != 0) {
+                // 模拟量已通过精确死区裁决，直接透传（零额外确认延迟）
+                return analogMask
+            }
+            // 若模拟量仍在中心死区内，而数字位意外触发，则优先尊重精确模拟量（拦截漂移毛刺）；
+            // 仅当模拟量为零且数字位有效时（例如部分系统版本仅发数字位）才交给数字回退。
+            if (analog.magnitude > 0.01f) {
+                return 0
+            }
+        }
+
+        return if (isLeftHand != null) {
+            ControllerDriftFilter.filterPlaybackStickMask(isLeftHand, pointerId, digitalRaw, nowMs)
+        } else {
+            digitalRaw
+        }
+    }
+
+    private fun readRawThumbMask(controller: Controller): Int {
+        var mask = 0
+        if (controller.isDown(THUMB_LEFT_BITS)) mask = mask or ControllerDriftFilter.DIR_LEFT
+        if (controller.isDown(THUMB_RIGHT_BITS)) mask = mask or ControllerDriftFilter.DIR_RIGHT
+        if (controller.isDown(THUMB_UP_BITS)) mask = mask or ControllerDriftFilter.DIR_UP
+        if (controller.isDown(THUMB_DOWN_BITS)) mask = mask or ControllerDriftFilter.DIR_DOWN
+        return mask
+    }
+
+    private fun directionToYawPitchDeg(x: Float, y: Float, z: Float): Pair<Float, Float> {
+        val len = kotlin.math.sqrt((x * x + y * y + z * z).toDouble()).toFloat()
+        if (len < 1e-4f) return 0f to 0f
+        val nx = x / len
+        val ny = (y / len).coerceIn(-0.995f, 0.995f)
+        val nz = z / len
+        val yawDeg = Math.toDegrees(atan2(nx.toDouble(), nz.toDouble())).toFloat()
+        val pitchDeg = Math.toDegrees(asin(ny.toDouble())).toFloat()
+        return yawDeg to pitchDeg
+    }
+
+    private fun normalizeDeltaAngleDeg(delta: Float): Float {
+        var d = delta % 360f
+        if (d > 180f) d -= 360f
+        if (d < -180f) d += 360f
+        return d
+    }
+
+    private fun normalizeAngleDeg(angle: Float): Float = normalizeDeltaAngleDeg(angle)
+
+    companion object {
+        private val GRIP_BITS = ButtonBits.ButtonSqueezeL or ButtonBits.ButtonSqueezeR
+        private val THUMB_UP_BITS = ButtonBits.ButtonThumbLU or ButtonBits.ButtonThumbRU
+        private val THUMB_DOWN_BITS = ButtonBits.ButtonThumbLD or ButtonBits.ButtonThumbRD
+        private val THUMB_LEFT_BITS = ButtonBits.ButtonThumbLL or ButtonBits.ButtonThumbRL
+        private val THUMB_RIGHT_BITS = ButtonBits.ButtonThumbLR or ButtonBits.ButtonThumbRR
+
+        private val LEFT_ONLY_BITS = ButtonBits.ButtonSqueezeL or
+            ButtonBits.ButtonTriggerL or
+            ButtonBits.ButtonThumbLU or
+            ButtonBits.ButtonThumbLD or
+            ButtonBits.ButtonThumbLL or
+            ButtonBits.ButtonThumbLR or
+            ButtonBits.ButtonX
+
+        private val RIGHT_ONLY_BITS = ButtonBits.ButtonSqueezeR or
+            ButtonBits.ButtonTriggerR or
+            ButtonBits.ButtonThumbRU or
+            ButtonBits.ButtonThumbRD or
+            ButtonBits.ButtonThumbRL or
+            ButtonBits.ButtonThumbRR or
+            ButtonBits.ButtonA or
+            ButtonBits.ButtonB
+
+        private const val MIN_ORBIT_YAW_DEG = -155f
+        private const val MAX_ORBIT_YAW_DEG = 155f
+        private const val MIN_ORBIT_PITCH_DEG = -55f
+        private const val MAX_ORBIT_PITCH_DEG = 78f
+
+        private const val HOVER_KEEP_ALIVE_PING_MS = 400L
+        private const val GRIP_DISTANCE_THROTTLE_MS = 120L
+        private const val GRIP_DISTANCE_STEP_M = 0.12f
+        private const val ANALOG_VOLUME_THRESHOLD = 0.22f
+        private const val ANALOG_SEEK_THRESHOLD = 0.30f
+        private const val ANALOG_CARDINAL_DOMINANCE = 1.35f
+    }
+}

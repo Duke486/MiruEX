@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <item name="panel_nav_rail" type="id" />
+    <item name="panel_main_browser" type="id" />
+    <item name="panel_player_hud" type="id" />
+    <item name="panel_player_drawer" type="id" />
+    <item name="panel_subtitles" type="id" />
+    <item name="panel_video_quad" type="id" />
+    <item name="panel_video_cylinder" type="id" />
+    <item name="panel_video_vr180" type="id" />
+    <item name="panel_video_vr360" type="id" />
+</resources>

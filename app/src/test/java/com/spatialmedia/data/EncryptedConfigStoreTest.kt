@@ -1,0 +1,137 @@
+package com.spatialmedia.data.security
+
+import com.spatialmedia.domain.AppSecretsConfig
+import com.spatialmedia.domain.ServerConfig
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.util.Base64
+import javax.crypto.KeyGenerator
+
+class EncryptedConfigStoreTest {
+
+    private class InMemoryKeyValueStorage : KeyValueStorage {
+        private val map = linkedMapOf<String, String>()
+        override fun getString(key: String): String? = map[key]
+        override fun putString(key: String, value: String) {
+            map[key] = value
+        }
+    }
+
+    @Test
+    fun `loadConfig returns empty defaults when storage is empty or corrupted`() {
+        val storage = InMemoryKeyValueStorage()
+        val store = EncryptedConfigStore(storage)
+
+        val empty = store.loadConfig()
+        assertTrue(empty.servers.isEmpty())
+        assertNull(empty.activeServerId)
+        assertEquals("", empty.tmdbApiKey)
+
+        storage.putString(EncryptedConfigStore.CONFIG_STORAGE_KEY, "{not-valid-json")
+        val recovered = store.loadConfig()
+        assertTrue(recovered.servers.isEmpty())
+        assertNull(recovered.activeServerId)
+    }
+
+    @Test
+    fun `saveConfig and loadConfig preserve servers and optional secrets`() {
+        val storage = InMemoryKeyValueStorage()
+        val store = EncryptedConfigStore(storage)
+
+        val config = AppSecretsConfig(
+            servers = listOf(
+                ServerConfig(
+                    id = "srv-1",
+                    name = "Home Emby",
+                    baseUrl = "https://home.emby.local:8920",
+                    username = "demo_user",
+                    password = "s3cr3t-password",
+                    accessToken = "tok-abc",
+                    userId = "user-42",
+                    customUserAgent = "CustomPlayer/2.0",
+                    customHeaders = mapOf("X-Custom" to "val1")
+                )
+            ),
+            activeServerId = "srv-1",
+            tmdbApiKey = "tmdb-secret-key",
+            aiBaseUrl = "https://api.example.ai/v1",
+            aiModel = "gpt-4o-mini",
+            aiApiKey = "sk-test-ai-key",
+            defaultUserAgent = "CustomPlayer/2.0"
+        )
+
+        store.saveConfig(config)
+        val loaded = store.loadConfig()
+
+        assertEquals(config, loaded)
+    }
+
+    @Test
+    fun `upsertServer setActiveServer and removeServer manage active selection cleanly`() {
+        val store = EncryptedConfigStore(InMemoryKeyValueStorage())
+
+        val srv1 = ServerConfig(
+            id = "srv-1",
+            name = "Primary",
+            baseUrl = "https://one.example.com:8096",
+            username = "alice"
+        )
+        val srv2 = ServerConfig(
+            id = "srv-2",
+            name = "Backup",
+            baseUrl = "https://two.example.com:8096",
+            username = "bob"
+        )
+
+        val afterFirst = store.upsertServer(srv1)
+        assertEquals(1, afterFirst.servers.size)
+        assertEquals("srv-1", afterFirst.activeServerId)
+
+        val afterSecond = store.upsertServer(srv2)
+        assertEquals(2, afterSecond.servers.size)
+        assertEquals("srv-1", afterSecond.activeServerId)
+
+        // Update existing server in place
+        val updatedSrv1 = srv1.copy(name = "Primary Updated", accessToken = "new-token")
+        val afterUpdate = store.upsertServer(updatedSrv1)
+        assertEquals(2, afterUpdate.servers.size)
+        assertEquals("Primary Updated", afterUpdate.servers.first { it.id == "srv-1" }.name)
+        assertEquals("new-token", afterUpdate.servers.first { it.id == "srv-1" }.accessToken)
+
+        // Switch active server
+        val afterSwitch = store.setActiveServer("srv-2")
+        assertEquals("srv-2", afterSwitch.activeServerId)
+
+        // Remove active server -> falls back to remaining server
+        val afterRemoveActive = store.removeServer("srv-2")
+        assertEquals(1, afterRemoveActive.servers.size)
+        assertEquals("srv-1", afterRemoveActive.activeServerId)
+
+        // Remove last server -> activeServerId becomes null
+        val afterRemoveLast = store.removeServer("srv-1")
+        assertTrue(afterRemoveLast.servers.isEmpty())
+        assertNull(afterRemoveLast.activeServerId)
+    }
+
+    @Test
+    fun `aes gcm cipher encrypts with random 12-byte IV and roundtrips UTF-8 secrets`() {
+        val keyGen = KeyGenerator.getInstance("AES").apply { init(256) }
+        val secretKey = keyGen.generateKey()
+        val plaintext = """{"password":"p@ssw0rd-中文","token":"abc123"}"""
+
+        val cipher1 = AndroidKeystoreCipher.encryptWithKey(plaintext, secretKey)
+        val cipher2 = AndroidKeystoreCipher.encryptWithKey(plaintext, secretKey)
+
+        // Random IV ensures distinct ciphertexts for identical plaintext
+        assertNotEquals(cipher1, cipher2)
+
+        val decodedBytes = Base64.getDecoder().decode(cipher1)
+        assertTrue(decodedBytes.size > AndroidKeystoreCipher.IV_LENGTH_BYTES + 16)
+
+        assertEquals(plaintext, AndroidKeystoreCipher.decryptWithKey(cipher1, secretKey))
+        assertEquals(plaintext, AndroidKeystoreCipher.decryptWithKey(cipher2, secretKey))
+    }
+}

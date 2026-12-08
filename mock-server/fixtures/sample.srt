@@ -1,0 +1,9 @@
+1
+00:00:00,200 --> 00:00:01,900
+Welcome to MediaLib-VR Spatial Cinema
+欢迎来到 MediaLib-VR 空间影院
+
+2
+00:00:02,050 --> 00:00:03,850
+Zero-Leak Mock Sandbox — Subtitle Sync OK
+零泄露本地沙盒 — 双语字幕同步正常

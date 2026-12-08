@@ -1,0 +1,198 @@
+package com.spatialmedia.player
+
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Test
+import java.nio.charset.Charset
+import java.nio.charset.StandardCharsets
+
+class AssAndVolumeTest {
+
+    // -------------------------------------------------------------------------
+    // 1. 1% 级混合音量映射 & 手柄摇杆缓慢精细节拍器
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `PlaybackVolumeMapper maps every integer percent 0 to 100 accurately onto 15-step Android STREAM_MUSIC`() {
+        val maxSteps = 15
+
+        val mute = PlaybackVolumeMapper.mapPercentToSteps(0, maxSteps)
+        assertEquals(0, mute.clampedPercent)
+        assertEquals(0, mute.systemStep)
+        assertEquals(0f, mute.playerGain, 1e-5f)
+
+        for (pct in 1..100) {
+            val mapping = PlaybackVolumeMapper.mapPercentToSteps(pct, maxSteps)
+            assertEquals(pct, mapping.clampedPercent)
+            assertTrue("systemStep must be within 1..$maxSteps for $pct%", mapping.systemStep in 1..maxSteps)
+            assertTrue("playerGain must be within (0, 1] for $pct%", mapping.playerGain > 0f && mapping.playerGain <= 1.0001f)
+            val effectiveRatio = (mapping.systemStep.toFloat() / maxSteps.toFloat()) * mapping.playerGain
+            assertEquals(
+                "Effective gain for $pct% must equal ${pct / 100f}",
+                pct / 100f,
+                effectiveRatio,
+                1e-4f
+            )
+        }
+
+        // 边界值钳位
+        assertEquals(0, PlaybackVolumeMapper.mapPercentToSteps(-10, maxSteps).clampedPercent)
+        assertEquals(100, PlaybackVolumeMapper.mapPercentToSteps(150, maxSteps).clampedPercent)
+        assertEquals(15, PlaybackVolumeMapper.mapPercentToSteps(150, maxSteps).systemStep)
+        assertEquals(1f, PlaybackVolumeMapper.mapPercentToSteps(150, maxSteps).playerGain, 1e-5f)
+
+        // 系统音量双向换算
+        assertEquals(67, PlaybackVolumeMapper.percentFromSystemStep(10, 15))
+        assertEquals(10, PlaybackVolumeMapper.systemStepForRestore(67, 15))
+    }
+
+    @Test
+    fun `ThumbstickVolumeRepeater nudges immediately by 1 percent then ramps gently while held`() {
+        val repeater = ThumbstickVolumeRepeater(
+            initialRepeatDelayMs = 220L,
+            slowIntervalMs = 75L,
+            steadyIntervalMs = 42L,
+            rampThresholdMs = 950L
+        )
+
+        // 首次上推立即响应 +1%
+        assertEquals(1, repeater.tick(direction = 1, nowMs = 1_000L))
+        // 220ms 防连跳窗口内保持 0
+        assertEquals(0, repeater.tick(direction = 1, nowMs = 1_100L))
+        assertEquals(0, repeater.tick(direction = 1, nowMs = 1_210L))
+        // 超过 220ms 进入缓慢精细段（每 75ms 一步）
+        assertEquals(1, repeater.tick(direction = 1, nowMs = 1_220L))
+        assertEquals(0, repeater.tick(direction = 1, nowMs = 1_260L))
+        assertEquals(1, repeater.tick(direction = 1, nowMs = 1_295L))
+        // 持续按住超过 950ms 进入平稳匀速段（每 42ms 一步）
+        assertEquals(1, repeater.tick(direction = 1, nowMs = 1_960L))
+        assertEquals(0, repeater.tick(direction = 1, nowMs = 1_990L))
+        assertEquals(1, repeater.tick(direction = 1, nowMs = 2_002L))
+
+        // 反向立即切 -1% 并重置节奏
+        assertEquals(-1, repeater.tick(direction = -1, nowMs = 2_020L))
+        assertEquals(0, repeater.tick(direction = -1, nowMs = 2_100L))
+        // 松手归零
+        assertEquals(0, repeater.tick(direction = 0, nowMs = 2_200L))
+        // 再次轻点重新立即响应
+        assertEquals(-1, repeater.tick(direction = -1, nowMs = 2_250L))
+    }
+
+    // -------------------------------------------------------------------------
+    // 2. ASS / SSA 字符集探测与全功能样式/坐标/绘图过滤解析
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `AssTextDecoder handles UTF-8 BOM, UTF-16 LE, and GB18030 Chinese ASS subtitles cleanly`() {
+        val sample = "你好，空间影院 ASS 字幕！"
+
+        val utf8Bom = byteArrayOf(0xEF.toByte(), 0xBB.toByte(), 0xBF.toByte()) + sample.toByteArray(StandardCharsets.UTF_8)
+        assertEquals(sample, AssTextDecoder.decode(utf8Bom))
+
+        val utf16Le = byteArrayOf(0xFF.toByte(), 0xFE.toByte()) + sample.toByteArray(StandardCharsets.UTF_16LE)
+        assertEquals(sample, AssTextDecoder.decode(utf16Le))
+
+        val gb18030 = sample.toByteArray(Charset.forName("GB18030"))
+        assertEquals(sample, AssTextDecoder.decode(gb18030))
+    }
+
+    @Test
+    fun `AssSubtitleDocumentParser parses styles, inline colors, alignment, pos, linebreaks, and strips vector drawings`() {
+        val assScript = """
+            [Script Info]
+            Title: Spatial Test
+            PlayResX: 1920
+            PlayResY: 1080
+
+            [V4+ Styles]
+            Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+            Style: Default,Arial,58,&H00FFFFFF,&H000000FF,&H00000000,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,20,20,20,1
+            Style: TopNote,Arial,44,&H0000FFFF,&H000000FF,&H00000000,&H40000000,-1,0,0,0,100,100,0,0,3,1,0,8,20,20,20,1
+
+            [Events]
+            Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+            Dialogue: 0,0:00:01.00,0:00:04.50,Default,,0,0,0,,普通对话\N{\b1\i1\c&H00FF00&}绿色粗斜体{\r}回到默认
+            Dialogue: 1,0:00:02.00,0:00:05.00,TopNote,,0,0,0,,{\pos(960,180)}顶部屏幕注记\h空格
+            Dialogue: 0,0:00:03.00,0:00:06.00,Default,,0,0,0,,{\p1}m 0 0 l 1920 0 1920 1080 0 1080{\p0}
+            Dialogue: 0,0:00:06.00,0:00:09.00,Default,,0,0,0,,{\an7\u1\s1\fs84}左上大字
+        """.trimIndent()
+
+        val parser = AssSubtitleDocumentParser()
+        val events = parser.parseText(assScript)
+
+        // 第 3 条纯 \p1 矢量绘图事件必须被完全过滤，最终应剩 3 条有效文本事件
+        assertEquals(3, events.size)
+
+        // 事件 1：多段内联样式 + \N 换行 + \r 复原
+        val ev1 = events[0]
+        assertEquals(1_000_000L, ev1.startTimeUs)
+        assertEquals(4_500_000L, ev1.endTimeUs)
+        assertEquals(2, ev1.cue.alignment)
+        assertNull(ev1.cue.posXFraction)
+        assertEquals("普通对话\n绿色粗斜体回到默认", ev1.cue.plainText)
+        assertEquals(3, ev1.cue.spans.size)
+
+        val greenSpan = ev1.cue.spans[1]
+        assertEquals("绿色粗斜体", greenSpan.text)
+        assertTrue(greenSpan.bold)
+        assertTrue(greenSpan.italic)
+        assertEquals(0xFF00FF00.toInt(), greenSpan.primaryColorArgb)
+
+        val resetSpan = ev1.cue.spans[2]
+        assertEquals("回到默认", resetSpan.text)
+        assertFalse(resetSpan.bold)
+        assertFalse(resetSpan.italic)
+        assertEquals(0xFFFFFFFF.toInt(), resetSpan.primaryColorArgb)
+
+        // 事件 2：TopNote 样式（黄色 &H0000FFFF -> ARGB 0xFFFFFF00）、BorderStyle=3 底盒、精确 \pos(960,180) 与 \h 不间断空格
+        val ev2 = events[1]
+        assertEquals(8, ev2.cue.alignment)
+        assertEquals(1, ev2.cue.layer)
+        assertNotNull(ev2.cue.posXFraction)
+        assertNotNull(ev2.cue.posYFraction)
+        assertEquals(0.5f, ev2.cue.posXFraction!!, 0.005f)
+        assertEquals(180f / 1080f, ev2.cue.posYFraction!!, 0.005f)
+        assertNotNull("BorderStyle=3 应生成背景盒颜色", ev2.cue.boxBackgroundArgb)
+        assertEquals(0xFFFFFF00.toInt(), ev2.cue.spans.first().primaryColorArgb)
+        assertTrue(ev2.cue.spans.first().bold)
+        assertEquals("顶部屏幕注记\u00A0空格", ev2.cue.plainText)
+
+        // 事件 3：\an7 + \u1 + \s1 + \fs84 放大字号
+        val ev3 = events[2]
+        assertEquals(7, ev3.cue.alignment)
+        assertTrue(ev3.cue.spans.first().underline)
+        assertTrue(ev3.cue.spans.first().strikethrough)
+        assertTrue(ev3.cue.spans.first().fontScale > 1.2f)
+    }
+
+    @Test
+    fun `AssSubtitleDocumentParser supports Matroska embedded S_TEXT_ASS initializationData packets`() {
+        val formatBytes = "Format: Start, End, ReadOrder, Layer, Style, Name, MarginL, MarginR, MarginV, Effect, Text"
+            .toByteArray(StandardCharsets.UTF_8)
+        val headerBytes = """
+            [Script Info]
+            PlayResX: 1280
+            PlayResY: 720
+            [V4+ Styles]
+            Format: Name, Fontname, Fontsize, PrimaryColour, Bold, Alignment
+            Style: OP,Arial,40,&H00FF8800,1,8
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+
+        val parser = AssSubtitleDocumentParser(listOf(formatBytes, headerBytes))
+        val packet = "Dialogue: 0:00:00:00,0:00:03:25,0,0,OP,,0,0,0,,{\\fad(200,200)}片头歌词"
+            .toByteArray(StandardCharsets.UTF_8)
+
+        val events = parser.parseBytes(packet)
+        assertEquals(1, events.size)
+        val ev = events.single()
+        assertEquals(0L, ev.startTimeUs)
+        assertEquals(3_250_000L, ev.endTimeUs)
+        assertEquals(8, ev.cue.alignment)
+        assertEquals("片头歌词", ev.cue.plainText)
+        assertEquals(0xFF0088FF.toInt(), ev.cue.spans.single().primaryColorArgb)
+        assertTrue(ev.cue.spans.single().bold)
+    }
+}
