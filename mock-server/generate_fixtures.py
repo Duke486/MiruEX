@@ -109,6 +109,15 @@ def generate_png_bytes(
     )
 
 
+def _write_synthetic_mp4_stub(path: Path, tag: str, payload_size: int = 16384) -> None:
+    """Write a deterministic ISO-BMFF MP4 stub for headless HTTP/Range tests without ffmpeg."""
+    ftyp = b"\x00\x00\x00\x18ftypisom\x00\x00\x02\x00isommp41"
+    seed = f"MediaLib-VR:{tag}:".encode("utf-8")
+    payload = (seed * ((payload_size // len(seed)) + 1))[:payload_size]
+    mdat = struct.pack(">I4s", 8 + len(payload), b"mdat") + payload
+    path.write_bytes(ftyp + mdat)
+
+
 def _run_ffmpeg(args: list[str]) -> None:
     ffmpeg = shutil.which("ffmpeg")
     if not ffmpeg:
@@ -117,7 +126,11 @@ def _run_ffmpeg(args: list[str]) -> None:
     subprocess.run(cmd, check=True)
 
 
-def generate_video_fixtures(fixtures_dir: Path = FIXTURES_DIR, force: bool = False) -> dict[str, Path]:
+def generate_video_fixtures(
+    fixtures_dir: Path = FIXTURES_DIR,
+    force: bool = False,
+    allow_fallback: bool = False,
+) -> dict[str, Path]:
     """Generate the 3 synthetic MP4 clips and bilingual SRT file into fixtures_dir."""
     fixtures_dir.mkdir(parents=True, exist_ok=True)
 
@@ -128,60 +141,71 @@ def generate_video_fixtures(fixtures_dir: Path = FIXTURES_DIR, force: bool = Fal
         "srt": fixtures_dir / "sample.srt",
     }
 
+    has_ffmpeg = shutil.which("ffmpeg") is not None
+
     # 1. sample_2d_1080p.mp4 (1280x720, 4s, H.264 yuv420p + AAC 440Hz tone, testsrc2)
     if force or not outputs["2d"].exists():
-        _run_ffmpeg([
-            "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=24:duration=4",
-            "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=4",
-            "-c:v", "libx264", "-preset", "faster", "-crf", "28",
-            "-pix_fmt", "yuv420p", "-profile:v", "main",
-            "-c:a", "aac", "-b:a", "96k", "-ac", "2",
-            "-movflags", "+faststart",
-            "-shortest",
-            str(outputs["2d"]),
-        ])
+        if not has_ffmpeg and allow_fallback:
+            _write_synthetic_mp4_stub(outputs["2d"], "2d_1080p")
+        else:
+            _run_ffmpeg([
+                "-f", "lavfi", "-i", "testsrc2=size=1280x720:rate=24:duration=4",
+                "-f", "lavfi", "-i", "sine=frequency=440:sample_rate=48000:duration=4",
+                "-c:v", "libx264", "-preset", "faster", "-crf", "28",
+                "-pix_fmt", "yuv420p", "-profile:v", "main",
+                "-c:a", "aac", "-b:a", "96k", "-ac", "2",
+                "-movflags", "+faststart",
+                "-shortest",
+                str(outputs["2d"]),
+            ])
 
     # 2. sample_3d_sbs.mp4 (1280x720, 4s, left blue / right red split + AAC tone)
     if force or not outputs["3d_sbs"].exists():
-        filter_complex = (
-            "color=c=0x1D4ED8:s=640x720:r=24:d=4,drawgrid=w=80:h=80:t=2:c=white@0.45[left];"
-            "color=c=0xDC2626:s=640x720:r=24:d=4,drawgrid=w=80:h=80:t=2:c=white@0.45[right];"
-            "[left][right]hstack=inputs=2[v]"
-        )
-        _run_ffmpeg([
-            "-filter_complex", filter_complex,
-            "-f", "lavfi", "-i", "sine=frequency=523:sample_rate=48000:duration=4",
-            "-map", "[v]", "-map", "0:a",
-            "-c:v", "libx264", "-preset", "faster", "-crf", "26",
-            "-pix_fmt", "yuv420p", "-profile:v", "main",
-            "-c:a", "aac", "-b:a", "96k", "-ac", "2",
-            "-movflags", "+faststart",
-            "-shortest",
-            str(outputs["3d_sbs"]),
-        ])
+        if not has_ffmpeg and allow_fallback:
+            _write_synthetic_mp4_stub(outputs["3d_sbs"], "3d_sbs")
+        else:
+            filter_complex = (
+                "color=c=0x1D4ED8:s=640x720:r=24:d=4,drawgrid=w=80:h=80:t=2:c=white@0.45[left];"
+                "color=c=0xDC2626:s=640x720:r=24:d=4,drawgrid=w=80:h=80:t=2:c=white@0.45[right];"
+                "[left][right]hstack=inputs=2[v]"
+            )
+            _run_ffmpeg([
+                "-filter_complex", filter_complex,
+                "-f", "lavfi", "-i", "sine=frequency=523:sample_rate=48000:duration=4",
+                "-map", "[v]", "-map", "0:a",
+                "-c:v", "libx264", "-preset", "faster", "-crf", "26",
+                "-pix_fmt", "yuv420p", "-profile:v", "main",
+                "-c:a", "aac", "-b:a", "96k", "-ac", "2",
+                "-movflags", "+faststart",
+                "-shortest",
+                str(outputs["3d_sbs"]),
+            ])
 
     # 3. sample_vr180_sbs.mp4 (1280x640, 4s, side-by-side equirectangular grid pattern + AAC tone)
     if force or not outputs["vr180_sbs"].exists():
-        filter_complex = (
-            "color=c=0x0F766E:s=640x640:r=24:d=4,"
-            "drawgrid=w=64:h=64:t=2:c=0xE2E8F0@0.75,"
-            "drawbox=x=0:y=316:w=640:h=8:color=0xFACC15@0.9:t=fill[left];"
-            "color=c=0x6D28D9:s=640x640:r=24:d=4,"
-            "drawgrid=w=64:h=64:t=2:c=0xE2E8F0@0.75,"
-            "drawbox=x=0:y=316:w=640:h=8:color=0xFACC15@0.9:t=fill[right];"
-            "[left][right]hstack=inputs=2[v]"
-        )
-        _run_ffmpeg([
-            "-filter_complex", filter_complex,
-            "-f", "lavfi", "-i", "sine=frequency=659:sample_rate=48000:duration=4",
-            "-map", "[v]", "-map", "0:a",
-            "-c:v", "libx264", "-preset", "faster", "-crf", "26",
-            "-pix_fmt", "yuv420p", "-profile:v", "main",
-            "-c:a", "aac", "-b:a", "96k", "-ac", "2",
-            "-movflags", "+faststart",
-            "-shortest",
-            str(outputs["vr180_sbs"]),
-        ])
+        if not has_ffmpeg and allow_fallback:
+            _write_synthetic_mp4_stub(outputs["vr180_sbs"], "vr180_sbs")
+        else:
+            filter_complex = (
+                "color=c=0x0F766E:s=640x640:r=24:d=4,"
+                "drawgrid=w=64:h=64:t=2:c=0xE2E8F0@0.75,"
+                "drawbox=x=0:y=316:w=640:h=8:color=0xFACC15@0.9:t=fill[left];"
+                "color=c=0x6D28D9:s=640x640:r=24:d=4,"
+                "drawgrid=w=64:h=64:t=2:c=0xE2E8F0@0.75,"
+                "drawbox=x=0:y=316:w=640:h=8:color=0xFACC15@0.9:t=fill[right];"
+                "[left][right]hstack=inputs=2[v]"
+            )
+            _run_ffmpeg([
+                "-filter_complex", filter_complex,
+                "-f", "lavfi", "-i", "sine=frequency=659:sample_rate=48000:duration=4",
+                "-map", "[v]", "-map", "0:a",
+                "-c:v", "libx264", "-preset", "faster", "-crf", "26",
+                "-pix_fmt", "yuv420p", "-profile:v", "main",
+                "-c:a", "aac", "-b:a", "96k", "-ac", "2",
+                "-movflags", "+faststart",
+                "-shortest",
+                str(outputs["vr180_sbs"]),
+            ])
 
     # 4. sample.srt
     if force or not outputs["srt"].exists():

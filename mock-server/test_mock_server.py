@@ -18,7 +18,7 @@ USER_ID = main.DEFAULT_USER_ID
 
 @pytest.fixture(scope="session", autouse=True)
 def ensure_fixtures() -> None:
-    generate_video_fixtures(FIXTURES_DIR, force=False)
+    generate_video_fixtures(FIXTURES_DIR, force=False, allow_fallback=True)
 
 
 @pytest.fixture(autouse=True)
