@@ -9,6 +9,8 @@ import com.spatialmedia.domain.MediaItem
 import com.spatialmedia.domain.MediaLibrary
 import com.spatialmedia.domain.MediaRepository
 import com.spatialmedia.domain.MediaSortBy
+import com.spatialmedia.domain.MediaSourceInfo
+import com.spatialmedia.domain.MediaStreamInfo
 import com.spatialmedia.domain.MediaType
 import com.spatialmedia.domain.PaginatedItems
 import com.spatialmedia.domain.PlaybackSpec
@@ -177,9 +179,33 @@ class EmbyRepository(
             .filter { !it.isFolder && it.type != MediaType.FOLDER }
     }
 
-    override suspend fun getShuffleItems(libraryId: String, limit: Int): Result<List<MediaItem>> =
+    override suspend fun getGlobalPlayableShuffleItems(
+        mediaTypes: Set<MediaType>,
+        limit: Int
+    ): Result<List<MediaItem>> = safeCall {
+        val includeTypes = buildList {
+            if (MediaType.MOVIE in mediaTypes) add("Movie")
+            if (MediaType.EPISODE in mediaTypes || MediaType.SERIES in mediaTypes) add("Episode")
+            if (MediaType.VIDEO in mediaTypes) add("Video")
+        }.distinct().ifEmpty { listOf("Movie", "Episode", "Video") }.joinToString(",")
+
+        val response = apiClient.getGlobalPlayableShuffleItems(
+            includeItemTypes = includeTypes,
+            limit = limit
+        )
+        response.items
+            .map { it.toDomainMediaItem() }
+            .filter { !it.isFolder && it.type != MediaType.FOLDER && it.type != MediaType.SERIES }
+    }
+
+    override suspend fun getShuffleItems(
+        libraryId: String,
+        limit: Int,
+        folderId: String?
+    ): Result<List<MediaItem>> =
         safeCall {
-            val response = apiClient.getShuffleItems(parentId = libraryId, limit = limit)
+            val targetParentId = folderId?.takeIf { it.isNotBlank() } ?: libraryId
+            val response = apiClient.getShuffleItems(parentId = targetParentId, limit = limit)
             response.items
                 .map { it.toDomainMediaItem() }
                 .filter { !it.isFolder && it.type != MediaType.FOLDER && it.type != MediaType.SERIES }
@@ -187,6 +213,22 @@ class EmbyRepository(
 
     override suspend fun getItemDetail(itemId: String): Result<MediaItem> = safeCall {
         apiClient.getItemDetail(itemId).toDomainMediaItem()
+    }
+
+    override suspend fun getAdditionalParts(itemId: String): Result<List<MediaItem>> = safeCall {
+        apiClient.getAdditionalParts(itemId).items.map { it.toDomainMediaItem() }
+    }
+
+    override suspend fun getItemCollections(itemId: String): Result<List<MediaItem>> = safeCall {
+        apiClient.getItemCollections(itemId).items.map { it.toDomainMediaItem() }
+    }
+
+    override suspend fun getSimilarItems(itemId: String, limit: Int): Result<List<MediaItem>> = safeCall {
+        apiClient.getSimilarItems(itemId, limit = limit).items.map { it.toDomainMediaItem() }
+    }
+
+    override suspend fun getCollectionItems(collectionId: String, limit: Int): Result<List<MediaItem>> = safeCall {
+        apiClient.getCollectionItems(collectionId, limit = limit).items.map { it.toDomainMediaItem() }
     }
 
     override suspend fun getSeasons(seriesId: String): Result<List<Season>> = safeCall {
@@ -534,6 +576,7 @@ class EmbyRepository(
             else -> MediaType.VIDEO
         }
         val domainIsFolder = domainType == MediaType.FOLDER
+        val isBoxSet = normalizedType == "boxset"
         val resolvedBackdropUrl = when {
             backdropTag != null -> apiClient.buildBackdropImageUrl(id, tag = backdropTag)
             !parentBackdropItemId.isNullOrBlank() && parentBackdropTag != null ->
@@ -545,6 +588,47 @@ class EmbyRepository(
             !parentThumbItemId.isNullOrBlank() && !parentThumbImageTag.isNullOrBlank() ->
                 apiClient.buildThumbImageUrl(parentThumbItemId, tag = parentThumbImageTag)
             else -> null
+        }
+        val mappedMediaSources = mediaSources.map { src ->
+            MediaSourceInfo(
+                id = src.id,
+                name = src.name,
+                path = src.path,
+                container = src.container,
+                sizeBytes = src.size,
+                bitrate = src.bitrate,
+                runtimeTicks = src.runTimeTicks,
+                streams = src.mediaStreams.map { st ->
+                    val formattedLevel = st.level?.takeIf { it.isFinite() }?.let { lv ->
+                        if (lv == lv.toLong().toDouble()) lv.toLong().toString() else lv.toString()
+                    }
+                    MediaStreamInfo(
+                        type = st.type,
+                        index = st.index,
+                        displayTitle = st.displayTitle,
+                        title = st.title,
+                        codec = st.codec,
+                        codecTag = st.codecTag,
+                        profile = st.profile,
+                        level = formattedLevel,
+                        width = st.width,
+                        height = st.height,
+                        aspectRatio = st.aspectRatio,
+                        frameRate = st.averageFrameRate?.takeIf { it.isFinite() && it > 0f }
+                            ?: st.realFrameRate?.takeIf { it.isFinite() && it > 0f },
+                        bitRate = st.bitRate,
+                        bitDepth = st.bitDepth,
+                        videoRange = st.videoRange,
+                        colorSpace = st.colorSpace,
+                        language = st.language,
+                        channels = st.channels,
+                        channelLayout = st.channelLayout,
+                        sampleRate = st.sampleRate,
+                        isDefault = st.isDefault,
+                        isExternal = st.isExternal
+                    )
+                }
+            )
         }
         return MediaItem(
             id = id,
@@ -570,7 +654,11 @@ class EmbyRepository(
             seriesName = seriesName,
             seasonNumber = parentIndexNumber,
             episodeNumber = indexNumber,
-            isFolder = domainIsFolder
+            isFolder = domainIsFolder,
+            dateCreated = dateCreated,
+            partCount = (partCount ?: 1).coerceAtLeast(1),
+            mediaSources = mappedMediaSources,
+            isCollection = isBoxSet
         )
     }
 
@@ -751,6 +839,7 @@ class EmbyRepository(
         "ass" -> "ass"
         "ssa" -> "ssa"
         "ttml" -> "ttml"
+        "pgssub", "pgs", "sup", "hdmv_pgs_subtitle" -> "sup"
         else -> "srt"
     }
 
@@ -758,6 +847,7 @@ class EmbyRepository(
         "vtt", "webvtt" -> "text/vtt"
         "ass", "ssa" -> "text/x-ssa"
         "ttml" -> "application/ttml+xml"
+        "pgssub", "pgs", "sup", "hdmv_pgs_subtitle" -> "application/pgs"
         else -> "application/x-subrip"
     }
 
@@ -782,7 +872,11 @@ class EmbyRepository(
             "webvtt",
             "ass",
             "ssa",
-            "ttml"
+            "ttml",
+            "pgssub",
+            "pgs",
+            "sup",
+            "hdmv_pgs_subtitle"
         )
         private val FOLDER_ITEM_TYPES = setOf(
             "folder",

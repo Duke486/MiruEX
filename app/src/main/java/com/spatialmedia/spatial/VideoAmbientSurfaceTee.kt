@@ -10,11 +10,18 @@ import android.opengl.EGLSurface
 import android.opengl.GLES11Ext
 import android.opengl.GLES20
 import android.opengl.GLES30
+import android.os.Build
 import android.os.Handler
 import android.os.HandlerThread
 import android.os.Process
+import android.util.Log
 import android.view.Surface
+import androidx.media3.common.C
+import com.spatialmedia.domain.HdrToneMapMode
 import com.spatialmedia.domain.StereoLayout
+import com.spatialmedia.domain.VideoColorConfig
+import com.spatialmedia.player.DetectedVideoColorInfo
+import com.spatialmedia.player.VideoColorDetector
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.nio.FloatBuffer
@@ -24,31 +31,231 @@ import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicReference
 
 /**
- * 面向 Meta Quest 3（Adreno 740 / GLES 3.0）的超轻量实时视频边缘采色分流器（EGL SurfaceTexture Tee）：
+ * 传入 GLES 3.0 实时视频着色器的解析后色彩管线参数（纯 Kotlin，可直接 JVM 单测）。
+ */
+data class VideoColorRenderParams(
+    val transferMode: Int = TRANSFER_SDR,
+    val isBt2020: Boolean = false,
+    val outputMode: Int = OUTPUT_SDR_SRGB,
+    val hdrPeakNits: Float = VideoColorConfig.DEFAULT_HDR_PEAK_NITS,
+    val exposure: Float = VideoColorConfig.DEFAULT_EXPOSURE,
+    val contrast: Float = VideoColorConfig.DEFAULT_CONTRAST,
+    val saturation: Float = VideoColorConfig.DEFAULT_SATURATION,
+    val gamma: Float = VideoColorConfig.DEFAULT_GAMMA,
+    val bypassColorPipeline: Boolean = true
+) {
+    companion object {
+        const val TRANSFER_SDR = 0
+        const val TRANSFER_PQ = 1
+        const val TRANSFER_HLG = 2
+
+        /** 输出至 8-bit sRGB Rec.709（含完整 HDR→SDR 色调映射） */
+        const val OUTPUT_SDR_SRGB = 0
+        /** 输出至 10-bit BT.2020 ST.2084 PQ 原生 HDR EGL 表面 */
+        const val OUTPUT_NATIVE_PQ = 1
+        /** 输出至 10-bit BT.2020 HLG 原生 HDR EGL 表面 */
+        const val OUTPUT_NATIVE_HLG = 2
+    }
+}
+
+/**
+ * 纯 Kotlin 视频 HDR 色调映射与 GPU 管线启用决策器（可供 `MainActivity`、`VideoAmbientSurfaceTee` 与 JVM 单测共用）。
+ */
+object VideoColorPipelinePolicy {
+
+    /**
+     * 决定主视频 EGL 窗口是否应优先协商 10-bit 原生 HDR 色彩空间（保留 Horizon OS 合成器原生 HDR 表现）。
+     * - 当 `hdrMode == AUTO` 且用户未自定义 `hdrPeakNits` 时，若输入为 PQ / HLG 则优先协商对应 10-bit 原生 HDR 窗口；
+     * - 若用户调整了 `hdrPeakNits` 或强制指定 HDR10/HLG，则使用 8-bit sRGB 窗口配合高精度 GPU 实时映射以完整响应滑块。
+     */
+    fun desiredEglOutputMode(
+        detected: DetectedVideoColorInfo,
+        userConfig: VideoColorConfig
+    ): Int {
+        val cfg = userConfig.clamped()
+        // Quest 3 硬件杜比视界解码器（c2.dolby.decoder.hevc）已按 dolby_vision.cfg 将帧片内映射为 Rec.709 SDR，
+        // 绝不可再套 10-bit BT.2020 PQ EGL 表面，否则会错误拉伸色域与对比度导致局部过饱和
+        if (detected.isHardwareToneMapped) {
+            return VideoColorRenderParams.OUTPUT_SDR_SRGB
+        }
+        if (cfg.hdrMode != HdrToneMapMode.AUTO || cfg.hasCustomHdrPeakNits) {
+            return VideoColorRenderParams.OUTPUT_SDR_SRGB
+        }
+        return when {
+            detected.colorTransfer == C.COLOR_TRANSFER_ST2084 || detected.isDolbyVision ->
+                VideoColorRenderParams.OUTPUT_NATIVE_PQ
+            detected.colorTransfer == C.COLOR_TRANSFER_HLG ->
+                VideoColorRenderParams.OUTPUT_NATIVE_HLG
+            else -> VideoColorRenderParams.OUTPUT_SDR_SRGB
+        }
+    }
+
+    fun resolveRenderParams(
+        detected: DetectedVideoColorInfo,
+        userConfig: VideoColorConfig,
+        activeOutputMode: Int = VideoColorRenderParams.OUTPUT_SDR_SRGB
+    ): VideoColorRenderParams {
+        val cfg = userConfig.clamped()
+        val effectiveTransfer = when (cfg.hdrMode) {
+            HdrToneMapMode.AUTO -> when {
+                detected.isHardwareToneMapped -> VideoColorRenderParams.TRANSFER_SDR
+                detected.colorTransfer == C.COLOR_TRANSFER_ST2084 || detected.isDolbyVision ->
+                    VideoColorRenderParams.TRANSFER_PQ
+                detected.colorTransfer == C.COLOR_TRANSFER_HLG ->
+                    VideoColorRenderParams.TRANSFER_HLG
+                else -> VideoColorRenderParams.TRANSFER_SDR
+            }
+            HdrToneMapMode.FORCE_PQ -> VideoColorRenderParams.TRANSFER_PQ
+            HdrToneMapMode.FORCE_HLG -> VideoColorRenderParams.TRANSFER_HLG
+            HdrToneMapMode.OFF -> VideoColorRenderParams.TRANSFER_SDR
+        }
+
+        val isBt2020 = when (cfg.hdrMode) {
+            HdrToneMapMode.FORCE_PQ, HdrToneMapMode.FORCE_HLG -> true
+            HdrToneMapMode.OFF -> false
+            HdrToneMapMode.AUTO ->
+                !detected.isHardwareToneMapped && (
+                    effectiveTransfer != VideoColorRenderParams.TRANSFER_SDR ||
+                        detected.colorSpace == C.COLOR_SPACE_BT2020
+                    )
+        }
+
+        val effectiveOutputMode = when (activeOutputMode) {
+            VideoColorRenderParams.OUTPUT_NATIVE_PQ ->
+                if (effectiveTransfer == VideoColorRenderParams.TRANSFER_PQ) {
+                    VideoColorRenderParams.OUTPUT_NATIVE_PQ
+                } else {
+                    VideoColorRenderParams.OUTPUT_SDR_SRGB
+                }
+            VideoColorRenderParams.OUTPUT_NATIVE_HLG ->
+                if (effectiveTransfer == VideoColorRenderParams.TRANSFER_HLG) {
+                    VideoColorRenderParams.OUTPUT_NATIVE_HLG
+                } else {
+                    VideoColorRenderParams.OUTPUT_SDR_SRGB
+                }
+            else -> VideoColorRenderParams.OUTPUT_SDR_SRGB
+        }
+
+        val hasGrading = cfg.hasCustomGrading
+        val bypass = when (effectiveOutputMode) {
+            VideoColorRenderParams.OUTPUT_NATIVE_PQ,
+            VideoColorRenderParams.OUTPUT_NATIVE_HLG -> !hasGrading
+            else -> effectiveTransfer == VideoColorRenderParams.TRANSFER_SDR &&
+                !isBt2020 &&
+                !hasGrading
+        }
+
+        return VideoColorRenderParams(
+            transferMode = effectiveTransfer,
+            isBt2020 = isBt2020,
+            outputMode = effectiveOutputMode,
+            hdrPeakNits = cfg.hdrPeakNits,
+            exposure = cfg.exposure,
+            contrast = cfg.contrast,
+            saturation = cfg.saturation,
+            gamma = cfg.gamma,
+            bypassColorPipeline = bypass
+        )
+    }
+
+    /**
+     * 氛围光 16×10 FBO 专用参数：
+     * 无论主屏是否走原生 10-bit HDR 直出，氛围采色 FBO 为 8-bit sRGB，必须始终应用完整的 PQ/HLG → BT.709 sRGB 色调映射，
+     * 彻底避免未映射的 PQ/HLG 像素导致氛围光发灰偏色！
+     */
+    fun resolveAmbientSampleParams(
+        detected: DetectedVideoColorInfo,
+        userConfig: VideoColorConfig
+    ): VideoColorRenderParams {
+        val cfg = userConfig.clamped()
+        val effectiveConfig = when {
+            // 硬件杜比视界解码器已片内映射为 Rec.709 SDR，氛围采色直接复用其 Rec.709 帧，严禁二次 PQ/HLG 过饱和
+            detected.isHardwareToneMapped -> cfg.copy(hdrMode = HdrToneMapMode.AUTO)
+            cfg.hdrMode == HdrToneMapMode.OFF && detected.isHdr -> cfg.copy(hdrMode = HdrToneMapMode.AUTO)
+            else -> cfg
+        }
+        return resolveRenderParams(
+            detected = detected,
+            userConfig = effectiveConfig,
+            activeOutputMode = VideoColorRenderParams.OUTPUT_SDR_SRGB
+        )
+    }
+
+    /**
+     * 判断当前播放是否需要经过 GPU 色彩/氛围分流管线：
+     * - 开启 `VR_AMBIENT` 2D/曲面氛围模式时必须启用以实时采色；
+     * - 2D/曲面播放且由 Quest 硬件杜比视界解码器（`isHardwareToneMapped`）输出时启用 sRGB 零损直通，
+     *   消除厂商解码器可能残留的错误 PQ DataSpace 标签对 OpenXR 合成器的误导；
+     * - 其余透视 / 暗化透视 / VR180 / VR360 下，若用户保持默认 HDR 自动配置，保持 MediaCodec 零拷贝直出原始 OpenXR Surface；
+     * - 一旦用户调整任一 HDR/色彩滑块或强制切换 HDR10/HLG 模式，立即切入 GPU 管线实时响应调校。
+     */
+    fun needsGpuVideoTee(
+        isAmbient2DActive: Boolean,
+        detected: DetectedVideoColorInfo,
+        userConfig: VideoColorConfig,
+        is2DProjection: Boolean = true
+    ): Boolean {
+        if (isAmbient2DActive) return true
+        if (is2DProjection && detected.isHardwareToneMapped) return true
+        val cfg = userConfig.clamped()
+        if (cfg.hasCustomGrading) return true
+        if (cfg.hdrMode == HdrToneMapMode.FORCE_PQ || cfg.hdrMode == HdrToneMapMode.FORCE_HLG) {
+            return true
+        }
+        if (cfg.hdrMode == HdrToneMapMode.AUTO && cfg.hasCustomHdrPeakNits && detected.isHdr && !detected.isHardwareToneMapped) {
+            return true
+        }
+        return false
+    }
+}
+
+/**
+ * 面向 Meta Quest 3（Adreno 740 / GLES 3.0）的双通道 HDR 渲染 + 实时调色 + 边缘采色分流器：
  *
- * - 运行在独立低开销 EGL 后台线程（`VideoAmbientTee`），绝不阻塞 Android 主线程、ExoPlayer 解码线程或 Spatial 90Hz 渲染线程；
- * - 仅在 `VR_AMBIENT` 氛围模式播放 2D / 曲面视频时启用；在透视、暗化透视与 VR180/360 模式下彻底释放，保持零额外开销直通；
- * - Pass 1：每解码帧零拷贝将 `GL_TEXTURE_EXTERNAL_OES` 1:1 渲染直出到 OpenXR `MediaPanel` `Surface`（`eglSwapInterval=0`，全分辨率保真且完整保留 3D SBS/TB 画面）；
- * - Pass 2：按 ~15Hz（每 65ms）将同一硬件 OES 纹理下采样至 `16×10`（160 像素 / 640 字节）离屏 FBO，并通过 **GLES 3.0 双缓冲异步 PBO** 回读，彻底避免 `glReadPixels` 同步 GPU 停顿（总开销 < 0.05ms）；
- * - 3D SBS/TB 视频自动仅采样左眼单视图区域，确保右边缘辉光精确对应画面右边缘。
+ * - 帧级权威检测（API 33+）：每帧 `st.updateTexImage()` 后立即读取 `SurfaceTexture.getDataSpace()`，
+ *   并与 `MediaCodec` 解码输出 / 容器 `ColorInfo` 融合，彻底杜绝无容器头标签的 HDR10/HLG 片源被误当 SDR；
+ * - Pass 1（主视频屏）：
+ *   1. 默认 HDR 自动模式下优先协商 10-bit `RGB10_A2` + `EGL_GL_COLORSPACE_BT2020_PQ_EXT` / `HLG_EXT`，
+ *      开氛围模式后依然直出真 10-bit HDR 给 OpenXR 合成器（零画质回退）；
+ *   2. 若目标表面不支持 10-bit HDR EGL 或用户调整了 HDR 峰值映射 / 强制模式，自动无缝回落 8-bit sRGB +
+ *      高精度 `highp float` ST.2084 PQ / HLG → BT.2020→BT.709 → BT.2390 平滑膝点色调映射（绝不发灰）；
+ * - Pass 2（氛围光 16×10 异步 PBO FBO）：**始终**渲染色调映射后的 Rec.709 sRGB，保证 HDR 视频下氛围光色彩鲜艳准确。
  */
 class VideoAmbientSurfaceTee private constructor(
     val rawOutputSurface: Surface,
     private val workerThread: HandlerThread,
     private val workerHandler: Handler,
     private val stereoLayoutRef: AtomicReference<StereoLayout>,
-    private val onSampledRgbaFrame: (rgbaBottomUp: ByteArray, width: Int, height: Int) -> Unit
+    private val engineColorRef: AtomicReference<DetectedVideoColorInfo>,
+    private val userConfigRef: AtomicReference<VideoColorConfig>,
+    private val ambientSamplingEnabled: AtomicBoolean,
+    private val onSampledRgbaFrame: (rgbaBottomUp: ByteArray, width: Int, height: Int) -> Unit,
+    private val onFrameDataSpaceDetected: ((DetectedVideoColorInfo) -> Unit)?,
+    private val onFatalGlError: (() -> Unit)?
 ) {
     @Volatile
     var inputSurface: Surface? = null
         private set
 
     private val released = AtomicBoolean(false)
+    private val fatalErrorNotified = AtomicBoolean(false)
+    @Volatile
+    private var hasLatchedFrame: Boolean = false
+    @Volatile
+    private var frameDetectedColor: DetectedVideoColorInfo? = null
+    private var lastRawDataSpace: Int = 0
 
     private var eglDisplay: EGLDisplay = EGL14.EGL_NO_DISPLAY
+    private var eglInitialized: Boolean = false
     private var eglContext: EGLContext = EGL14.EGL_NO_CONTEXT
     private var eglWindowSurface: EGLSurface = EGL14.EGL_NO_SURFACE
     private var eglConfig: EGLConfig? = null
+
+    private var supportsPqColorspace: Boolean = false
+    private var supportsHlgColorspace: Boolean = false
+    private var nativeHdrWindowBlocked: Boolean = false
+    private var eglReconfigureLocked: Boolean = false
+    private var activeEglOutputMode: Int = VideoColorRenderParams.OUTPUT_SDR_SRGB
 
     private var programId: Int = 0
     private var aPosLoc: Int = -1
@@ -56,6 +263,12 @@ class VideoAmbientSurfaceTee private constructor(
     private var uTexMatrixLoc: Int = -1
     private var uUvCropLoc: Int = -1
     private var uTexLoc: Int = -1
+    private var uTransferModeLoc: Int = -1
+    private var uIsBt2020Loc: Int = -1
+    private var uOutputModeLoc: Int = -1
+    private var uHdrParamsLoc: Int = -1
+    private var uGammaLoc: Int = -1
+    private var uBypassColorLoc: Int = -1
 
     private var oesTexId: Int = 0
     private var surfaceTexture: SurfaceTexture? = null
@@ -65,11 +278,13 @@ class VideoAmbientSurfaceTee private constructor(
     private val pboIds = IntArray(2)
     private var pboWriteSlot: Int = 0
     private var pboPrimed: Boolean = false
+    @Volatile
     private var lastSampleNs: Long = 0L
 
     private val stMatrix = FloatArray(16)
     private val queryBuf = IntArray(1)
     private val rgbaScratch = ByteArray(SAMPLE_BYTES)
+    private val redrawPending = AtomicBoolean(false)
 
     private val quadVertices: FloatBuffer = ByteBuffer
         .allocateDirect(QUAD_VERTEX_DATA.size * 4)
@@ -84,6 +299,58 @@ class VideoAmbientSurfaceTee private constructor(
         stereoLayoutRef.set(layout)
     }
 
+    fun setAmbientSamplingEnabled(enabled: Boolean) {
+        val prev = ambientSamplingEnabled.getAndSet(enabled)
+        if (!prev && enabled && hasLatchedFrame && !released.get()) {
+            lastSampleNs = 0L
+            scheduleRedrawCurrentFrame()
+        }
+    }
+
+    /**
+     * 同投影换片/切集复用现有 Tee 时立即清理上一片的帧级 DataSpace、锁存状态与采样节流，
+     * 防止上一部 HDR 影片的残留色彩信息污染新播 SDR 影片。
+     */
+    fun resetForNewMedia(initialDetectedColor: DetectedVideoColorInfo) {
+        engineColorRef.set(initialDetectedColor)
+        frameDetectedColor = null
+        hasLatchedFrame = false
+        lastSampleNs = 0L
+        if (released.get()) return
+        workerHandler.post {
+            if (released.get()) return@post
+            frameDetectedColor = null
+            lastRawDataSpace = 0
+            hasLatchedFrame = false
+            lastSampleNs = 0L
+            pboPrimed = false
+            pboWriteSlot = 0
+        }
+    }
+
+    fun updateColorInputs(
+        detectedColor: DetectedVideoColorInfo,
+        userConfig: VideoColorConfig
+    ) {
+        val prevColor = engineColorRef.getAndSet(detectedColor)
+        val clampedCfg = userConfig.clamped()
+        val prevCfg = userConfigRef.getAndSet(clampedCfg)
+        if ((prevColor != detectedColor || prevCfg != clampedCfg) && hasLatchedFrame && !released.get()) {
+            lastSampleNs = 0L
+            scheduleRedrawCurrentFrame()
+        }
+    }
+
+    private fun scheduleRedrawCurrentFrame() {
+        if (!redrawPending.compareAndSet(false, true)) return
+        workerHandler.post {
+            redrawPending.set(false)
+            if (!released.get() && hasLatchedFrame) {
+                renderCurrentTexToOutput(forceAmbientSample = ambientSamplingEnabled.get())
+            }
+        }
+    }
+
     /**
      * 同步安全释放 EGL WindowSurface 与工作线程：
      * 必须先于 ExoPlayer 重新绑定原始 OpenXR `Surface` 调用，确保底层 `ANativeWindow` 生产者干净解绑。
@@ -93,7 +360,7 @@ class VideoAmbientSurfaceTee private constructor(
         val latch = CountDownLatch(1)
         val posted = workerHandler.post {
             try {
-                teardownGlLocked()
+                teardownGlLocked(releaseSurfaceTexture = true)
             } finally {
                 latch.countDown()
             }
@@ -104,15 +371,188 @@ class VideoAmbientSurfaceTee private constructor(
         runCatching { workerThread.quitSafely() }
     }
 
+    private fun currentEffectiveDetectedColor(): DetectedVideoColorInfo =
+        VideoColorDetector.merge(engineColorRef.get(), frameDetectedColor)
+
+    private fun resolveDesiredEglOutputMode(effectiveColor: DetectedVideoColorInfo): Int {
+        if (nativeHdrWindowBlocked) return VideoColorRenderParams.OUTPUT_SDR_SRGB
+        val desired = VideoColorPipelinePolicy.desiredEglOutputMode(effectiveColor, userConfigRef.get())
+        return when (desired) {
+            VideoColorRenderParams.OUTPUT_NATIVE_PQ ->
+                if (supportsPqColorspace) VideoColorRenderParams.OUTPUT_NATIVE_PQ else VideoColorRenderParams.OUTPUT_SDR_SRGB
+            VideoColorRenderParams.OUTPUT_NATIVE_HLG ->
+                if (supportsHlgColorspace) VideoColorRenderParams.OUTPUT_NATIVE_HLG else VideoColorRenderParams.OUTPUT_SDR_SRGB
+            else -> VideoColorRenderParams.OUTPUT_SDR_SRGB
+        }
+    }
+
     private fun initOnWorkerThread(): Boolean {
-        if (!rawOutputSurface.isValid) return false
+        if (!rawOutputSurface.isValid) {
+            Log.w(TAG, "initOnWorkerThread aborted: rawOutputSurface is invalid")
+            return false
+        }
         return runCatching {
             eglDisplay = EGL14.eglGetDisplay(EGL14.EGL_DEFAULT_DISPLAY)
-            if (eglDisplay === EGL14.EGL_NO_DISPLAY) return false
+            if (eglDisplay === EGL14.EGL_NO_DISPLAY) {
+                Log.e(TAG, "eglGetDisplay failed: ${eglErrHex()}")
+                return false
+            }
             val versions = IntArray(2)
-            if (!EGL14.eglInitialize(eglDisplay, versions, 0, versions, 1)) return false
+            if (!EGL14.eglInitialize(eglDisplay, versions, 0, versions, 1)) {
+                Log.e(TAG, "eglInitialize failed: ${eglErrHex()}")
+                return false
+            }
+            eglInitialized = true
 
-            val configAttribs = intArrayOf(
+            val extensions = EGL14.eglQueryString(eglDisplay, EGL14.EGL_EXTENSIONS).orEmpty()
+            supportsPqColorspace = extensions.contains("EGL_EXT_gl_colorspace_bt2020_pq")
+            supportsHlgColorspace = extensions.contains("EGL_EXT_gl_colorspace_bt2020_hlg")
+
+            val initialDesired = resolveDesiredEglOutputMode(currentEffectiveDetectedColor())
+            if (!buildGlPipelineLocked(initialDesired)) {
+                return false
+            }
+
+            val st = SurfaceTexture(oesTexId).apply {
+                setDefaultBufferSize(1920, 1080)
+                setOnFrameAvailableListener({ onVideoFrameAvailable() }, workerHandler)
+            }
+            surfaceTexture = st
+            inputSurface = Surface(st)
+            Log.i(
+                TAG,
+                "VideoAmbientSurfaceTee ready (ambient=${ambientSamplingEnabled.get()}, " +
+                    "eglOutputMode=$activeEglOutputMode, pqExt=$supportsPqColorspace, hlgExt=$supportsHlgColorspace)"
+            )
+            true
+        }.getOrElse { err ->
+            Log.e(TAG, "initOnWorkerThread exception", err)
+            teardownGlLocked(releaseSurfaceTexture = true)
+            false
+        }
+    }
+
+    /**
+     * 在已有 `eglDisplay` 上按目标输出色彩模式（10-bit PQ/HLG 或 8-bit SDR）创建 Context/WindowSurface/Program/FBO/PBO。
+     * 若 10-bit HDR 窗口不被 OpenXR Surface 接受，自动置位 `nativeHdrWindowBlocked = true` 并无缝回退 8-bit SDR + GPU 色调映射。
+     */
+    private fun buildGlPipelineLocked(requestedEglMode: Int): Boolean {
+        var targetMode = requestedEglMode
+        if (targetMode != VideoColorRenderParams.OUTPUT_SDR_SRGB) {
+            if (!tryCreateContextAndWindowLocked(targetMode)) {
+                Log.w(
+                    TAG,
+                    "Native 10-bit HDR EGL window (mode=$targetMode) unavailable on OpenXR surface; " +
+                        "falling back to 8-bit sRGB + GPU HDR->SDR tone mapping"
+                )
+                nativeHdrWindowBlocked = true
+                targetMode = VideoColorRenderParams.OUTPUT_SDR_SRGB
+                destroyContextAndWindowLocked()
+            }
+        }
+        if (targetMode == VideoColorRenderParams.OUTPUT_SDR_SRGB) {
+            if (!tryCreateContextAndWindowLocked(VideoColorRenderParams.OUTPUT_SDR_SRGB)) {
+                return false
+            }
+        }
+        EGL14.eglSwapInterval(eglDisplay, 0)
+
+        programId = createProgram(VERTEX_SHADER, FRAGMENT_SHADER)
+        if (programId == 0) {
+            Log.e(TAG, "Shader program creation failed")
+            return false
+        }
+        aPosLoc = GLES20.glGetAttribLocation(programId, "aPos")
+        aUvLoc = GLES20.glGetAttribLocation(programId, "aUv")
+        uTexMatrixLoc = GLES20.glGetUniformLocation(programId, "uTexMatrix")
+        uUvCropLoc = GLES20.glGetUniformLocation(programId, "uUvCrop")
+        uTexLoc = GLES20.glGetUniformLocation(programId, "uTex")
+        uTransferModeLoc = GLES20.glGetUniformLocation(programId, "uTransferMode")
+        uIsBt2020Loc = GLES20.glGetUniformLocation(programId, "uIsBt2020")
+        uOutputModeLoc = GLES20.glGetUniformLocation(programId, "uOutputMode")
+        uHdrParamsLoc = GLES20.glGetUniformLocation(programId, "uHdrParams")
+        uGammaLoc = GLES20.glGetUniformLocation(programId, "uGamma")
+        uBypassColorLoc = GLES20.glGetUniformLocation(programId, "uBypassColor")
+
+        val texOut = IntArray(1)
+        GLES20.glGenTextures(1, texOut, 0)
+        oesTexId = texOut[0]
+        GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+
+        // 16×10 8-bit sRGB 氛围光下采样 FBO
+        GLES20.glGenTextures(1, texOut, 0)
+        fboTexId = texOut[0]
+        GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, fboTexId)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
+        GLES20.glTexImage2D(
+            GLES20.GL_TEXTURE_2D,
+            0,
+            GLES20.GL_RGBA,
+            SAMPLE_WIDTH,
+            SAMPLE_HEIGHT,
+            0,
+            GLES20.GL_RGBA,
+            GLES20.GL_UNSIGNED_BYTE,
+            null
+        )
+
+        val fboOut = IntArray(1)
+        GLES20.glGenFramebuffers(1, fboOut, 0)
+        fboId = fboOut[0]
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboId)
+        GLES20.glFramebufferTexture2D(
+            GLES20.GL_FRAMEBUFFER,
+            GLES20.GL_COLOR_ATTACHMENT0,
+            GLES20.GL_TEXTURE_2D,
+            fboTexId,
+            0
+        )
+        val fboStatus = GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER)
+        if (fboStatus != GLES20.GL_FRAMEBUFFER_COMPLETE) {
+            Log.e(TAG, "FBO incomplete: 0x${Integer.toHexString(fboStatus)}")
+            return false
+        }
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+
+        GLES30.glGenBuffers(2, pboIds, 0)
+        for (i in 0..1) {
+            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, pboIds[i])
+            GLES30.glBufferData(GLES30.GL_PIXEL_PACK_BUFFER, SAMPLE_BYTES, null, GLES30.GL_STREAM_READ)
+        }
+        GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
+        pboWriteSlot = 0
+        pboPrimed = false
+        GLES20.glDisable(GLES20.GL_DEPTH_TEST)
+        GLES20.glDisable(GLES20.GL_BLEND)
+        GLES20.glDisable(GLES20.GL_CULL_FACE)
+        activeEglOutputMode = targetMode
+        return true
+    }
+
+    private fun tryCreateContextAndWindowLocked(eglMode: Int): Boolean {
+        val isHdr10Bit = eglMode == VideoColorRenderParams.OUTPUT_NATIVE_PQ ||
+            eglMode == VideoColorRenderParams.OUTPUT_NATIVE_HLG
+        val configAttribs = if (isHdr10Bit) {
+            intArrayOf(
+                EGL14.EGL_RED_SIZE, 10,
+                EGL14.EGL_GREEN_SIZE, 10,
+                EGL14.EGL_BLUE_SIZE, 10,
+                EGL14.EGL_ALPHA_SIZE, 2,
+                EGL14.EGL_DEPTH_SIZE, 0,
+                EGL14.EGL_STENCIL_SIZE, 0,
+                EGL14.EGL_RENDERABLE_TYPE, EGLExt.EGL_OPENGL_ES3_BIT_KHR,
+                EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
+                EGL14.EGL_NONE
+            )
+        } else {
+            intArrayOf(
                 EGL14.EGL_RED_SIZE, 8,
                 EGL14.EGL_GREEN_SIZE, 8,
                 EGL14.EGL_BLUE_SIZE, 8,
@@ -123,138 +563,119 @@ class VideoAmbientSurfaceTee private constructor(
                 EGL14.EGL_SURFACE_TYPE, EGL14.EGL_WINDOW_BIT,
                 EGL14.EGL_NONE
             )
-            val configs = arrayOfNulls<EGLConfig>(1)
-            val numConfigs = IntArray(1)
-            if (!EGL14.eglChooseConfig(eglDisplay, configAttribs, 0, configs, 0, 1, numConfigs, 0) ||
-                numConfigs[0] <= 0 || configs[0] == null
-            ) {
-                return false
-            }
-            eglConfig = configs[0]
+        }
 
-            val contextAttribs = intArrayOf(
-                EGL14.EGL_CONTEXT_CLIENT_VERSION, 3,
-                EGL14.EGL_NONE
-            )
-            eglContext = EGL14.eglCreateContext(
-                eglDisplay,
-                eglConfig,
-                EGL14.EGL_NO_CONTEXT,
-                contextAttribs,
-                0
-            )
-            if (eglContext === EGL14.EGL_NO_CONTEXT) return false
+        val configs = arrayOfNulls<EGLConfig>(1)
+        val numConfigs = IntArray(1)
+        if (!EGL14.eglChooseConfig(eglDisplay, configAttribs, 0, configs, 0, 1, numConfigs, 0) ||
+            numConfigs[0] <= 0 || configs[0] == null
+        ) {
+            Log.w(TAG, "eglChooseConfig(hdr10=$isHdr10Bit) failed: ${eglErrHex()}")
+            return false
+        }
+        eglConfig = configs[0]
 
-            eglWindowSurface = EGL14.eglCreateWindowSurface(
+        val contextAttribs = intArrayOf(
+            EGL14.EGL_CONTEXT_CLIENT_VERSION, 3,
+            EGL14.EGL_NONE
+        )
+        eglContext = EGL14.eglCreateContext(eglDisplay, eglConfig, EGL14.EGL_NO_CONTEXT, contextAttribs, 0)
+        if (eglContext === EGL14.EGL_NO_CONTEXT) {
+            Log.w(TAG, "eglCreateContext(hdr10=$isHdr10Bit) failed: ${eglErrHex()}")
+            return false
+        }
+
+        val windowAttribs = when (eglMode) {
+            VideoColorRenderParams.OUTPUT_NATIVE_PQ ->
+                intArrayOf(EGL_GL_COLORSPACE_KHR, EGL_GL_COLORSPACE_BT2020_PQ_EXT, EGL14.EGL_NONE)
+            VideoColorRenderParams.OUTPUT_NATIVE_HLG ->
+                intArrayOf(EGL_GL_COLORSPACE_KHR, EGL_GL_COLORSPACE_BT2020_HLG_EXT, EGL14.EGL_NONE)
+            else -> intArrayOf(EGL14.EGL_NONE)
+        }
+
+        val maxAttempts = if (isHdr10Bit) 1 else EGL_WINDOW_ATTACH_MAX_ATTEMPTS
+        var createdSurface: EGLSurface = EGL14.EGL_NO_SURFACE
+        for (attempt in 1..maxAttempts) {
+            if (!rawOutputSurface.isValid) break
+            createdSurface = EGL14.eglCreateWindowSurface(
                 eglDisplay,
                 eglConfig,
                 rawOutputSurface,
-                intArrayOf(EGL14.EGL_NONE),
+                windowAttribs,
                 0
             )
-            if (eglWindowSurface === EGL14.EGL_NO_SURFACE) return false
-
-            if (!EGL14.eglMakeCurrent(eglDisplay, eglWindowSurface, eglWindowSurface, eglContext)) {
-                return false
+            if (createdSurface !== EGL14.EGL_NO_SURFACE) break
+            Log.w(
+                TAG,
+                "eglCreateWindowSurface(mode=$eglMode) attempt $attempt/$maxAttempts failed: ${eglErrHex()}"
+            )
+            if (attempt < maxAttempts) {
+                runCatching { Thread.sleep(EGL_WINDOW_ATTACH_RETRY_DELAY_MS) }
             }
-            EGL14.eglSwapInterval(eglDisplay, 0)
+        }
+        eglWindowSurface = createdSurface
+        if (eglWindowSurface === EGL14.EGL_NO_SURFACE) {
+            return false
+        }
+        if (!EGL14.eglMakeCurrent(eglDisplay, eglWindowSurface, eglWindowSurface, eglContext)) {
+            Log.w(TAG, "eglMakeCurrent(mode=$eglMode) failed: ${eglErrHex()}")
+            return false
+        }
+        return true
+    }
 
-            programId = createProgram(VERTEX_SHADER, FRAGMENT_SHADER)
-            if (programId == 0) return false
-            aPosLoc = GLES20.glGetAttribLocation(programId, "aPos")
-            aUvLoc = GLES20.glGetAttribLocation(programId, "aUv")
-            uTexMatrixLoc = GLES20.glGetUniformLocation(programId, "uTexMatrix")
-            uUvCropLoc = GLES20.glGetUniformLocation(programId, "uUvCrop")
-            uTexLoc = GLES20.glGetUniformLocation(programId, "uTex")
+    /**
+     * 当首帧 `SurfaceTexture.getDataSpace()` 或用户修改 `HDR 峰值映射` 导致目标输出模式改变时，
+     * 原地通过 `detachFromGLContext` / `attachToGLContext` 切换 10-bit 原生 HDR ↔ 8-bit sRGB EGL 窗口，
+     * 完全不中断 ExoPlayer 解码与 `SurfaceTexture` 生产者。
+     */
+    private fun reconfigureEglOutputModeIfNeeded(desiredMode: Int) {
+        if (eglReconfigureLocked || desiredMode == activeEglOutputMode) return
+        val st = surfaceTexture ?: return
+        if (!rawOutputSurface.isValid) return
 
-            // 创建硬件零拷贝 OES 视频输入纹理
-            val texOut = IntArray(1)
-            GLES20.glGenTextures(1, texOut, 0)
-            oesTexId = texOut[0]
-            GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
-            GLES20.glTexParameteri(
-                GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
-                GLES20.GL_TEXTURE_MIN_FILTER,
-                GLES20.GL_LINEAR
-            )
-            GLES20.glTexParameteri(
-                GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
-                GLES20.GL_TEXTURE_MAG_FILTER,
-                GLES20.GL_LINEAR
-            )
-            GLES20.glTexParameteri(
-                GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
-                GLES20.GL_TEXTURE_WRAP_S,
-                GLES20.GL_CLAMP_TO_EDGE
-            )
-            GLES20.glTexParameteri(
-                GLES11Ext.GL_TEXTURE_EXTERNAL_OES,
-                GLES20.GL_TEXTURE_WRAP_T,
-                GLES20.GL_CLAMP_TO_EDGE
-            )
-
-            // 创建 16×10 极速下采样 FBO
-            GLES20.glGenTextures(1, texOut, 0)
-            fboTexId = texOut[0]
-            GLES20.glBindTexture(GLES20.GL_TEXTURE_2D, fboTexId)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MIN_FILTER, GLES20.GL_LINEAR)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_MAG_FILTER, GLES20.GL_LINEAR)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_S, GLES20.GL_CLAMP_TO_EDGE)
-            GLES20.glTexParameteri(GLES20.GL_TEXTURE_2D, GLES20.GL_TEXTURE_WRAP_T, GLES20.GL_CLAMP_TO_EDGE)
-            GLES20.glTexImage2D(
-                GLES20.GL_TEXTURE_2D,
-                0,
-                GLES20.GL_RGBA,
-                SAMPLE_WIDTH,
-                SAMPLE_HEIGHT,
-                0,
-                GLES20.GL_RGBA,
-                GLES20.GL_UNSIGNED_BYTE,
-                null
-            )
-
-            val fboOut = IntArray(1)
-            GLES20.glGenFramebuffers(1, fboOut, 0)
-            fboId = fboOut[0]
-            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboId)
-            GLES20.glFramebufferTexture2D(
-                GLES20.GL_FRAMEBUFFER,
-                GLES20.GL_COLOR_ATTACHMENT0,
-                GLES20.GL_TEXTURE_2D,
-                fboTexId,
-                0
-            )
-            if (GLES20.glCheckFramebufferStatus(GLES20.GL_FRAMEBUFFER) != GLES20.GL_FRAMEBUFFER_COMPLETE) {
-                return false
+        val detached = runCatching { st.detachFromGLContext() }.isSuccess
+        if (!detached) {
+            Log.w(TAG, "SurfaceTexture.detachFromGLContext failed; staying in mode=$activeEglOutputMode")
+            eglReconfigureLocked = true
+            if (activeEglOutputMode == VideoColorRenderParams.OUTPUT_SDR_SRGB) {
+                nativeHdrWindowBlocked = true
             }
-            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+            return
+        }
+        destroyGlObjectsLocked()
+        destroyContextAndWindowLocked()
 
-            // 创建 GLES 3.0 双缓冲异步 PBO（每块仅 640 字节）
-            GLES30.glGenBuffers(2, pboIds, 0)
-            for (i in 0..1) {
-                GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, pboIds[i])
-                GLES30.glBufferData(
-                    GLES30.GL_PIXEL_PACK_BUFFER,
-                    SAMPLE_BYTES,
-                    null,
-                    GLES30.GL_STREAM_READ
-                )
-            }
-            GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, 0)
-            GLES20.glDisable(GLES20.GL_DEPTH_TEST)
-            GLES20.glDisable(GLES20.GL_BLEND)
-            GLES20.glDisable(GLES20.GL_CULL_FACE)
+        var rebuilt = buildGlPipelineLocked(desiredMode)
+        if (!rebuilt) {
+            Log.e(TAG, "Failed to rebuild GL pipeline for mode=$desiredMode; attempting SDR recovery")
+            nativeHdrWindowBlocked = true
+            destroyGlObjectsLocked()
+            destroyContextAndWindowLocked()
+            rebuilt = buildGlPipelineLocked(VideoColorRenderParams.OUTPUT_SDR_SRGB)
+        }
+        if (!rebuilt || eglWindowSurface === EGL14.EGL_NO_SURFACE || oesTexId == 0) {
+            Log.e(TAG, "GL pipeline rebuild and SDR fallback both failed; triggering direct surface fallback")
+            destroyGlObjectsLocked()
+            destroyContextAndWindowLocked()
+            notifyFatalGlError()
+            return
+        }
+        val attached = runCatching { st.attachToGLContext(oesTexId) }.onFailure { err ->
+            Log.e(TAG, "SurfaceTexture.attachToGLContext failed after reconfigure", err)
+        }.isSuccess
+        if (!attached) {
+            destroyGlObjectsLocked()
+            destroyContextAndWindowLocked()
+            notifyFatalGlError()
+            return
+        }
+        Log.i(TAG, "Reconfigured EGL output surface to mode=$activeEglOutputMode (requested=$desiredMode)")
+    }
 
-            val st = SurfaceTexture(oesTexId).apply {
-                setDefaultBufferSize(1920, 1080)
-                setOnFrameAvailableListener({ onVideoFrameAvailable() }, workerHandler)
-            }
-            surfaceTexture = st
-            inputSurface = Surface(st)
-            true
-        }.getOrElse {
-            teardownGlLocked()
-            false
+    private fun notifyFatalGlError() {
+        if (fatalErrorNotified.compareAndSet(false, true)) {
+            onFatalGlError?.invoke()
         }
     }
 
@@ -266,42 +687,93 @@ class VideoAmbientSurfaceTee private constructor(
         runCatching {
             st.updateTexImage()
             st.getTransformMatrix(stMatrix)
+            hasLatchedFrame = true
 
-            // 查询 OpenXR MediaPanel Swapchain 精确像素宽高
-            EGL14.eglQuerySurface(eglDisplay, eglWindowSurface, EGL14.EGL_WIDTH, queryBuf, 0)
-            val surfaceW = queryBuf[0].coerceAtLeast(1)
-            EGL14.eglQuerySurface(eglDisplay, eglWindowSurface, EGL14.EGL_HEIGHT, queryBuf, 0)
-            val surfaceH = queryBuf[0].coerceAtLeast(1)
+            // Android 13+ (Quest 3 = Android 14 / API 34)：读取本帧真实硬件 HAL_DATASPACE，零延迟捕获无容器头的 HDR10/HLG
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.TIRAMISU) {
+                val ds = st.dataSpace
+                if (ds != 0 && ds != lastRawDataSpace) {
+                    lastRawDataSpace = ds
+                    val parsed = VideoColorDetector.fromAndroidDataSpace(ds)
+                    frameDetectedColor = parsed
+                    Log.i(
+                        TAG,
+                        "SurfaceTexture frame DataSpace=0x${Integer.toHexString(ds)} -> " +
+                            "badge=${parsed?.badge ?: "SDR"} isHdr=${parsed?.isHdr ?: false} " +
+                            "transfer=${parsed?.colorTransfer} space=${parsed?.colorSpace}"
+                    )
+                    if (parsed != null) {
+                        onFrameDataSpaceDetected?.invoke(parsed)
+                    }
+                    // 色彩空间变化时立即刷新氛围光采样
+                    lastSampleNs = 0L
+                }
+            }
 
-            // Pass 1：全分辨率 1:1 直出至 OpenXR MediaPanel Surface（保真且完整保留 3D SBS/TB）
-            GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
-            GLES20.glViewport(0, 0, surfaceW, surfaceH)
-            drawOesQuad(cropX = 0f, cropY = 0f, cropW = 1f, cropH = 1f)
-            EGL14.eglSwapBuffers(eglDisplay, eglWindowSurface)
+            renderCurrentTexToOutput(forceAmbientSample = false)
+        }.onFailure { err ->
+            Log.w(TAG, "onVideoFrameAvailable error: ${err.message}")
+        }
+    }
 
-            // Pass 2：按 ~15Hz（每 65ms）异步回读 16×10 边缘色彩（双 PBO 零停顿）
+    private fun renderCurrentTexToOutput(forceAmbientSample: Boolean) {
+        if (released.get()) return
+        if (eglDisplay === EGL14.EGL_NO_DISPLAY || eglWindowSurface === EGL14.EGL_NO_SURFACE) return
+
+        val effectiveColor = currentEffectiveDetectedColor()
+        val userConfig = userConfigRef.get()
+        val desiredEglMode = resolveDesiredEglOutputMode(effectiveColor)
+        if (desiredEglMode != activeEglOutputMode) {
+            reconfigureEglOutputModeIfNeeded(desiredEglMode)
+            if (eglWindowSurface === EGL14.EGL_NO_SURFACE) return
+        }
+
+        // 查询 OpenXR MediaPanel Swapchain 精确像素宽高
+        EGL14.eglQuerySurface(eglDisplay, eglWindowSurface, EGL14.EGL_WIDTH, queryBuf, 0)
+        val surfaceW = queryBuf[0].coerceAtLeast(1)
+        EGL14.eglQuerySurface(eglDisplay, eglWindowSurface, EGL14.EGL_HEIGHT, queryBuf, 0)
+        val surfaceH = queryBuf[0].coerceAtLeast(1)
+
+        val screenParams = VideoColorPipelinePolicy.resolveRenderParams(
+            detected = effectiveColor,
+            userConfig = userConfig,
+            activeOutputMode = activeEglOutputMode
+        )
+
+        // Pass 1：全分辨率 1:1 输出至 OpenXR MediaPanel Surface（原生 10-bit HDR 或高精度 GPU HDR→SDR）
+        GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, 0)
+        GLES20.glViewport(0, 0, surfaceW, surfaceH)
+        drawOesQuad(cropX = 0f, cropY = 0f, cropW = 1f, cropH = 1f, colorParams = screenParams)
+        EGL14.eglSwapBuffers(eglDisplay, eglWindowSurface)
+
+        // Pass 2：仅在氛围模式下按 ~4Hz（每 250ms）采样 16×10 FBO，始终走 Rec.709 sRGB 色调映射，保证氛围光颜色鲜艳准确
+        if (ambientSamplingEnabled.get()) {
             val nowNs = System.nanoTime()
-            if (nowNs - lastSampleNs >= SAMPLE_INTERVAL_NS) {
+            if (forceAmbientSample || lastSampleNs == 0L || nowNs - lastSampleNs >= SAMPLE_INTERVAL_NS) {
                 lastSampleNs = nowNs
-                sampleDownscaledEdgeFrame()
+                val ambientParams = VideoColorPipelinePolicy.resolveAmbientSampleParams(
+                    detected = effectiveColor,
+                    userConfig = userConfig
+                )
+                sampleDownscaledEdgeFrame(ambientParams)
             }
         }
     }
 
-    private fun sampleDownscaledEdgeFrame() {
+    private fun sampleDownscaledEdgeFrame(ambientParams: VideoColorRenderParams) {
         GLES20.glBindFramebuffer(GLES20.GL_FRAMEBUFFER, fboId)
+        GLES30.glReadBuffer(GLES30.GL_COLOR_ATTACHMENT0)
         GLES20.glViewport(0, 0, SAMPLE_WIDTH, SAMPLE_HEIGHT)
 
         when (stereoLayoutRef.get()) {
-            StereoLayout.SIDE_BY_SIDE -> drawOesQuad(0f, 0f, 0.5f, 1f)
-            StereoLayout.TOP_BOTTOM -> drawOesQuad(0f, 0.5f, 1f, 0.5f)
-            else -> drawOesQuad(0f, 0f, 1f, 1f)
+            StereoLayout.SIDE_BY_SIDE -> drawOesQuad(0f, 0f, 0.5f, 1f, ambientParams)
+            StereoLayout.TOP_BOTTOM -> drawOesQuad(0f, 0.5f, 1f, 0.5f, ambientParams)
+            else -> drawOesQuad(0f, 0f, 1f, 1f, ambientParams)
         }
 
         val writeSlot = pboWriteSlot
         val readSlot = 1 - writeSlot
 
-        // 非阻塞异步提交本帧 640 字节回读到 writeSlot PBO
         GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, pboIds[writeSlot])
         GLES30.glReadPixels(
             0,
@@ -313,7 +785,6 @@ class VideoAmbientSurfaceTee private constructor(
             0
         )
 
-        // 映射上一采样周期（65ms 前已就绪）的 readSlot PBO，零 GPU 阻塞等待
         if (pboPrimed) {
             GLES30.glBindBuffer(GLES30.GL_PIXEL_PACK_BUFFER, pboIds[readSlot])
             val mapped = GLES30.glMapBufferRange(
@@ -336,13 +807,32 @@ class VideoAmbientSurfaceTee private constructor(
         pboPrimed = true
     }
 
-    private fun drawOesQuad(cropX: Float, cropY: Float, cropW: Float, cropH: Float) {
+    private fun drawOesQuad(
+        cropX: Float,
+        cropY: Float,
+        cropW: Float,
+        cropH: Float,
+        colorParams: VideoColorRenderParams
+    ) {
         GLES20.glUseProgram(programId)
         GLES20.glActiveTexture(GLES20.GL_TEXTURE0)
         GLES20.glBindTexture(GLES11Ext.GL_TEXTURE_EXTERNAL_OES, oesTexId)
         GLES20.glUniform1i(uTexLoc, 0)
         GLES20.glUniformMatrix4fv(uTexMatrixLoc, 1, false, stMatrix, 0)
         GLES20.glUniform4f(uUvCropLoc, cropX, cropY, cropW, cropH)
+
+        GLES20.glUniform1i(uTransferModeLoc, colorParams.transferMode)
+        GLES20.glUniform1f(uIsBt2020Loc, if (colorParams.isBt2020) 1f else 0f)
+        GLES20.glUniform1i(uOutputModeLoc, colorParams.outputMode)
+        GLES20.glUniform4f(
+            uHdrParamsLoc,
+            colorParams.hdrPeakNits,
+            colorParams.exposure,
+            colorParams.contrast,
+            colorParams.saturation
+        )
+        GLES20.glUniform1f(uGammaLoc, colorParams.gamma)
+        GLES20.glUniform1i(uBypassColorLoc, if (colorParams.bypassColorPipeline) 1 else 0)
 
         quadVertices.position(0)
         GLES20.glEnableVertexAttribArray(aPosLoc)
@@ -358,56 +848,78 @@ class VideoAmbientSurfaceTee private constructor(
         GLES20.glDisableVertexAttribArray(aUvLoc)
     }
 
-    private fun teardownGlLocked() {
-        runCatching { surfaceTexture?.setOnFrameAvailableListener(null) }
-        runCatching { inputSurface?.release() }
-        inputSurface = null
-        runCatching { surfaceTexture?.release() }
-        surfaceTexture = null
-
-        if (eglDisplay !== EGL14.EGL_NO_DISPLAY && eglContext !== EGL14.EGL_NO_CONTEXT) {
-            runCatching {
-                if (eglWindowSurface !== EGL14.EGL_NO_SURFACE) {
-                    EGL14.eglMakeCurrent(eglDisplay, eglWindowSurface, eglWindowSurface, eglContext)
-                }
-                if (pboIds[0] != 0 || pboIds[1] != 0) {
-                    GLES30.glDeleteBuffers(2, pboIds, 0)
-                    pboIds[0] = 0
-                    pboIds[1] = 0
-                }
-                if (fboId != 0) {
-                    GLES20.glDeleteFramebuffers(1, intArrayOf(fboId), 0)
-                    fboId = 0
-                }
-                if (fboTexId != 0) {
-                    GLES20.glDeleteTextures(1, intArrayOf(fboTexId), 0)
-                    fboTexId = 0
-                }
-                if (oesTexId != 0) {
-                    GLES20.glDeleteTextures(1, intArrayOf(oesTexId), 0)
-                    oesTexId = 0
-                }
-                if (programId != 0) {
-                    GLES20.glDeleteProgram(programId)
-                    programId = 0
-                }
-            }
-            runCatching {
-                EGL14.eglMakeCurrent(
-                    eglDisplay,
-                    EGL14.EGL_NO_SURFACE,
-                    EGL14.EGL_NO_SURFACE,
-                    EGL14.EGL_NO_CONTEXT
-                )
-            }
+    private fun destroyGlObjectsLocked() {
+        if (eglDisplay === EGL14.EGL_NO_DISPLAY || eglContext === EGL14.EGL_NO_CONTEXT) return
+        runCatching {
             if (eglWindowSurface !== EGL14.EGL_NO_SURFACE) {
-                runCatching { EGL14.eglDestroySurface(eglDisplay, eglWindowSurface) }
-                eglWindowSurface = EGL14.EGL_NO_SURFACE
+                EGL14.eglMakeCurrent(eglDisplay, eglWindowSurface, eglWindowSurface, eglContext)
             }
+            if (pboIds[0] != 0 || pboIds[1] != 0) {
+                GLES30.glDeleteBuffers(2, pboIds, 0)
+                pboIds[0] = 0
+                pboIds[1] = 0
+            }
+            if (fboId != 0) {
+                GLES20.glDeleteFramebuffers(1, intArrayOf(fboId), 0)
+                fboId = 0
+            }
+            if (fboTexId != 0) {
+                GLES20.glDeleteTextures(1, intArrayOf(fboTexId), 0)
+                fboTexId = 0
+            }
+            if (oesTexId != 0) {
+                GLES20.glDeleteTextures(1, intArrayOf(oesTexId), 0)
+                oesTexId = 0
+            }
+            if (programId != 0) {
+                GLES20.glDeleteProgram(programId)
+                programId = 0
+            }
+        }
+    }
+
+    private fun destroyContextAndWindowLocked() {
+        if (eglDisplay === EGL14.EGL_NO_DISPLAY) return
+        runCatching {
+            EGL14.eglMakeCurrent(
+                eglDisplay,
+                EGL14.EGL_NO_SURFACE,
+                EGL14.EGL_NO_SURFACE,
+                EGL14.EGL_NO_CONTEXT
+            )
+        }
+        if (eglWindowSurface !== EGL14.EGL_NO_SURFACE) {
+            runCatching { EGL14.eglDestroySurface(eglDisplay, eglWindowSurface) }
+            eglWindowSurface = EGL14.EGL_NO_SURFACE
+        }
+        if (eglContext !== EGL14.EGL_NO_CONTEXT) {
             runCatching { EGL14.eglDestroyContext(eglDisplay, eglContext) }
             eglContext = EGL14.EGL_NO_CONTEXT
-            runCatching { EGL14.eglTerminate(eglDisplay) }
-            eglDisplay = EGL14.EGL_NO_DISPLAY
+        }
+    }
+
+    private fun teardownGlLocked(releaseSurfaceTexture: Boolean) {
+        if (releaseSurfaceTexture) {
+            hasLatchedFrame = false
+            runCatching { surfaceTexture?.setOnFrameAvailableListener(null) }
+            runCatching { inputSurface?.release() }
+            inputSurface = null
+            runCatching { surfaceTexture?.release() }
+            surfaceTexture = null
+        }
+
+        destroyGlObjectsLocked()
+        destroyContextAndWindowLocked()
+
+        if (releaseSurfaceTexture) {
+            if (eglDisplay !== EGL14.EGL_NO_DISPLAY) {
+                if (eglInitialized) {
+                    runCatching { EGL14.eglTerminate(eglDisplay) }
+                    eglInitialized = false
+                }
+                eglDisplay = EGL14.EGL_NO_DISPLAY
+            }
+            runCatching { EGL14.eglReleaseThread() }
         }
     }
 
@@ -428,6 +940,8 @@ class VideoAmbientSurfaceTee private constructor(
         GLES20.glDeleteShader(vShader)
         GLES20.glDeleteShader(fShader)
         if (linkStatus[0] == 0) {
+            val info = GLES20.glGetProgramInfoLog(prog)
+            Log.e(TAG, "Program link failed: $info")
             GLES20.glDeleteProgram(prog)
             return 0
         }
@@ -441,22 +955,30 @@ class VideoAmbientSurfaceTee private constructor(
         val status = IntArray(1)
         GLES20.glGetShaderiv(shader, GLES20.GL_COMPILE_STATUS, status, 0)
         if (status[0] == 0) {
+            val info = GLES20.glGetShaderInfoLog(shader)
+            Log.e(TAG, "Shader compile failed (type=$type): $info")
             GLES20.glDeleteShader(shader)
             return 0
         }
         return shader
     }
 
+    private fun eglErrHex(): String = "0x${Integer.toHexString(EGL14.eglGetError())}"
+
     companion object {
+        private const val TAG = "VideoAmbientTee"
+        private const val EGL_GL_COLORSPACE_KHR = 0x309D
+        private const val EGL_GL_COLORSPACE_BT2020_PQ_EXT = 0x3340
+        private const val EGL_GL_COLORSPACE_BT2020_HLG_EXT = 0x3540
+
         const val SAMPLE_WIDTH = 16
         const val SAMPLE_HEIGHT = 10
         const val SAMPLE_BYTES = SAMPLE_WIDTH * SAMPLE_HEIGHT * 4
-        // 对齐 YouTube #cinematics 低频采色理念（4 Hz / 250ms）：
-        // 大幅降低异步 PBO 负载，天然过滤单帧闪白与瞬切噪点，交由上层 1.45s 长缓动丝滑插值
+        private const val EGL_WINDOW_ATTACH_MAX_ATTEMPTS = 4
+        private const val EGL_WINDOW_ATTACH_RETRY_DELAY_MS = 35L
         private const val SAMPLE_INTERVAL_NS = 250_000_000L
 
         private val QUAD_VERTEX_DATA = floatArrayOf(
-            // x, y, u, v
             -1f, -1f, 0f, 0f,
             1f, -1f, 1f, 0f,
             -1f, 1f, 0f, 1f,
@@ -476,20 +998,197 @@ class VideoAmbientSurfaceTee private constructor(
             }
         """
 
+        // 高精度 highp float 双输出着色器：
+        // - uOutputMode == 1/2（原生 10-bit PQ/HLG EGL 表面）：无调色时零损直出，调色时在线性 BT.2020 调整后精准重编 PQ/HLG；
+        // - uOutputMode == 0（8-bit sRGB 主屏或 16×10 氛围光 FBO）：ST.2084 PQ / HLG EOTF -> BT.2020->BT.709 -> BT.2390 膝点映射 -> sRGB。
         private const val FRAGMENT_SHADER = """
             #extension GL_OES_EGL_image_external : require
-            precision mediump float;
+            precision highp float;
             uniform samplerExternalOES uTex;
+            uniform int uTransferMode;
+            uniform float uIsBt2020;
+            uniform int uOutputMode;
+            uniform vec4 uHdrParams;
+            uniform float uGamma;
+            uniform int uBypassColor;
             varying vec2 vTexCoord;
+
+            vec3 pqEotfToNits(vec3 e) {
+                const float m1 = 0.1593017578125;
+                const float m2 = 78.84375;
+                const float c1 = 0.8359375;
+                const float c2 = 18.8515625;
+                const float c3 = 18.6875;
+                vec3 p = pow(max(e, vec3(1e-7)), vec3(1.0 / m2));
+                vec3 num = max(p - vec3(c1), vec3(0.0));
+                vec3 den = max(vec3(c2) - vec3(c3) * p, vec3(1e-6));
+                return 10000.0 * pow(max(num / den, vec3(1e-7)), vec3(1.0 / m1));
+            }
+
+            vec3 nitsToPqOetf(vec3 nits) {
+                const float m1 = 0.1593017578125;
+                const float m2 = 78.84375;
+                const float c1 = 0.8359375;
+                const float c2 = 18.8515625;
+                const float c3 = 18.6875;
+                vec3 y = clamp(nits / 10000.0, 0.0, 1.0);
+                vec3 ym = pow(max(y, vec3(1e-7)), vec3(m1));
+                vec3 num = vec3(c1) + vec3(c2) * ym;
+                vec3 den = vec3(1.0) + vec3(c3) * ym;
+                return pow(max(num / max(den, vec3(1e-6)), vec3(1e-7)), vec3(m2));
+            }
+
+            vec3 hlgInverseOetf(vec3 e) {
+                const float a = 0.17883277;
+                const float b = 0.28466892;
+                const float c = 0.55991073;
+                vec3 low = (e * e) / 3.0;
+                vec3 high = (exp((e - vec3(c)) / a) + vec3(b)) / 12.0;
+                return mix(low, high, step(vec3(0.5), e));
+            }
+
+            vec3 hlgOetf(vec3 scene) {
+                const float a = 0.17883277;
+                const float b = 0.28466892;
+                const float c = 0.55991073;
+                vec3 s = clamp(scene, 0.0, 1.0);
+                vec3 low = sqrt(3.0 * s);
+                vec3 high = a * log(max(12.0 * s - vec3(b), vec3(1e-6))) + vec3(c);
+                return clamp(mix(low, high, step(vec3(1.0 / 12.0), s)), 0.0, 1.0);
+            }
+
+            vec3 linearToSrgb(vec3 lin) {
+                vec3 c = clamp(lin, 0.0, 1.0);
+                vec3 low = c * 12.92;
+                vec3 high = 1.055 * pow(max(c, vec3(1e-7)), vec3(1.0 / 2.4)) - 0.055;
+                return mix(low, high, step(vec3(0.0031308), c));
+            }
+
             void main() {
-                gl_FragColor = texture2D(uTex, vTexCoord);
+                vec4 texel = texture2D(uTex, vTexCoord);
+                if (uBypassColor == 1) {
+                    gl_FragColor = texel;
+                    return;
+                }
+
+                vec3 rgb = clamp(texel.rgb, 0.0, 1.0);
+
+                // 分支 A：原生 10-bit PQ HDR 表面上的实时调色（不降级为 SDR）
+                if (uOutputMode == 1) {
+                    vec3 nits = pqEotfToNits(rgb) * max(uHdrParams.y, 0.05);
+                    if (abs(uGamma - 1.0) > 0.002) {
+                        vec3 normNits = max(nits / 203.0, vec3(1e-7));
+                        nits = pow(normNits, vec3(1.0 / max(uGamma, 0.1))) * 203.0;
+                    }
+                    if (abs(uHdrParams.z - 1.0) > 0.002) {
+                        vec3 normNits = max(nits / 36.0, vec3(1e-5));
+                        nits = pow(normNits, vec3(uHdrParams.z)) * 36.0;
+                    }
+                    if (abs(uHdrParams.w - 1.0) > 0.002) {
+                        float luma2020 = dot(nits, vec3(0.2627, 0.6780, 0.0593));
+                        nits = max(mix(vec3(luma2020), nits, uHdrParams.w), vec3(0.0));
+                    }
+                    gl_FragColor = vec4(nitsToPqOetf(nits), texel.a);
+                    return;
+                }
+
+                // 分支 B：原生 10-bit HLG HDR 表面上的实时调色
+                if (uOutputMode == 2) {
+                    vec3 scene = hlgInverseOetf(rgb) * max(uHdrParams.y, 0.05);
+                    if (abs(uGamma - 1.0) > 0.002) {
+                        scene = pow(max(scene, vec3(1e-7)), vec3(1.0 / max(uGamma, 0.1)));
+                    }
+                    if (abs(uHdrParams.z - 1.0) > 0.002) {
+                        scene = pow(max(scene / 0.18, vec3(1e-5)), vec3(uHdrParams.z)) * 0.18;
+                    }
+                    if (abs(uHdrParams.w - 1.0) > 0.002) {
+                        float luma2020 = dot(scene, vec3(0.2627, 0.6780, 0.0593));
+                        scene = max(mix(vec3(luma2020), scene, uHdrParams.w), vec3(0.0));
+                    }
+                    gl_FragColor = vec4(hlgOetf(scene), texel.a);
+                    return;
+                }
+
+                // 分支 C：8-bit sRGB 主屏或 16×10 氛围光 FBO —— 完整 HDR -> Rec.709 sRGB 色调映射
+                vec3 lin;
+                if (uTransferMode == 1) {
+                    lin = pqEotfToNits(rgb) / 160.0;
+                } else if (uTransferMode == 2) {
+                    vec3 scene = hlgInverseOetf(rgb);
+                    float ys = dot(scene, vec3(0.2627, 0.6780, 0.0593));
+                    lin = scene * pow(max(ys, 1e-6), 0.2) * (1000.0 / 160.0);
+                } else {
+                    lin = pow(max(rgb, vec3(1e-7)), vec3(2.2));
+                }
+
+                if (uIsBt2020 > 0.5) {
+                    mat3 bt2020To709 = mat3(
+                         1.6604910, -0.1245505, -0.0181508,
+                        -0.5876411,  1.1328999, -0.1005789,
+                        -0.0728499, -0.0083494,  1.1187297
+                    );
+                    float luma2020 = max(dot(lin, vec3(0.2627, 0.6780, 0.0593)), 0.0);
+                    vec3 lin709 = bt2020To709 * lin;
+                    float minCh = min(lin709.r, min(lin709.g, lin709.b));
+                    if (minCh < 0.0) {
+                        float t = luma2020 / max(luma2020 - minCh, 1e-5);
+                        lin709 = mix(vec3(luma2020), lin709, clamp(t, 0.0, 1.0));
+                    }
+                    lin = max(lin709, vec3(0.0));
+                }
+
+                lin *= max(uHdrParams.y, 0.05);
+
+                if (uTransferMode != 0) {
+                    float luma = dot(lin, vec3(0.2126, 0.7152, 0.0722));
+                    if (luma > 1e-6) {
+                        float peakNorm = clamp(uHdrParams.x / 1000.0, 0.30, 4.00);
+                        float adjLuma = luma / pow(peakNorm, 0.35);
+                        float ks = 0.55;
+                        float mappedLuma = adjLuma;
+                        if (adjLuma > ks) {
+                            float h = 1.0 - ks;
+                            float d = adjLuma - ks;
+                            mappedLuma = ks + h * (d / (d + h));
+                        }
+                        vec3 scaled = lin * (mappedLuma / luma);
+                        float maxCh = max(scaled.r, max(scaled.g, scaled.b));
+                        if (maxCh > 1.0) {
+                            float overflow = (maxCh - 1.0) / (maxCh + 0.5);
+                            scaled = mix(scaled / maxCh, vec3(mappedLuma), overflow * 0.55);
+                        }
+                        lin = clamp(scaled, 0.0, 1.0);
+                    } else {
+                        lin = vec3(0.0);
+                    }
+                }
+
+                vec3 srgb = linearToSrgb(lin);
+
+                if (abs(uGamma - 1.0) > 0.002) {
+                    srgb = pow(max(srgb, vec3(1e-7)), vec3(1.0 / max(uGamma, 0.1)));
+                }
+                if (abs(uHdrParams.z - 1.0) > 0.002) {
+                    srgb = clamp((srgb - vec3(0.5)) * uHdrParams.z + vec3(0.5), 0.0, 1.0);
+                }
+                if (abs(uHdrParams.w - 1.0) > 0.002) {
+                    float gLuma = dot(srgb, vec3(0.2126, 0.7152, 0.0722));
+                    srgb = clamp(mix(vec3(gLuma), srgb, uHdrParams.w), 0.0, 1.0);
+                }
+
+                gl_FragColor = vec4(clamp(srgb, 0.0, 1.0), texel.a);
             }
         """
 
         fun create(
             rawOutputSurface: Surface,
             initialStereoLayout: StereoLayout,
-            onSampledRgbaFrame: (rgbaBottomUp: ByteArray, width: Int, height: Int) -> Unit
+            initialDetectedColor: DetectedVideoColorInfo = DetectedVideoColorInfo(),
+            initialUserConfig: VideoColorConfig = VideoColorConfig(),
+            initialAmbientSamplingEnabled: Boolean = true,
+            onSampledRgbaFrame: (rgbaBottomUp: ByteArray, width: Int, height: Int) -> Unit,
+            onFrameDataSpaceDetected: ((DetectedVideoColorInfo) -> Unit)? = null,
+            onFatalGlError: (() -> Unit)? = null
         ): VideoAmbientSurfaceTee? {
             if (!rawOutputSurface.isValid) return null
             val thread = HandlerThread("VideoAmbientTee", Process.THREAD_PRIORITY_DISPLAY).apply {
@@ -501,7 +1200,12 @@ class VideoAmbientSurfaceTee private constructor(
                 workerThread = thread,
                 workerHandler = handler,
                 stereoLayoutRef = AtomicReference(initialStereoLayout),
-                onSampledRgbaFrame = onSampledRgbaFrame
+                engineColorRef = AtomicReference(initialDetectedColor),
+                userConfigRef = AtomicReference(initialUserConfig.clamped()),
+                ambientSamplingEnabled = AtomicBoolean(initialAmbientSamplingEnabled),
+                onSampledRgbaFrame = onSampledRgbaFrame,
+                onFrameDataSpaceDetected = onFrameDataSpaceDetected,
+                onFatalGlError = onFatalGlError
             )
             var ok = false
             val latch = CountDownLatch(1)
@@ -512,8 +1216,9 @@ class VideoAmbientSurfaceTee private constructor(
                     latch.countDown()
                 }
             }
-            val finished = runCatching { latch.await(1_200L, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+            val finished = runCatching { latch.await(1_600L, TimeUnit.MILLISECONDS) }.getOrDefault(false)
             if (!finished || !ok || tee.inputSurface?.isValid != true) {
+                Log.w(TAG, "create() failed: finished=$finished ok=$ok")
                 tee.releaseBlocking()
                 return null
             }

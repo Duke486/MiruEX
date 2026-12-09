@@ -6,6 +6,7 @@ import android.os.Bundle
 import android.view.Surface
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.ComposeView
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
@@ -82,6 +83,8 @@ import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import kotlin.math.abs
@@ -141,10 +144,16 @@ class MainActivity : AppSystemActivity() {
     private var lastAppliedOrbitYawDeg: Float = Float.NaN
     private var lastAppliedOrbitPitchDeg: Float = Float.NaN
 
+    private var lastAppliedBrowserYawDeg: Float = Float.NaN
+    private var lastAppliedBrowserPitchDeg: Float = Float.NaN
+    private var lastAppliedBrowserDistanceMeters: Float = Float.NaN
+    private var lastAppliedBrowserScale: Float = Float.NaN
+
     private var lastAppliedSubYawDeg: Float = Float.NaN
     private var lastAppliedSubPitchDeg: Float = Float.NaN
     private var lastAppliedSubDistanceMeters: Float = Float.NaN
     private var lastAppliedSubVerticalOffsetDeg: Float = Float.NaN
+    private var lastAppliedSubScaleFactor: Float = Float.NaN
     private var lastAppliedSubScreenDistanceMeters: Float = Float.NaN
     private var lastAppliedSubScreenScale: Float = Float.NaN
     private var lastAppliedSubVideoAspectRatio: Float = Float.NaN
@@ -173,6 +182,14 @@ class MainActivity : AppSystemActivity() {
     @Volatile
     private var isGripDraggingScreen: Boolean = false
     private var lastOrbitUiSyncMs: Long = 0L
+
+    // 90Hz 渲染循环实时主界面环绕角（主界面侧扳机拖拽期间直驱主屏与左翼导航栏协同环绕）
+    @Volatile
+    private var liveBrowserYawDeg: Float = 0f
+    @Volatile
+    private var liveBrowserPitchDeg: Float = 0f
+    @Volatile
+    private var isGripDraggingBrowser: Boolean = false
 
     override fun registerFeatures(): List<SpatialFeature> {
         return listOf(
@@ -234,7 +251,8 @@ class MainActivity : AppSystemActivity() {
                     val surface = activeVideoSurface
                     if (surface != null) {
                         if (surface.isValid) {
-                            viewModel.attachVideoSurface(surface)
+                            // 严格经由 syncVideoSurfaceRouting 重绑，绝不绕过 GPU HDR 映射与氛围光分流器
+                            syncVideoSurfaceRouting(viewModel.uiState.value, viewModel.playerState.value)
                         } else {
                             spawnVideoEntityForFormat(
                                 viewModel.playerState.value.activeFormat,
@@ -401,7 +419,24 @@ class MainActivity : AppSystemActivity() {
                         setContent {
                             SpatialCinemaTheme {
                                 val uiState by viewModel.uiState.collectAsState()
-                                val playerState by viewModel.playerState.collectAsState()
+                                val initialDrawerPlayerState = remember {
+                                    viewModel.playerState.value.copy(
+                                        positionMs = 0L,
+                                        durationMs = 0L,
+                                        bufferingSpeedBytesPerSec = 0L
+                                    )
+                                }
+                                val playerState by remember {
+                                    viewModel.playerState
+                                        .map {
+                                            it.copy(
+                                                positionMs = 0L,
+                                                durationMs = 0L,
+                                                bufferingSpeedBytesPerSec = 0L
+                                            )
+                                        }
+                                        .distinctUntilChanged()
+                                }.collectAsState(initial = initialDrawerPlayerState)
                                 PlayerHudDrawerPanel(
                                     cinemaState = uiState,
                                     playerState = playerState,
@@ -410,13 +445,20 @@ class MainActivity : AppSystemActivity() {
                                     onSelectFormat = viewModel::setVideoFormat,
                                     onSelectAspectOverride = viewModel::setVideoAspectOverride,
                                     onAdjustScale = viewModel::adjustScreenScale,
+                                    onSetScale = viewModel::setScreenScale,
                                     onAdjustDistance = viewModel::adjustScreenDistance,
+                                    onSetDistance = viewModel::setScreenDistance,
                                     onResetDisplay = viewModel::resetCinemaDisplaySettings,
                                     onToggleEnvironment = viewModel::toggleEnvironmentMode,
                                     onSelectEnvironment = viewModel::setEnvironmentMode,
                                     onUpdateSubtitleFontSize = viewModel::updateSubtitleFontSize,
                                     onUpdateSubtitleDistance = viewModel::updateSubtitleDistance,
                                     onUpdateSubtitleVerticalOffset = viewModel::updateSubtitleVerticalOffset,
+                                    onUpdateSubtitleScale = viewModel::updateSubtitleScale,
+                                    onUpdateSubtitleBgAlpha = viewModel::updateSubtitleBgAlpha,
+                                    onResetSubtitleSettings = viewModel::resetSubtitleSettings,
+                                    onUpdateVideoColorConfig = viewModel::updateVideoColorConfig,
+                                    onResetVideoColorConfig = viewModel::resetVideoColorConfig,
                                     onSelectDrawer = viewModel::setPlayerHudDrawer,
                                     onUserInteract = viewModel::keepPlayerHudAlive,
                                     onPlayEpisode = viewModel::playEpisode,
@@ -465,10 +507,28 @@ class MainActivity : AppSystemActivity() {
                         setContent {
                             SpatialCinemaTheme {
                                 val uiState by viewModel.uiState.collectAsState()
-                                val playerState by viewModel.playerState.collectAsState()
+                                val initialSubPlayerState = remember {
+                                    viewModel.playerState.value.copy(
+                                        positionMs = 0L,
+                                        durationMs = 0L,
+                                        bufferingSpeedBytesPerSec = 0L
+                                    )
+                                }
+                                val playerState by remember {
+                                    viewModel.playerState
+                                        .map {
+                                            it.copy(
+                                                positionMs = 0L,
+                                                durationMs = 0L,
+                                                bufferingSpeedBytesPerSec = 0L
+                                            )
+                                        }
+                                        .distinctUntilChanged()
+                                }.collectAsState(initial = initialSubPlayerState)
                                 SubtitleOverlayPanel(
                                     cinemaState = uiState,
-                                    playerState = playerState
+                                    playerState = playerState,
+                                    assHandler = viewModel.assHandler
                                 )
                             }
                         }
@@ -579,21 +639,31 @@ class MainActivity : AppSystemActivity() {
         environment3DManager = SpatialEnvironment3DManager(scene)
         val initialUiState = viewModel.uiState.value
         val initialPlayerState = viewModel.playerState.value
+        liveBrowserYawDeg = initialUiState.browserYawDeg
+        liveBrowserPitchDeg = initialUiState.browserPitchDeg
         sync3DEnvironment(initialUiState, initialPlayerState)
 
+        val initialBrowserPlacement = computeBrowserSpatialPlacement(initialUiState)
+        val initialBrowserScale = initialBrowserPlacement.clampedScale
         mainBrowserEntity = Entity.create(
             Panel(R.id.panel_main_browser),
-            Transform(computeBrowserPose()),
+            Transform(initialBrowserPlacement.toBrowserPose()),
+            Scale(Vector3(initialBrowserScale, initialBrowserScale, initialBrowserScale)),
             Visible(true)
         )
         cachedMainBrowserVisible = true
 
         navRailEntity = Entity.create(
             Panel(R.id.panel_nav_rail),
-            Transform(computeNavRailPose()),
+            Transform(initialBrowserPlacement.toNavRailPose()),
+            Scale(Vector3(initialBrowserScale, initialBrowserScale, 1f)),
             Visible(true)
         )
         cachedNavRailVisible = true
+        lastAppliedBrowserYawDeg = liveBrowserYawDeg
+        lastAppliedBrowserPitchDeg = liveBrowserPitchDeg
+        lastAppliedBrowserDistanceMeters = initialBrowserPlacement.clampedDistanceMeters
+        lastAppliedBrowserScale = initialBrowserScale
 
         playerHudEntity = Entity.create(
             Panel(R.id.panel_player_hud),
@@ -631,6 +701,7 @@ class MainActivity : AppSystemActivity() {
         lastAppliedSubPitchDeg = Float.NaN
         lastAppliedSubDistanceMeters = Float.NaN
         lastAppliedSubVerticalOffsetDeg = Float.NaN
+        lastAppliedSubScaleFactor = Float.NaN
         lastAppliedSubScreenDistanceMeters = Float.NaN
         lastAppliedSubScreenScale = Float.NaN
         lastAppliedSubVideoAspectRatio = Float.NaN
@@ -661,7 +732,7 @@ class MainActivity : AppSystemActivity() {
                     val ui = viewModel.uiState.value
                     ui.playerHudVisible &&
                         !ui.playerHudLocked &&
-                        ui.playerHudDrawer == PlayerHudDrawer.EPISODES &&
+                        ui.playerHudDrawer != PlayerHudDrawer.NONE &&
                         hoveredDrawerPointers.contains(pointerId)
                 },
                 isAnyPointerHoveringHudOrDrawer = {
@@ -677,6 +748,9 @@ class MainActivity : AppSystemActivity() {
                 },
                 getCurrentScreenOrbit = {
                     liveScreenYawDeg to liveScreenPitchDeg
+                },
+                getCurrentBrowserOrbit = {
+                    liveBrowserYawDeg to liveBrowserPitchDeg
                 },
                 onScreenOrbitStart = {
                     isGripDraggingScreen = true
@@ -708,6 +782,28 @@ class MainActivity : AppSystemActivity() {
                 },
                 onGripDistanceStep = { deltaMeters ->
                     activityScope.launch { viewModel.adjustScreenDistance(deltaMeters) }
+                },
+                onBrowserOrbitStart = {
+                    isGripDraggingBrowser = true
+                    ThumbstickScrollAxisFilter.suppressScrollForBrowserDrag = true
+                },
+                onBrowserOrbitFrame = { yawDeg, pitchDeg ->
+                    liveBrowserYawDeg = yawDeg
+                    liveBrowserPitchDeg = pitchDeg
+                    applyLiveBrowserOrbitTransforms()
+                },
+                onBrowserOrbitEnd = { yawDeg, pitchDeg ->
+                    isGripDraggingBrowser = false
+                    ThumbstickScrollAxisFilter.suppressScrollForBrowserDrag = false
+                    liveBrowserYawDeg = yawDeg
+                    liveBrowserPitchDeg = pitchDeg
+                    applyLiveBrowserOrbitTransforms()
+                    activityScope.launch {
+                        viewModel.syncBrowserOrbit(yawDeg, pitchDeg)
+                    }
+                },
+                onBrowserGripDistanceStep = { deltaMeters ->
+                    activityScope.launch { viewModel.adjustBrowserDistance(deltaMeters) }
                 },
                 onVolumeStep = { deltaPercent ->
                     activityScope.launch { viewModel.handleControllerVolumeStep(deltaPercent) }
@@ -772,6 +868,10 @@ class MainActivity : AppSystemActivity() {
             hoveredDrawerPointers.clear()
         }
         if (isPlaying) {
+            if (isGripDraggingBrowser) {
+                isGripDraggingBrowser = false
+            }
+            ThumbstickScrollAxisFilter.suppressScrollForBrowserDrag = false
             if (hoveredBrowserPointers.isNotEmpty()) hoveredBrowserPointers.clear()
             if (hoveredNavRailPointers.isNotEmpty()) hoveredNavRailPointers.clear()
         }
@@ -803,12 +903,15 @@ class MainActivity : AppSystemActivity() {
         }
 
         val showSubtitles = isPlaying &&
-            (playerState.subtitleCues.isNotEmpty() || playerState.currentSubtitleText.isNotBlank())
+            (playerState.hasActiveLibassTrack ||
+                playerState.subtitleCues.isNotEmpty() ||
+                playerState.currentSubtitleText.isNotBlank())
         if (cachedSubtitlesVisible != showSubtitles) {
             cachedSubtitlesVisible = showSubtitles
             subtitlesEntity?.setComponent(Visible(showSubtitles))
         }
 
+        var mediaSpecChanged = false
         if (isPlaying) {
             if (!isGripDraggingScreen) {
                 liveScreenYawDeg = cinemaState.screenYawDeg
@@ -833,24 +936,29 @@ class MainActivity : AppSystemActivity() {
                 }
                 updateActiveVideoTransform(targetFormat, cinemaState)
                 // 切集/换片或 closePlayer() 后快速起播同格式影片时，activeVideoEntity 与 activeVideoSurface 已存在：
-                // 确保重新绑定有效 Surface，配合 SpatialPlaybackEngine 的 surfaceNeedsRebind 去重机制，
-                // 防止 Quest 3 Qualcomm MediaCodec Surface 未重绑造成黑屏或永久缓冲。
+                // 确保通知复用中的 Tee 清空上一片色彩状态并重绑有效 Surface，防止 HDR 残留偏色或黑屏缓冲。
                 if (existingSurface != null && existingSurface.isValid) {
                     if (currentSpecKey != activeVideoSpecKey) {
                         activeVideoSpecKey = currentSpecKey
+                        mediaSpecChanged = true
                     }
-                    syncVideoSurfaceRouting(cinemaState, playerState)
                 }
             }
             updateOrbitingOverlays(cinemaState)
         } else {
             isGripDraggingScreen = false
             teardownActiveVideoEntity()
+            if (!isGripDraggingBrowser) {
+                liveBrowserYawDeg = cinemaState.browserYawDeg
+                liveBrowserPitchDeg = cinemaState.browserPitchDeg
+            }
+            updateBrowserTransforms(cinemaState)
             updateSubtitlesTransform(cinemaState)
         }
+        // 先同步 3D 氛围环境状态（保证 ambientVisible 就绪），再协调 GPU HDR/氛围分流器与视频 Surface 路由
         sync3DEnvironment(cinemaState, playerState)
         if (isPlaying && activeVideoSurface?.isValid == true) {
-            syncVideoSurfaceRouting(cinemaState, playerState)
+            syncVideoSurfaceRouting(cinemaState, playerState, mediaSpecChanged = mediaSpecChanged)
         }
     }
 
@@ -899,14 +1007,22 @@ class MainActivity : AppSystemActivity() {
                 isVideoMode = true
             )
         }
+        val clampedBrowserScale = cinemaState.browserScale.coerceIn(
+            CinemaUiState.MIN_BROWSER_SCALE,
+            CinemaUiState.MAX_BROWSER_SCALE
+        )
+        val clampedBrowserDist = cinemaState.browserDistanceMeters.coerceIn(
+            CinemaUiState.MIN_BROWSER_DISTANCE_METERS,
+            CinemaUiState.MAX_BROWSER_DISTANCE_METERS
+        )
         return AmbientScreenFrame(
-            yawDeg = 0f,
-            pitchDeg = 0f,
-            distanceMeters = BROWSER_SURFACE_DISTANCE_M,
-            widthMeters = BROWSER_WIDTH_M + NAV_RAIL_WIDTH_M + NAV_RAIL_GAP_M,
-            heightMeters = BROWSER_HEIGHT_M,
-            offsetRightMeters = BROWSER_RIGHT_OFFSET_M - (NAV_RAIL_WIDTH_M + NAV_RAIL_GAP_M) * 0.5f,
-            offsetUpMeters = BROWSER_UP_OFFSET_M,
+            yawDeg = liveBrowserYawDeg,
+            pitchDeg = liveBrowserPitchDeg,
+            distanceMeters = clampedBrowserDist,
+            widthMeters = (BROWSER_WIDTH_M + NAV_RAIL_WIDTH_M + NAV_RAIL_GAP_M) * clampedBrowserScale,
+            heightMeters = BROWSER_HEIGHT_M * clampedBrowserScale,
+            offsetRightMeters = (BROWSER_RIGHT_OFFSET_M - (NAV_RAIL_WIDTH_M + NAV_RAIL_GAP_M) * 0.5f) * clampedBrowserScale,
+            offsetUpMeters = BROWSER_UP_OFFSET_M * clampedBrowserScale,
             isVideoMode = false
         )
     }
@@ -1231,26 +1347,46 @@ class MainActivity : AppSystemActivity() {
 
     /**
      * 安全协调 ExoPlayer 与 OpenXR `MediaPanel` `Surface` 的生产者切换：
-     * - 仅在 `VR_AMBIENT` 播放 2D/曲面视频时启用 `VideoAmbientSurfaceTee`（实时 15Hz 异步 PBO 视频边缘采色）；
-     * - 在透视、暗化透视或 VR180/360 下彻底释放 Tee，让 MediaCodec 零开销直出原始 OpenXR `Surface`；
-     * - 切换前后严格先解绑旧生产者再接入新生产者，避免 `ANativeWindow` 冲突；如 EGL 建链失败自动无感回落直出。
+     * - 在 `VR_AMBIENT` 2D/曲面氛围模式、真 HDR 片源（自动/强制 HDR10/HLG）或用户自定义色彩调节时启用
+     *   `VideoAmbientSurfaceTee`（实时 GLES 3.0 HDR→SDR 色调映射 + 调色 + 4Hz 异步 PBO 边缘采色）；
+     * - 纯 SDR 默认参数且非氛围模式下彻底释放 Tee，让 MediaCodec 零开销直出原始 OpenXR `Surface`；
+     * - 在 Tee 已存活状态下切换氛围开关或拖动 HDR/色彩滑块仅原子刷新着色器 uniform，0 闪断、0 重建 EGL。
      */
     private fun syncVideoSurfaceRouting(
         cinemaState: CinemaUiState,
-        playerState: PlayerUiState
+        playerState: PlayerUiState,
+        mediaSpecChanged: Boolean = false
     ) {
         val rawSurface = activeVideoSurface?.takeIf { it.isValid } ?: return
         val format = activeVideoFormat ?: playerState.activeFormat
+        val is2DProjection = isReshapable2DProjection(format.projection)
+        val isAmbient2D = cinemaState.environmentMode == EnvironmentMode.VR_AMBIENT && is2DProjection
         val shouldUseTee = playerState.isActive &&
-            cinemaState.environmentMode == EnvironmentMode.VR_AMBIENT &&
-            isReshapable2DProjection(format.projection) &&
+            VideoColorPipelinePolicy.needsGpuVideoTee(
+                isAmbient2DActive = isAmbient2D,
+                detected = playerState.videoColorInfo,
+                userConfig = cinemaState.videoColorConfig,
+                is2DProjection = is2DProjection
+            ) &&
             videoAmbientTeeFailedForSurface !== rawSurface
 
         if (shouldUseTee) {
             val existingTee = videoAmbientTee
             val existingInput = existingTee?.inputSurface
             if (existingTee != null && existingTee.rawOutputSurface === rawSurface && existingInput?.isValid == true) {
+                if (mediaSpecChanged) {
+                    existingTee.resetForNewMedia(playerState.videoColorInfo)
+                    environment3DManager?.clearLiveVideoFeed()
+                }
                 existingTee.updateStereoLayout(format.stereoLayout)
+                existingTee.setAmbientSamplingEnabled(isAmbient2D)
+                existingTee.updateColorInputs(
+                    detectedColor = playerState.videoColorInfo,
+                    userConfig = cinemaState.videoColorConfig
+                )
+                if (!isAmbient2D) {
+                    environment3DManager?.clearLiveVideoFeed()
+                }
                 viewModel.attachVideoSurface(existingInput)
                 return
             }
@@ -1261,8 +1397,26 @@ class MainActivity : AppSystemActivity() {
             val createdTee = VideoAmbientSurfaceTee.create(
                 rawOutputSurface = rawSurface,
                 initialStereoLayout = format.stereoLayout,
+                initialDetectedColor = playerState.videoColorInfo,
+                initialUserConfig = cinemaState.videoColorConfig,
+                initialAmbientSamplingEnabled = isAmbient2D,
                 onSampledRgbaFrame = { rgbaBottomUp, width, height ->
                     environment3DManager?.submitLiveVideoRgbaFrame(rgbaBottomUp, width, height)
+                },
+                onFrameDataSpaceDetected = { detected ->
+                    viewModel.reportHardwareVideoColorInfo(detected, source = "surfaceDataSpace")
+                },
+                onFatalGlError = {
+                    activityScope.launch {
+                        val currentTee = videoAmbientTee
+                        if (currentTee != null && currentTee.rawOutputSurface === rawSurface) {
+                            videoAmbientTeeFailedForSurface = rawSurface
+                            releaseVideoAmbientTee(detachFromPlayer = true)
+                            if (viewModel.playerState.value.isActive && rawSurface.isValid) {
+                                viewModel.attachVideoSurface(rawSurface)
+                            }
+                        }
+                    }
                 }
             )
             val teeInput = createdTee?.inputSurface
@@ -1302,43 +1456,80 @@ class MainActivity : AppSystemActivity() {
         return "${spec.itemId}|${spec.mediaSourceId}|${spec.playSessionId}|${spec.streamUrl}"
     }
 
-    /**
-     * 主屏圆柱中心位于 z = (BROWSER_SURFACE_DISTANCE_M - BROWSER_CYLINDER_RADIUS_M)，
-     * 使得 OpenXR SceneCylinderLayer 实际渲染的曲面精准落在正前方 z = 2.05m 处。
-     */
-    private fun computeBrowserCylinderCenter(): Vector3 {
-        return Vector3(
-            BROWSER_RIGHT_OFFSET_M,
-            BROWSER_UP_OFFSET_M,
-            BROWSER_SURFACE_DISTANCE_M - BROWSER_CYLINDER_RADIUS_M
+    private fun computeBrowserSpatialPlacement(cinemaState: CinemaUiState): BrowserSpatialPlacement {
+        return SpatialOverlayPolicy.computeBrowserAndNavRailPlacement(
+            yawDeg = liveBrowserYawDeg,
+            pitchDeg = liveBrowserPitchDeg,
+            distanceMeters = cinemaState.browserDistanceMeters,
+            scale = cinemaState.browserScale,
+            baseCylinderRadiusMeters = BROWSER_CYLINDER_RADIUS_M,
+            browserWidthMeters = BROWSER_WIDTH_M,
+            navRailWidthMeters = NAV_RAIL_WIDTH_M,
+            navRailGapMeters = NAV_RAIL_GAP_M,
+            rightOffsetMeters = BROWSER_RIGHT_OFFSET_M,
+            upOffsetMeters = BROWSER_UP_OFFSET_M
         )
     }
 
-    private fun computeBrowserPose(): Pose {
-        return Pose(computeBrowserCylinderCenter(), Quaternion.lookRotation(WORLD_FORWARD))
+    private fun BrowserSpatialPlacement.toBrowserPose(): Pose {
+        val fwd = Vector3(browserDirX, browserDirY, browserDirZ)
+        val up = Vector3(upX, upY, upZ)
+        return Pose(
+            Vector3(browserOriginX, browserOriginY, browserOriginZ),
+            Quaternion.lookRotation(fwd, up)
+        )
     }
 
-    /**
-     * 左翼导航栏与主屏严格共圆弧（同一圆心与 2.45m 半径），留 5.5cm 自然呼吸间隙。
-     */
-    private fun computeNavRailPose(): Pose {
-        val center = computeBrowserCylinderCenter()
-        val halfMainAngle = (BROWSER_WIDTH_M / 2f) / BROWSER_CYLINDER_RADIUS_M
-        val gapAngle = NAV_RAIL_GAP_M / BROWSER_CYLINDER_RADIUS_M
-        val halfNavAngle = (NAV_RAIL_WIDTH_M / 2f) / BROWSER_CYLINDER_RADIUS_M
-        val navAngle = -(halfMainAngle + gapAngle + halfNavAngle)
+    private fun BrowserSpatialPlacement.toNavRailPose(): Pose {
+        val navDir = Vector3(navDirX, navDirY, navDirZ)
+        val up = Vector3(upX, upY, upZ)
+        return Pose(
+            Vector3(navPosX, navPosY, navPosZ),
+            Quaternion.lookRotation(navDir, up)
+        )
+    }
 
-        val radialDir = Vector3(
-            sin(navAngle),
-            0f,
-            cos(navAngle)
+    private fun updateBrowserTransforms(
+        cinemaState: CinemaUiState,
+        forceUpdate: Boolean = false
+    ) {
+        val yaw = liveBrowserYawDeg
+        val pitch = liveBrowserPitchDeg
+        val dist = cinemaState.browserDistanceMeters.coerceIn(
+            CinemaUiState.MIN_BROWSER_DISTANCE_METERS,
+            CinemaUiState.MAX_BROWSER_DISTANCE_METERS
         )
-        val navPos = Vector3(
-            center.x + radialDir.x * BROWSER_CYLINDER_RADIUS_M,
-            center.y,
-            center.z + radialDir.z * BROWSER_CYLINDER_RADIUS_M
+        val scale = cinemaState.browserScale.coerceIn(
+            CinemaUiState.MIN_BROWSER_SCALE,
+            CinemaUiState.MAX_BROWSER_SCALE
         )
-        return Pose(navPos, Quaternion.lookRotation(radialDir))
+        val scaleChanged = scale != lastAppliedBrowserScale
+        val poseChanged = forceUpdate ||
+            yaw != lastAppliedBrowserYawDeg ||
+            pitch != lastAppliedBrowserPitchDeg ||
+            dist != lastAppliedBrowserDistanceMeters ||
+            scaleChanged
+        if (!poseChanged) return
+
+        lastAppliedBrowserYawDeg = yaw
+        lastAppliedBrowserPitchDeg = pitch
+        lastAppliedBrowserDistanceMeters = dist
+        lastAppliedBrowserScale = scale
+
+        val placement = computeBrowserSpatialPlacement(cinemaState)
+        mainBrowserEntity?.setComponent(Transform(placement.toBrowserPose()))
+        navRailEntity?.setComponent(Transform(placement.toNavRailPose()))
+        if (forceUpdate || scaleChanged) {
+            mainBrowserEntity?.setComponent(Scale(Vector3(scale, scale, scale)))
+            navRailEntity?.setComponent(Scale(Vector3(scale, scale, 1f)))
+        }
+    }
+
+    private fun applyLiveBrowserOrbitTransforms() {
+        val cinemaState = viewModel.uiState.value
+        val playerState = viewModel.playerState.value
+        updateBrowserTransforms(cinemaState)
+        environment3DManager?.updateScreenFrame(computeAmbientScreenFrame(cinemaState, playerState))
     }
 
     private fun applyLiveCinemaOrbitTransforms() {
@@ -1403,6 +1594,7 @@ class MainActivity : AppSystemActivity() {
         val pitch = liveScreenPitchDeg
         val dist = cinemaState.subtitleDistanceMeters
         val offset = cinemaState.subtitleVerticalOffsetDeg
+        val subScale = cinemaState.subtitleScale
         val screenDist = cinemaState.screenDistanceMeters
         val screenScale = cinemaState.screenScale
         val videoAspect = playerState.videoAspectRatio
@@ -1413,6 +1605,7 @@ class MainActivity : AppSystemActivity() {
             pitch == lastAppliedSubPitchDeg &&
             dist == lastAppliedSubDistanceMeters &&
             offset == lastAppliedSubVerticalOffsetDeg &&
+            subScale == lastAppliedSubScaleFactor &&
             screenDist == lastAppliedSubScreenDistanceMeters &&
             screenScale == lastAppliedSubScreenScale &&
             abs(videoAspect - lastAppliedSubVideoAspectRatio) <= VIDEO_ASPECT_RATIO_EPSILON &&
@@ -1424,6 +1617,7 @@ class MainActivity : AppSystemActivity() {
         lastAppliedSubPitchDeg = pitch
         lastAppliedSubDistanceMeters = dist
         lastAppliedSubVerticalOffsetDeg = offset
+        lastAppliedSubScaleFactor = subScale
         lastAppliedSubScreenDistanceMeters = screenDist
         lastAppliedSubScreenScale = screenScale
         lastAppliedSubVideoAspectRatio = videoAspect
@@ -1434,6 +1628,7 @@ class MainActivity : AppSystemActivity() {
             screenPitchDeg = pitch,
             subtitleDistanceMeters = dist,
             subtitleVerticalOffsetDeg = offset,
+            subtitleScaleFactor = subScale,
             screenDistanceMeters = screenDist,
             screenScale = screenScale,
             videoAspectRatio = videoAspect,
@@ -1680,6 +1875,9 @@ class MainActivity : AppSystemActivity() {
     }
 
     override fun onDestroy() {
+        isGripDraggingBrowser = false
+        isGripDraggingScreen = false
+        ThumbstickScrollAxisFilter.suppressScrollForBrowserDrag = false
         viewModel.registerRecordAudioPermissionRequester(null)
         ambientPaletteJob?.cancel()
         ambientPaletteJob = null
@@ -1737,11 +1935,11 @@ class MainActivity : AppSystemActivity() {
         private const val HUD_DISTANCE_M = 1.38f
         private const val HUD_RELATIVE_PITCH_DEG = -22.5f
 
-        // 独立播控抽屉面板（1.06m × 0.295m @ 800 dp/m -> 848dp × 236dp，仅打开抽屉或连播倒计时时显现并启用碰撞）
-        // 俯角同步回调至 -11.5°，紧凑悬停于播控胶囊正上方且不遮挡 2D 画面核心区域
-        private const val HUD_DRAWER_WIDTH_M = 1.06f
-        private const val HUD_DRAWER_HEIGHT_M = 0.295f
-        private const val HUD_DRAWER_RELATIVE_PITCH_DEG = -11.5f
+        // 独立播控悬浮面板（1.14m × 0.54m @ 800 dp/m -> 912dp × 432dp，0.92MP 轻量纹理；仅打开面板或连播倒计时时显现并启用碰撞）
+        // 俯角设为 -6.0°（半张角 11.07° -> 底沿 -17.07°，与 -18.25° 播控顶沿保持 1.18° / ~2.8cm 黄金悬空缝隙，顶沿 +5.07° 居中平视最放松）
+        private const val HUD_DRAWER_WIDTH_M = 1.14f
+        private const val HUD_DRAWER_HEIGHT_M = 0.54f
+        private const val HUD_DRAWER_RELATIVE_PITCH_DEG = -6.0f
 
         // 全画幅非碰撞 ASS/SRT 空间字幕画布（1.64m × 0.88m @ 800 dp/m -> 1312dp × 704dp，支持顶部/中部/底部与 \pos）
         private const val SUBTITLES_WIDTH_M = 1.64f
@@ -1773,6 +1971,26 @@ internal data class SubtitleSphericalPlacement(
     val baseCylinderRadiusMeters: Float = 0f
 )
 
+internal data class BrowserSpatialPlacement(
+    val clampedDistanceMeters: Float,
+    val clampedScale: Float,
+    val browserOriginX: Float,
+    val browserOriginY: Float,
+    val browserOriginZ: Float,
+    val browserDirX: Float,
+    val browserDirY: Float,
+    val browserDirZ: Float,
+    val navPosX: Float,
+    val navPosY: Float,
+    val navPosZ: Float,
+    val navDirX: Float,
+    val navDirY: Float,
+    val navDirZ: Float,
+    val upX: Float,
+    val upY: Float,
+    val upZ: Float
+)
+
 internal object SpatialOverlayPolicy {
 
     private const val MIN_EFFECTIVE_SUBTITLE_PITCH_DEG = -68f
@@ -1780,6 +1998,97 @@ internal object SpatialOverlayPolicy {
     private const val SUBTITLE_MIN_IN_FRONT_GAP_M = 0.14f
     private const val MIN_SAFE_SUBTITLE_DISTANCE_M = 1.05f
     private const val VR_SPHERE_RADIUS_M = 12.0f
+
+    /**
+     * 计算主界面曲面屏与左翼导航栏在任意球面环绕角 `(yawDeg, pitchDeg)`、视距与缩放比例下的严格共弧刚体位姿：
+     * - 当 `(yaw=0, pitch=0, dist=1.85m, scale=1.0)` 时与历史默认坐标完全一致；
+     * - 缩放 `scale` 同时按比例缩放主屏宽度、高度、圆柱半径、导航栏宽高及呼吸间隙，确保拖拽或调大调小永不错位、永不穿模。
+     */
+    fun computeBrowserAndNavRailPlacement(
+        yawDeg: Float = 0f,
+        pitchDeg: Float = 0f,
+        distanceMeters: Float = CinemaUiState.DEFAULT_BROWSER_DISTANCE_METERS,
+        scale: Float = CinemaUiState.DEFAULT_BROWSER_SCALE,
+        baseCylinderRadiusMeters: Float = 2.15f,
+        browserWidthMeters: Float = 2.12f,
+        navRailWidthMeters: Float = 0.40f,
+        navRailGapMeters: Float = 0.06f,
+        rightOffsetMeters: Float = 0.14f,
+        upOffsetMeters: Float = -0.02f
+    ): BrowserSpatialPlacement {
+        val clampedDist = distanceMeters.coerceIn(
+            CinemaUiState.MIN_BROWSER_DISTANCE_METERS,
+            CinemaUiState.MAX_BROWSER_DISTANCE_METERS
+        )
+        val clampedScale = scale.coerceIn(
+            CinemaUiState.MIN_BROWSER_SCALE,
+            CinemaUiState.MAX_BROWSER_SCALE
+        )
+        val yawRad = Math.toRadians(yawDeg.toDouble())
+        val pitchRad = Math.toRadians(pitchDeg.toDouble())
+        val sinY = sin(yawRad).toFloat()
+        val cosY = cos(yawRad).toFloat()
+        val sinP = sin(pitchRad).toFloat()
+        val cosP = cos(pitchRad).toFloat()
+
+        // 左手系 (+X 右, +Y 上, +Z 前) 正交局部基
+        val fwdX = sinY * cosP
+        val fwdY = sinP
+        val fwdZ = cosY * cosP
+
+        val rightX = cosY
+        val rightY = 0f
+        val rightZ = -sinY
+
+        val upX = -sinY * sinP
+        val upY = cosP
+        val upZ = -cosY * sinP
+
+        val scaledRadius = baseCylinderRadiusMeters * clampedScale
+        val rOff = rightOffsetMeters * clampedScale
+        val uOff = upOffsetMeters * clampedScale
+
+        val surfaceX = fwdX * clampedDist + rightX * rOff + upX * uOff
+        val surfaceY = fwdY * clampedDist + rightY * rOff + upY * uOff
+        val surfaceZ = fwdZ * clampedDist + rightZ * rOff + upZ * uOff
+
+        val originX = surfaceX - fwdX * scaledRadius
+        val originY = surfaceY - fwdY * scaledRadius
+        val originZ = surfaceZ - fwdZ * scaledRadius
+
+        val navAngleRad = -(((browserWidthMeters / 2f) + navRailGapMeters + (navRailWidthMeters / 2f)) /
+            baseCylinderRadiusMeters).toDouble()
+        val sinN = sin(navAngleRad).toFloat()
+        val cosN = cos(navAngleRad).toFloat()
+
+        val navDirX = rightX * sinN + fwdX * cosN
+        val navDirY = rightY * sinN + fwdY * cosN
+        val navDirZ = rightZ * sinN + fwdZ * cosN
+
+        val navPosX = originX + navDirX * scaledRadius
+        val navPosY = originY + navDirY * scaledRadius
+        val navPosZ = originZ + navDirZ * scaledRadius
+
+        return BrowserSpatialPlacement(
+            clampedDistanceMeters = clampedDist,
+            clampedScale = clampedScale,
+            browserOriginX = originX,
+            browserOriginY = originY,
+            browserOriginZ = originZ,
+            browserDirX = fwdX,
+            browserDirY = fwdY,
+            browserDirZ = fwdZ,
+            navPosX = navPosX,
+            navPosY = navPosY,
+            navPosZ = navPosZ,
+            navDirX = navDirX,
+            navDirY = navDirY,
+            navDirZ = navDirZ,
+            upX = upX,
+            upY = upY,
+            upZ = upZ
+        )
+    }
 
     fun isHudInteractive(
         playerHudVisible: Boolean,
@@ -1862,12 +2171,11 @@ internal object SpatialOverlayPolicy {
     }
 
     /**
-     * 银幕精确对齐 + 景深强制前置字幕位姿计算：
-     * 1. **永不落于视频后方**：精确计算当前 2D 平面或微曲面银幕（含圆柱左右边弧矢前凸 `sagitta`）
-     *    距离观者最近表面的真实距离，并将字幕距离严格限幅在 `nearestVideoSurfaceZ - 0.14m` 以内；
-     * 2. **ASS 顶/角精确匹配银幕尺寸**：在 `FLAT_2D` / `CURVED_2D` 下将字幕面板正中心对齐银幕中心，
-     *    并按当前视距比例投影出与银幕物理宽高完全一致的等比缩放系数 `uniformScale`（配合内部等比帧框，
-     *    保证 16:9 / 2.39:1 / 9:16 顶部与四角字幕均精准落位且字形 0% 拉伸）。
+     * 银幕精确对齐 + 景深强制前置 + 立体视差内收字幕位姿计算：
+     * 1. **永不落于视频后方**：将字幕距离严格限幅在 `screenDist - 0.14m` 以内；
+     * 2. **视差与弧度内收**：因字幕层恒定位于视频前方，双目 IPD 立体视差与曲面弧度会使 100% 投影角显得略大于视频层；
+     *    引入 `subtitleScaleFactor`（默认 `0.90f`，用户可调 `0.65..1.05`）将字幕层张角温和内收至视频层内侧，
+     *    同时在 `CURVED_2D` 下维持与银幕严格同心的曲率半径 `R_s = R_v * (d_sub / d_screen)`，绝不外溢或穿模！
      */
     fun computeScreenMatchedSubtitlePlacement(
         screenYawDeg: Float,
@@ -1880,7 +2188,8 @@ internal object SpatialOverlayPolicy {
         projection: VideoProjection,
         videoCylinderRadiusMeters: Float = 3.20f,
         baseSubtitleWidthMeters: Float = 1.64f,
-        baseSubtitleHeightMeters: Float = 0.88f
+        baseSubtitleHeightMeters: Float = 0.88f,
+        subtitleScaleFactor: Float = CinemaUiState.DEFAULT_SUBTITLE_SCALE
     ): SubtitleSphericalPlacement {
         val clampedUserSubDist = subtitleDistanceMeters.coerceIn(
             CinemaUiState.MIN_SUBTITLE_DISTANCE_METERS,
@@ -1889,6 +2198,10 @@ internal object SpatialOverlayPolicy {
         val clampedVerticalOffset = subtitleVerticalOffsetDeg.coerceIn(
             CinemaUiState.MIN_SUBTITLE_PITCH_OFFSET_DEG,
             CinemaUiState.MAX_SUBTITLE_PITCH_OFFSET_DEG
+        )
+        val clampedSubScale = subtitleScaleFactor.coerceIn(
+            CinemaUiState.MIN_SUBTITLE_SCALE,
+            CinemaUiState.MAX_SUBTITLE_SCALE
         )
 
         if (projection == VideoProjection.VR180 || projection == VideoProjection.VR360) {
@@ -1910,7 +2223,7 @@ internal object SpatialOverlayPolicy {
                 posX = dx * safeDist,
                 posY = dy * safeDist,
                 posZ = dz * safeDist,
-                uniformScale = 1f
+                uniformScale = clampedSubScale
             )
         }
 
@@ -1934,14 +2247,16 @@ internal object SpatialOverlayPolicy {
         val effectiveSubDist = minOf(clampedUserSubDist, maxAllowedSubDist)
             .coerceAtLeast(MIN_SAFE_SUBTITLE_DISTANCE_M)
 
-        // 将银幕物理宽高按视距角投影到字幕距离，计算覆盖完整画幅的等比缩放系数（字形零拉伸）
+        // 将银幕物理宽高按视距角投影到字幕距离，再乘以立体视差与弧度内收系数（默认 0.90），
+        // 使更靠前的字幕层在双目视角下略小于视频层、边界干净内收且字形零拉伸
         val projRatio = (effectiveSubDist / clampedScreenDist).coerceIn(0.25f, 1.0f)
-        val targetSubW = (videoW * projRatio).coerceIn(0.65f, 3.40f)
-        val targetSubH = (videoH * projRatio).coerceIn(0.45f, 2.30f)
+        val effectiveRatio = projRatio * clampedSubScale
+        val targetSubW = (videoW * effectiveRatio).coerceIn(0.55f, 3.40f)
+        val targetSubH = (videoH * effectiveRatio).coerceIn(0.38f, 2.30f)
         val uniformScale = maxOf(
             targetSubW / baseSubtitleWidthMeters.coerceAtLeast(0.2f),
             targetSubH / baseSubtitleHeightMeters.coerceAtLeast(0.2f)
-        ).coerceIn(0.55f, 2.40f)
+        ).coerceIn(0.42f, 2.40f)
 
         val effectivePitchDeg = screenPitchDeg.coerceIn(
             MIN_EFFECTIVE_SUBTITLE_PITCH_DEG,

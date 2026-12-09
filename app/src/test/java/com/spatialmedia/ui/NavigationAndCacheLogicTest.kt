@@ -13,6 +13,7 @@ import com.spatialmedia.domain.LibraryLatestShelf
 import com.spatialmedia.domain.LibraryViewMode
 import com.spatialmedia.domain.MediaItem
 import com.spatialmedia.domain.MediaLibrary
+import com.spatialmedia.domain.MediaPartItem
 import com.spatialmedia.domain.MediaSortBy
 import com.spatialmedia.domain.MediaType
 import com.spatialmedia.domain.PlaybackQueueEntry
@@ -34,9 +35,14 @@ import com.spatialmedia.ui.state.WebDavLibraryFilterPolicy
 import com.spatialmedia.ui.state.WebDavPinnedShortcutPolicy
 import com.spatialmedia.ui.state.WebDavScanDecisionPolicy
 import com.spatialmedia.ui.state.WebDavSettingsTargetPolicy
+import com.spatialmedia.ui.state.applyLocalPlaybackProgress
 import com.spatialmedia.ui.state.buildScrapeActivityEntry
+import com.spatialmedia.ui.state.clearDetailOverlayFields
 import com.spatialmedia.ui.state.filterAndSortMediaItems
 import com.spatialmedia.ui.state.prependScrapeActivity
+import com.spatialmedia.ui.state.resolveTargetSeasonId
+import com.spatialmedia.ui.state.sanitizeEmbyLibrariesForDiskCache
+import com.spatialmedia.ui.state.shouldClearDetailOverlayState
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
@@ -1253,6 +1259,172 @@ class NavigationAndCacheLogicTest {
         assertEquals(
             listOf("a"),
             WebDavLibraryFilterPolicy.filterItems(items, WebDavLibraryCategory.WATCHED, null).map { it.id }
+        )
+    }
+
+    // -------------------------------------------------------------------------
+    // 10. Zero-Leak Emby 视图缓存脱敏、隐私锁详情清理、多盘进度同步与选季防拉回
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `sanitizeEmbyLibrariesForDiskCache strips imageUrl to prevent server URL and api_key leakage`() {
+        val raw = listOf(
+            MediaLibrary(
+                id = "lib-movies",
+                name = "电影",
+                collectionType = "movies",
+                imageUrl = "https://private.emby.local:8920/emby/Items/lib-movies/Images/Primary?api_key=SECRET_TOKEN"
+            ),
+            MediaLibrary(
+                id = "lib-tv",
+                name = "剧集",
+                collectionType = "tvshows",
+                imageUrl = null
+            )
+        )
+
+        val sanitized = sanitizeEmbyLibrariesForDiskCache(raw)
+        assertEquals(2, sanitized.size)
+        assertEquals("lib-movies", sanitized[0].id)
+        assertEquals("电影", sanitized[0].name)
+        assertEquals("movies", sanitized[0].collectionType)
+        assertNull("Disk-cached MediaLibrary must never retain imageUrl with api_key", sanitized[0].imageUrl)
+        assertNull(sanitized[1].imageUrl)
+    }
+
+    @Test
+    fun `detail overlay cleanup detects collections, similar items, and focusedEpisodeId and clears all fields`() {
+        val simItem = sampleItem("sim-1", "关联推荐影片")
+        val colItem = sampleItem("col-1", "漫威合集", MediaType.FOLDER).copy(isCollection = true)
+        val partItem = MediaPartItem(partNumber = 1, badgeLabel = "CD1", item = sampleItem("part-1", "影片 CD1"))
+
+        assertFalse(shouldClearDetailOverlayState(CinemaUiState()))
+        assertTrue(shouldClearDetailOverlayState(CinemaUiState(detailCollections = listOf(colItem))))
+        assertTrue(shouldClearDetailOverlayState(CinemaUiState(detailSimilarItems = listOf(simItem))))
+        assertTrue(shouldClearDetailOverlayState(CinemaUiState(focusedEpisodeId = "ep-9")))
+        assertTrue(shouldClearDetailOverlayState(CinemaUiState(detailParts = listOf(partItem))))
+
+        val dirtyState = CinemaUiState(
+            detailParts = listOf(partItem),
+            detailCollections = listOf(colItem),
+            detailSimilarItems = listOf(simItem),
+            activeCollection = colItem,
+            collectionItems = listOf(simItem),
+            isCollectionLoading = true,
+            focusedEpisodeId = "ep-9",
+            detailBackDepth = 2
+        )
+        val cleared = clearDetailOverlayFields(dirtyState)
+        assertTrue(cleared.detailParts.isEmpty())
+        assertTrue(cleared.detailCollections.isEmpty())
+        assertTrue(cleared.detailSimilarItems.isEmpty())
+        assertNull(cleared.activeCollection)
+        assertTrue(cleared.collectionItems.isEmpty())
+        assertFalse(cleared.isCollectionLoading)
+        assertNull(cleared.focusedEpisodeId)
+        assertEquals(0, cleared.detailBackDepth)
+
+        // buildColdSwitchState 也必须一并清空所有详情叠加层隐私状态
+        val targetServer = ServerConfig(
+            id = "srv-public",
+            name = "公开服务器",
+            type = SourceType.EMBY,
+            baseUrl = "http://192.168.1.10:8096"
+        )
+        val switched = ServerSwitchStatePolicy.buildColdSwitchState(
+            current = dirtyState,
+            allServers = listOf(targetServer),
+            targetServer = targetServer
+        )
+        assertTrue(switched.detailParts.isEmpty())
+        assertTrue(switched.detailCollections.isEmpty())
+        assertTrue(switched.detailSimilarItems.isEmpty())
+        assertNull(switched.activeCollection)
+        assertTrue(switched.collectionItems.isEmpty())
+        assertNull(switched.focusedEpisodeId)
+        assertEquals(0, switched.detailBackDepth)
+    }
+
+    @Test
+    fun `applyLocalPlaybackProgress refreshes multi-part detailParts, collectionItems, and detailSimilarItems`() {
+        val cd1 = sampleItem("part-cd1", "指环王 CD1")
+        val cd2 = sampleItem("part-cd2", "指环王 CD2")
+        val sim = sampleItem("sim-1", "霍比特人")
+        val initial = CinemaUiState(
+            selectedItem = cd1,
+            detailParts = listOf(
+                MediaPartItem(1, "CD1", cd1),
+                MediaPartItem(2, "CD2", cd2)
+            ),
+            collectionItems = listOf(cd2, sim),
+            detailSimilarItems = listOf(cd2, sim)
+        )
+
+        val midPlayback = applyLocalPlaybackProgress(
+            state = initial,
+            itemId = "part-cd2",
+            positionMs = 1_500_000L,
+            durationMs = 7_200_000L,
+            played = false
+        )
+        assertEquals(0L, midPlayback.detailParts[0].item.positionMs)
+        assertEquals(1_500_000L, midPlayback.detailParts[1].item.positionMs)
+        assertFalse(midPlayback.detailParts[1].item.played)
+        assertEquals(1_500_000L, midPlayback.collectionItems.first { it.id == "part-cd2" }.positionMs)
+        assertEquals(1_500_000L, midPlayback.detailSimilarItems.first { it.id == "part-cd2" }.positionMs)
+
+        val completed = applyLocalPlaybackProgress(
+            state = midPlayback,
+            itemId = "part-cd2",
+            positionMs = 7_100_000L,
+            durationMs = 7_200_000L,
+            played = true
+        )
+        assertTrue(completed.detailParts[1].item.played)
+        assertEquals(0L, completed.detailParts[1].item.positionMs)
+        assertTrue(completed.collectionItems.first { it.id == "part-cd2" }.played)
+        assertTrue(completed.detailSimilarItems.first { it.id == "part-cd2" }.played)
+    }
+
+    @Test
+    fun `resolveTargetSeasonId preserves user explicit season selection against late focus season`() {
+        val seasons = listOf(
+            Season("s1", "series-1", "第 1 季", 1),
+            Season("s2", "series-1", "第 2 季", 2),
+            Season("s3", "series-1", "第 3 季", 3)
+        )
+
+        // 用户未显式切季时：优先定位到目标聚焦季（例如从继续观看进入第 2 季）
+        assertEquals(
+            "s2",
+            resolveTargetSeasonId(
+                seasons = seasons,
+                currentSelectedSeasonId = "s1",
+                targetSeasonNumber = 2,
+                userExplicitlySelectedSeason = false
+            )
+        )
+
+        // 用户已显式选中有效季（第 3 季）时：延迟到达的 targetSeasonNumber=2 不得将其强行拉回
+        assertEquals(
+            "s3",
+            resolveTargetSeasonId(
+                seasons = seasons,
+                currentSelectedSeasonId = "s3",
+                targetSeasonNumber = 2,
+                userExplicitlySelectedSeason = true
+            )
+        )
+
+        // 若旧选中季已不在有效列表中，则安全回落到目标季或首季
+        assertEquals(
+            "s2",
+            resolveTargetSeasonId(
+                seasons = seasons,
+                currentSelectedSeasonId = "s-stale",
+                targetSeasonNumber = 2,
+                userExplicitlySelectedSeason = true
+            )
         )
     }
 }

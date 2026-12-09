@@ -58,6 +58,8 @@ import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Mic
 import androidx.compose.material.icons.rounded.QrCode2
 import androidx.compose.material.icons.rounded.Refresh
+import androidx.compose.material.icons.rounded.Remove
+import androidx.compose.material.icons.rounded.Replay
 import androidx.compose.material.icons.rounded.Search
 import androidx.compose.material.icons.rounded.Star
 import androidx.compose.material.icons.rounded.StarOutline
@@ -120,7 +122,7 @@ private enum class SettingsTab(val label: String, val icon: ImageVector) {
     SOURCES("媒体源与隐私", Icons.Rounded.Dns),
     SCRAPER("刮削与扫描", Icons.Rounded.AutoAwesome),
     VOICE("语音搜索", Icons.Rounded.Mic),
-    CONTROLS("操控防漂移", Icons.Rounded.Tune),
+    CONTROLS("界面与操控", Icons.Rounded.Tune),
     SUBTITLES("字幕偏好", Icons.Rounded.Subtitles),
     DIAGNOSTICS("诊断日志", Icons.Rounded.BugReport)
 }
@@ -815,6 +817,9 @@ internal fun SettingsOverlayModal(
     onToggleServerLocked: (String) -> Unit = {},
     onRequestUnlockServer: (String?) -> Unit = {},
     onUpdateControllerAntiDrift: (ControllerAntiDriftConfig) -> Unit = {},
+    onUpdateBrowserDistance: (Float) -> Unit = {},
+    onUpdateBrowserScale: (Float) -> Unit = {},
+    onResetBrowserDisplay: () -> Unit = {},
     onSaveVoiceAsrSettings: (appId: String, accessToken: String, resourceId: String) -> Unit = { _, _, _ -> },
     onTestVoiceAsrConnection: (appId: String, accessToken: String, resourceId: String) -> Unit = { _, _, _ -> },
     onClearVoiceAsrNotice: () -> Unit = {}
@@ -1179,7 +1184,14 @@ internal fun SettingsOverlayModal(
                         SettingsTab.CONTROLS -> {
                             ControllerAntiDriftTab(
                                 config = state.controllerAntiDrift,
-                                onUpdateConfig = onUpdateControllerAntiDrift
+                                browserDistanceMeters = state.browserDistanceMeters,
+                                browserScale = state.browserScale,
+                                browserYawDeg = state.browserYawDeg,
+                                browserPitchDeg = state.browserPitchDeg,
+                                onUpdateConfig = onUpdateControllerAntiDrift,
+                                onUpdateBrowserDistance = onUpdateBrowserDistance,
+                                onUpdateBrowserScale = onUpdateBrowserScale,
+                                onResetBrowserDisplay = onResetBrowserDisplay
                             )
                         }
 
@@ -2533,14 +2545,96 @@ private fun VoiceSearchSettingsTab(
 @Composable
 private fun ControllerAntiDriftTab(
     config: ControllerAntiDriftConfig,
-    onUpdateConfig: (ControllerAntiDriftConfig) -> Unit
+    browserDistanceMeters: Float,
+    browserScale: Float,
+    browserYawDeg: Float,
+    browserPitchDeg: Float,
+    onUpdateConfig: (ControllerAntiDriftConfig) -> Unit,
+    onUpdateBrowserDistance: (Float) -> Unit,
+    onUpdateBrowserScale: (Float) -> Unit,
+    onResetBrowserDisplay: () -> Unit
 ) {
+    val isBrowserDefault = abs(browserDistanceMeters - CinemaUiState.DEFAULT_BROWSER_DISTANCE_METERS) < 0.01f &&
+        abs(browserScale - CinemaUiState.DEFAULT_BROWSER_SCALE) < 0.01f &&
+        abs(browserYawDeg) < 0.5f &&
+        abs(browserPitchDeg) < 0.5f
+
     Column(
         modifier = Modifier
             .fillMaxSize()
             .verticalScroll(rememberScrollState()),
         verticalArrangement = Arrangement.spacedBy(20.dp)
     ) {
+        // 主界面空间距离与尺寸设置卡片
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(24.dp),
+            color = SpatialPalette.ElevatedGlass,
+            border = BorderStroke(1.dp, SpatialPalette.GlassRimBrush)
+        ) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp, vertical = 20.dp),
+                verticalArrangement = Arrangement.spacedBy(16.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        Text(
+                            text = "主界面空间布局",
+                            style = MaterialTheme.typography.headlineSmall,
+                            color = SpatialPalette.TextPrimary
+                        )
+                        Text(
+                            text = "调整主面板与左侧导航栏的观看距离与尺寸，实时生效并自动保存。在主界面按住任一手柄侧扳机即可自由拖拽位置，拖拽时上下推摇杆可实时拉远或拉近。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = SpatialPalette.TextSecondary
+                        )
+                    }
+                    Spacer(modifier = Modifier.width(16.dp))
+                    SpatialSecondaryGlassButton(
+                        text = "复位主界面",
+                        icon = Icons.Rounded.Replay,
+                        enabled = !isBrowserDefault,
+                        height = 40.dp,
+                        horizontalPadding = 16.dp,
+                        onClick = onResetBrowserDisplay
+                    )
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(20.dp)
+                ) {
+                    BrowserSpatialSliderCard(
+                        title = "主界面距离",
+                        valueText = String.format(Locale.US, "%.2f 米", browserDistanceMeters),
+                        value = browserDistanceMeters,
+                        valueRange = CinemaUiState.MIN_BROWSER_DISTANCE_METERS..CinemaUiState.MAX_BROWSER_DISTANCE_METERS,
+                        step = 0.05f,
+                        onValueChange = onUpdateBrowserDistance,
+                        modifier = Modifier.weight(1f)
+                    )
+                    BrowserSpatialSliderCard(
+                        title = "主界面尺寸",
+                        valueText = "${(browserScale * 100f).roundToInt()}%",
+                        value = browserScale,
+                        valueRange = CinemaUiState.MIN_BROWSER_SCALE..CinemaUiState.MAX_BROWSER_SCALE,
+                        step = 0.05f,
+                        onValueChange = onUpdateBrowserScale,
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+            }
+        }
+
         // 非技术化 Apple 风格清晰页头
         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
             Text(
@@ -2621,6 +2715,83 @@ private fun ControllerAntiDriftTab(
                     text = "所有调整均即时生效且自动加密保存。调至 100% 时仅屏蔽对应手柄的摇杆漂移位移，食指扳机、侧扳机、A/B/X/Y 按键与射线点击均 100% 照常可用。",
                     style = MaterialTheme.typography.bodySmall,
                     color = SpatialPalette.TextSecondary
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun BrowserSpatialSliderCard(
+    title: String,
+    valueText: String,
+    value: Float,
+    valueRange: ClosedFloatingPointRange<Float>,
+    step: Float,
+    onValueChange: (Float) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(18.dp),
+        color = SpatialPalette.ObsidianSurfaceSubtle,
+        border = BorderStroke(0.9.dp, SpatialPalette.GlassBorder)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(horizontal = 16.dp, vertical = 14.dp),
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Text(
+                    text = title,
+                    style = MaterialTheme.typography.titleMedium,
+                    color = SpatialPalette.TextPrimary
+                )
+                Text(
+                    text = valueText,
+                    style = tabularNumberStyle(MaterialTheme.typography.titleMedium),
+                    fontWeight = FontWeight.SemiBold,
+                    color = SpatialPalette.TextPrimary
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                SpatialGlassIconButton(
+                    icon = Icons.Rounded.Remove,
+                    contentDescription = "减小$title",
+                    size = 36.dp,
+                    iconSize = 18.dp,
+                    enabled = value > valueRange.start + 0.001f,
+                    onClick = { onValueChange((value - step).coerceIn(valueRange.start, valueRange.endInclusive)) }
+                )
+                Slider(
+                    value = value.coerceIn(valueRange.start, valueRange.endInclusive),
+                    onValueChange = { onValueChange(it.coerceIn(valueRange.start, valueRange.endInclusive)) },
+                    valueRange = valueRange,
+                    modifier = Modifier.weight(1f),
+                    colors = SliderDefaults.colors(
+                        thumbColor = SpatialPalette.PrimaryButtonBg,
+                        activeTrackColor = SpatialPalette.PrimaryButtonBg,
+                        inactiveTrackColor = SpatialPalette.ProgressTrack
+                    )
+                )
+                SpatialGlassIconButton(
+                    icon = Icons.Rounded.Add,
+                    contentDescription = "增大$title",
+                    size = 36.dp,
+                    iconSize = 18.dp,
+                    enabled = value < valueRange.endInclusive - 0.001f,
+                    onClick = { onValueChange((value + step).coerceIn(valueRange.start, valueRange.endInclusive)) }
                 )
             }
         }
@@ -3536,6 +3707,13 @@ private fun SubtitlesPreferencesTab(
                 color = SpatialPalette.TextMuted,
                 modifier = Modifier.align(Alignment.TopStart)
             )
+            Text(
+                text = "字幕层比例 ${(state.subtitleScale * 100f).roundToInt()}% · 播放时可在「音轨字幕」微调",
+                style = tabularNumberStyle(MaterialTheme.typography.labelSmall),
+                fontSize = 12.sp,
+                color = SpatialPalette.TextMuted,
+                modifier = Modifier.align(Alignment.TopEnd)
+            )
 
             Box(
                 modifier = Modifier
@@ -3581,7 +3759,7 @@ private fun SubtitlesPreferencesTab(
                             color = SpatialPalette.TextPrimary
                         )
                         Text(
-                            text = "${state.subtitleFontSizeSp.toInt()} sp",
+                            text = "${state.subtitleFontSizeSp.roundToInt()} sp",
                             style = tabularNumberStyle(MaterialTheme.typography.titleMedium),
                             color = SpatialPalette.TextPrimary
                         )
@@ -3631,7 +3809,7 @@ private fun SubtitlesPreferencesTab(
                             color = SpatialPalette.TextPrimary
                         )
                         Text(
-                            text = "${(state.subtitleBgAlpha * 100).toInt()}%",
+                            text = "${(state.subtitleBgAlpha * 100f).roundToInt()}%",
                             style = tabularNumberStyle(MaterialTheme.typography.titleMedium),
                             color = SpatialPalette.TextPrimary
                         )

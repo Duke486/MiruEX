@@ -20,12 +20,13 @@ sealed interface ThumbstickPlaybackAction {
  * 1. **严格防串轴（Sticky Cardinal Axis-Lock）**：
  *    - `NONE` 态下若同时收到水平与垂直方向位（斜向入场），直接拒绝；
  *    - 退出某一轴向后施加 `160ms` 正交冷却，阻止松手回弹误触另一轴（如快进松手误碰音量）；
- *    - 垂直调音需纯垂直持续按住 `110ms` 后才锁定 `VERTICAL_VOLUME` 并触发首个 ±1% 步进；
+ *    - 垂直调音需纯垂直持续按住 `45ms` 后才锁定 `VERTICAL_VOLUME` 并触发首个 ±1% 步进；
  *    - 一旦锁定 `HORIZONTAL_SEEK` 或 `VERTICAL_VOLUME`，完全忽略正交方向位，直至四向全部归零才解锁；
  * 2. **4XVR 风格水平快进/微进度物理曲线**：
  *    - 短拨松手（`< 240ms`）：单次瞬移 `±15s`（`QuickSeek`）；
- *    - 长按（`>= 240ms`）：进入 `MicroScrub` 预览态，保持按住期间以 `v = min(5 + 18*t, max(12, duration * 0.045))`
- *      平滑加速计算目标时间戳并约 30fps（33ms）推送悬浮预览，**绝不频繁调用解码器 seekTo**；
+ *    - 长按（`>= 240ms`）：进入 `MicroScrub` 预览态，幅度直接从 `±15s` 起计（与短拨无缝衔接），
+ *      保持按住期间以 `v = min(7.5 + 34*t, max(20, duration * 0.072))` 平滑加速计算目标时间戳并约 30fps（33ms）
+ *      推送悬浮预览，**绝不频繁调用解码器 seekTo**；
  *    - 松手或反向瞬间仅发射一次 `MicroScrubCommit(targetPositionMs)` 精准跳转。
  */
 class ThumbstickPlaybackController(
@@ -308,7 +309,8 @@ class ThumbstickPlaybackController(
         durationMs: Long
     ): Long {
         val safeDuration = durationMs.coerceAtLeast(0L)
-        if (!inMicroScrubMode) {
+        val enteringMicroScrub = !inMicroScrubMode
+        if (enteringMicroScrub) {
             inMicroScrubMode = true
             originPosMs = if (safeDuration > 0L) {
                 currentPositionMs.coerceIn(0L, safeDuration)
@@ -316,19 +318,28 @@ class ThumbstickPlaybackController(
                 currentPositionMs.coerceAtLeast(0L)
             }
             lastTargetPosMs = originPosMs
-            accumulatedDeltaSec = 0.0
+            // 跨过 240ms 阈值进入长推态时直接从 ±15s 起计，与短拨 ±15s 无缝衔接
+            accumulatedDeltaSec = horizDirection * MICRO_SCRUB_INITIAL_OFFSET_SEC
         }
 
-        val elapsedHoldSec = ((nowMs - horizHoldStartMs - MICRO_SCRUB_HOLD_THRESHOLD_MS).coerceAtLeast(0L)) / 1000.0
-        val dtSec = ((nowMs - lastTickMs).coerceIn(1L, 80L)) / 1000.0
+        val thresholdCrossMs = horizHoldStartMs + MICRO_SCRUB_HOLD_THRESHOLD_MS
+        val elapsedHoldMs = (nowMs - thresholdCrossMs).coerceAtLeast(0L)
+        val elapsedHoldSec = elapsedHoldMs / 1000.0
+        val dtSec = if (enteringMicroScrub) {
+            elapsedHoldMs.coerceIn(0L, 80L) / 1000.0
+        } else {
+            ((nowMs - lastTickMs).coerceIn(1L, 80L)) / 1000.0
+        }
         lastTickMs = nowMs
 
-        val vAbs = BASE_SCRUB_SPEED_SEC_PER_SEC + SCRUB_ACCEL_SEC_PER_SEC2 * elapsedHoldSec
-        val durationSec = (safeDuration / 1000.0).coerceAtLeast(1.0)
-        val vMax = maxOf(MIN_MAX_SCRUB_SPEED_SEC_PER_SEC, durationSec * DURATION_MAX_SPEED_RATIO)
-        val speed = minOf(vAbs, vMax)
+        if (dtSec > 0.0) {
+            val vAbs = BASE_SCRUB_SPEED_SEC_PER_SEC + SCRUB_ACCEL_SEC_PER_SEC2 * elapsedHoldSec
+            val durationSec = (safeDuration / 1000.0).coerceAtLeast(1.0)
+            val vMax = maxOf(MIN_MAX_SCRUB_SPEED_SEC_PER_SEC, durationSec * DURATION_MAX_SPEED_RATIO)
+            val speed = minOf(vAbs, vMax)
+            accumulatedDeltaSec += horizDirection * speed * dtSec
+        }
 
-        accumulatedDeltaSec += horizDirection * speed * dtSec
         val rawTargetMs = originPosMs + (accumulatedDeltaSec * 1000.0).toLong()
         val clampedTargetMs = if (safeDuration > 0L) {
             rawTargetMs.coerceIn(0L, safeDuration)
@@ -400,13 +411,14 @@ class ThumbstickPlaybackController(
 
     companion object {
         const val QUICK_SEEK_STEP_MS = 15_000L
+        const val MICRO_SCRUB_INITIAL_OFFSET_SEC = QUICK_SEEK_STEP_MS / 1000.0
         const val MICRO_SCRUB_HOLD_THRESHOLD_MS = 240L
         const val MICRO_SCRUB_PREVIEW_INTERVAL_MS = 33L
         const val ORTHOGONAL_COOLDOWN_MS = 160L
         const val VERTICAL_CONFIRM_HOLD_MS = 45L
-        const val BASE_SCRUB_SPEED_SEC_PER_SEC = 6.0
-        const val SCRUB_ACCEL_SEC_PER_SEC2 = 26.0
-        const val MIN_MAX_SCRUB_SPEED_SEC_PER_SEC = 15.0
-        const val DURATION_MAX_SPEED_RATIO = 0.058
+        const val BASE_SCRUB_SPEED_SEC_PER_SEC = 7.5
+        const val SCRUB_ACCEL_SEC_PER_SEC2 = 34.0
+        const val MIN_MAX_SCRUB_SPEED_SEC_PER_SEC = 20.0
+        const val DURATION_MAX_SPEED_RATIO = 0.072
     }
 }

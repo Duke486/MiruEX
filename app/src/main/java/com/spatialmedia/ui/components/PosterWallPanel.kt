@@ -75,13 +75,17 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.runtime.snapshotFlow
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -109,6 +113,7 @@ import com.spatialmedia.domain.LibraryLatestShelf
 import com.spatialmedia.domain.LibraryViewMode
 import com.spatialmedia.domain.MediaItem
 import com.spatialmedia.domain.MediaLibrary
+import com.spatialmedia.domain.MediaPartItem
 import com.spatialmedia.domain.MediaSortBy
 import com.spatialmedia.domain.MediaType
 import com.spatialmedia.domain.PosterCardAspect
@@ -166,6 +171,11 @@ fun PosterWallPanel(
     onSelectSeason: (String) -> Unit,
     onPlayItem: (MediaItem) -> Unit,
     onPlayEpisode: (Episode) -> Unit,
+    onPlayMediaPart: (MediaPartItem, Boolean) -> Unit = { part, restart ->
+        onPlayItem(if (restart) part.item.copy(playbackPositionTicks = 0L) else part.item)
+    },
+    onOpenCollection: (MediaItem) -> Unit = {},
+    onCloseCollection: () -> Unit = onCloseItem,
     onDismissStatus: () -> Unit,
     onCloseSettings: () -> Unit,
     onOpenSettings: () -> Unit,
@@ -245,6 +255,9 @@ fun PosterWallPanel(
     onRelockPrivacySession: () -> Unit = {},
     onToggleServerLocked: (String) -> Unit = {},
     onUpdateControllerAntiDrift: (ControllerAntiDriftConfig) -> Unit = {},
+    onUpdateBrowserDistance: (Float) -> Unit = {},
+    onUpdateBrowserScale: (Float) -> Unit = {},
+    onResetBrowserDisplay: () -> Unit = {},
     onRetryConnection: () -> Unit = {},
     getSavedScrollAnchor: (String) -> ScrollAnchor? = { null },
     modifier: Modifier = Modifier
@@ -268,7 +281,7 @@ fun PosterWallPanel(
         (state.serverConnectionStatus == ServerConnectionStatus.CONNECTING ||
             state.isTestingServer ||
             state.serverConnectionStatus == ServerConnectionStatus.FAILED)
-    val isDetailVisible = state.selectedItem != null
+    val isDetailVisible = state.selectedItem != null || state.activeCollection != null
     val hasModalOverlay = state.showSettings || state.showScrapeDetailSheet || state.showPinUnlockModal
     val isCatalogCoveredByFullPage = isWebDavFilesVisible || isDetailVisible
     val isCatalogForeground = !showOnboarding &&
@@ -409,6 +422,7 @@ fun PosterWallPanel(
                                     state = state,
                                     onNavigateDir = onNavigateWebDavDir,
                                     onNavigateUp = onNavigateWebDavUp,
+                                    onCloseBrowser = onCloseWebDavBrowser,
                                     onToggleFavoriteDir = onToggleFavoriteWebDavDir,
                                     onTogglePinnedDir = onTogglePinnedWebDavDir,
                                     onSelectBrowseLayout = onSelectWebDavBrowseLayout,
@@ -423,34 +437,66 @@ fun PosterWallPanel(
                     }
                 }
 
-                // Layer 1：沉浸式影片详情全屏视图
+                // Layer 1：沉浸式影片详情 / 合集全屏视图
                 val detailItem = state.selectedItem
+                val activeCol = state.activeCollection
                 if (detailItem != null && !isAllServersLockedGate) {
-                    Box(
-                        modifier = Modifier
-                            .fillMaxSize()
-                            .clickable(
-                                interactionSource = remember { MutableInteractionSource() },
-                                indication = null,
-                                onClick = {}
+                    key(detailItem.id) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    onClick = {}
+                                )
+                        ) {
+                            ItemDetailView(
+                                item = detailItem,
+                                seasons = state.seasons,
+                                selectedSeasonId = state.selectedSeasonId,
+                                episodes = state.episodes,
+                                isLoading = state.isDetailLoading,
+                                onBack = onCloseItem,
+                                onPlayItem = onPlayItem,
+                                onSelectSeason = onSelectSeason,
+                                onPlayEpisode = onPlayEpisode,
+                                detailParts = state.detailParts,
+                                detailCollections = state.detailCollections,
+                                detailSimilarItems = state.detailSimilarItems,
+                                posterAspect = if (isWebDavSource) PosterCardAspect.PORTRAIT else state.embyPosterAspect,
+                                onPlayMediaPart = onPlayMediaPart,
+                                onOpenCollection = onOpenCollection,
+                                onOpenSimilarItem = onOpenItem,
+                                focusedEpisodeId = state.focusedEpisodeId,
+                                episodeViewMode = state.episodeViewMode,
+                                onUpdateEpisodeViewMode = onUpdateEpisodeViewMode,
+                                isWebDavSource = isWebDavSource,
+                                isRematching = state.isRematchingItem,
+                                onManualRematchTmdb = onManualRematchTmdb
                             )
-                    ) {
-                        ItemDetailView(
-                            item = detailItem,
-                            seasons = state.seasons,
-                            selectedSeasonId = state.selectedSeasonId,
-                            episodes = state.episodes,
-                            isLoading = state.isDetailLoading,
-                            onBack = onCloseItem,
-                            onPlayItem = onPlayItem,
-                            onSelectSeason = onSelectSeason,
-                            onPlayEpisode = onPlayEpisode,
-                            episodeViewMode = state.episodeViewMode,
-                            onUpdateEpisodeViewMode = onUpdateEpisodeViewMode,
-                            isWebDavSource = isWebDavSource,
-                            isRematching = state.isRematchingItem,
-                            onManualRematchTmdb = onManualRematchTmdb
-                        )
+                        }
+                    }
+                } else if (activeCol != null && !isAllServersLockedGate) {
+                    key(activeCol.id) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .clickable(
+                                    interactionSource = remember { MutableInteractionSource() },
+                                    indication = null,
+                                    onClick = {}
+                                )
+                        ) {
+                            CollectionDetailOverlay(
+                                collection = activeCol,
+                                items = state.collectionItems,
+                                isLoading = state.isCollectionLoading,
+                                posterAspect = if (isWebDavSource) PosterCardAspect.PORTRAIT else state.embyPosterAspect,
+                                onBack = onCloseCollection,
+                                onOpenItem = onOpenItem
+                            )
+                        }
                     }
                 }
             }
@@ -495,6 +541,9 @@ fun PosterWallPanel(
                     onToggleServerLocked = onToggleServerLocked,
                     onRequestUnlockServer = onRequestUnlockServer,
                     onUpdateControllerAntiDrift = onUpdateControllerAntiDrift,
+                    onUpdateBrowserDistance = onUpdateBrowserDistance,
+                    onUpdateBrowserScale = onUpdateBrowserScale,
+                    onResetBrowserDisplay = onResetBrowserDisplay,
                     onSaveVoiceAsrSettings = onSaveVoiceAsrSettings,
                     onTestVoiceAsrConnection = onTestVoiceAsrConnection,
                     onClearVoiceAsrNotice = onClearVoiceAsrNotice
@@ -1058,6 +1107,12 @@ private fun CatalogBrowserView(
             firstVisibleItemScrollOffset = initialAnchor?.firstVisibleItemScrollOffset ?: 0
         )
     }
+    val coroutineScope = rememberCoroutineScope()
+    val showScrollToTop by remember(gridState) {
+        derivedStateOf {
+            gridState.firstVisibleItemIndex > 0 || gridState.firstVisibleItemScrollOffset > 280
+        }
+    }
 
     var restoredAnchorForKey by remember(gridStateKey) { mutableStateOf(false) }
     val hasAnyHomeShelves = state.homeLatestMovies.isNotEmpty() ||
@@ -1215,6 +1270,9 @@ private fun CatalogBrowserView(
         !isCatalogFiltered &&
         heroCandidates.isNotEmpty()
 
+    val showFixedFolderBack = isEmbyFoldersView && state.embyFolderStack.isNotEmpty()
+
+    Box(modifier = Modifier.fillMaxSize()) {
     Column(
         modifier = Modifier
             .fillMaxSize()
@@ -1225,8 +1283,9 @@ private fun CatalogBrowserView(
         CatalogEditorialTopBar(
             libraryName = topBarTitle,
             countBadgeText = countBadgeText,
+            reserveFixedBackSpace = showFixedFolderBack,
             isWebDavSource = isWebDavSource,
-            showShuffleButton = isTypedOrLibraryView && !isSearching,
+            showShuffleButton = !isSearching && (isTypedOrLibraryView || (isInfuseHome && state.libraries.isNotEmpty())),
             showSortControl = showSortControl,
             sortTrayExpanded = sortTrayExpanded,
             isBusy = (state.isLoading && state.items.isNotEmpty()) || effectiveTaskBanner?.isActive == true,
@@ -1262,7 +1321,7 @@ private fun CatalogBrowserView(
             )
         }
 
-        // 展开式极简排序与正序/倒序托盘（纯 Compose 树内动画，绝不使用 Android Popup）
+        // 展开式排序与正序/倒序托盘（点选任意排序维度或方向均保持展开不误收起，仅主动点击收起或再点排序键时关闭）
         AnimatedVisibility(
             visible = sortTrayExpanded && showSortControl,
             enter = expandVertically() + fadeIn(),
@@ -1291,43 +1350,52 @@ private fun CatalogBrowserView(
                                 ToolbarSegmentPill(
                                     label = sortByLabel(option),
                                     selected = state.sortBy == option,
-                                    onClick = {
-                                        onUpdateSort(option)
-                                        sortTrayExpanded = false
-                                    }
+                                    onClick = { onUpdateSort(option) }
                                 )
                             }
                         }
                     }
 
-                    Surface(
-                        shape = SpatialPalette.PillShape,
-                        color = SpatialPalette.SegmentedTrackBg,
-                        border = BorderStroke(0.9.dp, SpatialPalette.GlassRimBrush)
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(4.dp),
-                            horizontalArrangement = Arrangement.spacedBy(4.dp),
-                            verticalAlignment = Alignment.CenterVertically
+                    if (state.sortBy == MediaSortBy.RANDOM) {
+                        SpatialSecondaryGlassButton(
+                            text = "重新洗牌",
+                            icon = Icons.Rounded.Refresh,
+                            height = 40.dp,
+                            horizontalPadding = 16.dp,
+                            onClick = { onUpdateSort(MediaSortBy.RANDOM) }
+                        )
+                    } else {
+                        Surface(
+                            shape = SpatialPalette.PillShape,
+                            color = SpatialPalette.SegmentedTrackBg,
+                            border = BorderStroke(0.9.dp, SpatialPalette.GlassRimBrush)
                         ) {
-                            ToolbarSegmentPill(
-                                label = "↓ 倒序",
-                                selected = state.sortDirection == SortDirection.DESCENDING,
-                                onClick = {
-                                    onUpdateSortDirection(SortDirection.DESCENDING)
-                                    sortTrayExpanded = false
-                                }
-                            )
-                            ToolbarSegmentPill(
-                                label = "↑ 正序",
-                                selected = state.sortDirection == SortDirection.ASCENDING,
-                                onClick = {
-                                    onUpdateSortDirection(SortDirection.ASCENDING)
-                                    sortTrayExpanded = false
-                                }
-                            )
+                            Row(
+                                modifier = Modifier.padding(4.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                ToolbarSegmentPill(
+                                    label = "↓ 倒序",
+                                    selected = state.sortDirection == SortDirection.DESCENDING,
+                                    onClick = { onUpdateSortDirection(SortDirection.DESCENDING) }
+                                )
+                                ToolbarSegmentPill(
+                                    label = "↑ 正序",
+                                    selected = state.sortDirection == SortDirection.ASCENDING,
+                                    onClick = { onUpdateSortDirection(SortDirection.ASCENDING) }
+                                )
+                            }
                         }
                     }
+
+                    SpatialSecondaryGlassButton(
+                        text = "收起",
+                        icon = Icons.Rounded.Close,
+                        height = 40.dp,
+                        horizontalPadding = 14.dp,
+                        onClick = { sortTrayExpanded = false }
+                    )
                 }
             }
         }
@@ -1825,7 +1893,29 @@ private fun CatalogBrowserView(
                     }
                 }
             }
+
+            FloatingScrollToTopButton(
+                visible = showScrollToTop,
+                onClick = {
+                    coroutineScope.launch {
+                        gridState.animateScrollToItem(0)
+                    }
+                },
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 28.dp, bottom = 24.dp)
+            )
         }
+    }
+
+    if (showFixedFolderBack) {
+        FixedTopLeftBackButton(
+            onClick = onNavigateEmbyFolderUp,
+            modifier = Modifier
+                .align(Alignment.TopStart)
+                .padding(start = FIXED_BACK_START_PADDING, top = FIXED_BACK_TOP_PADDING)
+        )
+    }
     }
 }
 
@@ -1835,6 +1925,7 @@ private fun sortByLabel(sortBy: MediaSortBy): String = when (sortBy) {
     MediaSortBy.RATING -> "评分"
     MediaSortBy.YEAR -> "年份"
     MediaSortBy.DURATION -> "片长"
+    MediaSortBy.RANDOM -> "随机排序"
 }
 
 @Composable
@@ -1878,6 +1969,7 @@ private fun SectionHeadingRow(
 private fun CatalogEditorialTopBar(
     libraryName: String,
     countBadgeText: String,
+    reserveFixedBackSpace: Boolean = false,
     isWebDavSource: Boolean,
     showShuffleButton: Boolean,
     showSortControl: Boolean,
@@ -1904,12 +1996,15 @@ private fun CatalogEditorialTopBar(
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        // 左：编辑感粗体标题 + 克制副文计数
+        // 左：编辑感粗体标题 + 克制副文计数（子目录模式下固定预留左上角返回按钮坐标）
         Row(
             verticalAlignment = Alignment.Bottom,
             horizontalArrangement = Arrangement.spacedBy(10.dp),
             modifier = Modifier.weight(1f)
         ) {
+            if (reserveFixedBackSpace) {
+                Spacer(modifier = Modifier.width(FIXED_BACK_RESERVED_WIDTH))
+            }
             Text(
                 text = libraryName,
                 style = MaterialTheme.typography.headlineLarge,
@@ -1953,18 +2048,26 @@ private fun CatalogEditorialTopBar(
             )
 
             SpatialSecondaryGlassButton(
-                text = if (sortDirection == SortDirection.ASCENDING) "正序" else "倒序",
-                icon = if (sortDirection == SortDirection.ASCENDING) Icons.Rounded.ArrowUpward else Icons.Rounded.ArrowDownward,
+                text = when {
+                    sortBy == MediaSortBy.RANDOM -> "换顺序"
+                    sortDirection == SortDirection.ASCENDING -> "正序"
+                    else -> "倒序"
+                },
+                icon = when {
+                    sortBy == MediaSortBy.RANDOM -> Icons.Rounded.Refresh
+                    sortDirection == SortDirection.ASCENDING -> Icons.Rounded.ArrowUpward
+                    else -> Icons.Rounded.ArrowDownward
+                },
                 height = 42.dp,
                 horizontalPadding = 13.dp,
                 onClick = onToggleSortDirection
             )
         }
 
-        // 随机播放胶囊
+        // 随机播放胶囊（电影随机播电影、剧集从全部单集中随机播）
         if (showShuffleButton) {
             SpatialSecondaryGlassButton(
-                text = "随机",
+                text = "随机播放",
                 icon = Icons.Rounded.Shuffle,
                 height = 42.dp,
                 horizontalPadding = 15.dp,
@@ -2377,19 +2480,10 @@ private fun EmbyFolderBreadcrumbBar(
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .padding(horizontal = 10.dp, vertical = 5.dp),
+                .padding(horizontal = 14.dp, vertical = 6.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(8.dp)
         ) {
-            if (crumbs.isNotEmpty()) {
-                SpatialSecondaryGlassButton(
-                    text = "上一级",
-                    icon = Icons.AutoMirrored.Rounded.ArrowBack,
-                    height = 34.dp,
-                    horizontalPadding = 13.dp,
-                    onClick = onNavigateUp
-                )
-            }
             Row(
                 modifier = Modifier
                     .weight(1f)
@@ -2734,7 +2828,7 @@ private fun ContinueWatchingCard(
                 targetScale = 1.032f,
                 pressedScale = 0.975f,
                 liftDp = 5.dp,
-                onClick = onPlay
+                onClick = onOpenDetail
             )
             .background(SpatialPalette.ElevatedGlass)
     ) {
@@ -2770,70 +2864,56 @@ private fun ContinueWatchingCard(
             )
         }
 
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 11.dp, vertical = 10.dp),
-            horizontalArrangement = Arrangement.SpaceBetween,
-            verticalAlignment = Alignment.CenterVertically
-        ) {
-            if (primaryBadge != null) {
-                TechSpecBadge(spec = primaryBadge)
-            } else {
-                Spacer(modifier = Modifier.width(1.dp))
-            }
-
-            val detailHover = rememberSpatialHoverState()
+        if (primaryBadge != null) {
             Box(
                 modifier = Modifier
-                    .spatialHoverScale(
-                        hovered = detailHover.isHovered,
-                        pressed = detailHover.isPressed,
-                        targetScale = 1.04f,
-                        pressedScale = 0.96f
-                    )
-                    .clip(SpatialPalette.PillShape)
-                    .background(if (detailHover.isHovered) SpatialPalette.HoverGlass else SpatialPalette.BadgeGlassBg)
-                    .border(
-                        width = 0.8.dp,
-                        color = if (detailHover.isHovered) SpatialPalette.GlassBorderActive else SpatialPalette.BadgeGlassBorder,
-                        shape = SpatialPalette.PillShape
-                    )
-                    .hoverable(detailHover.interactionSource)
-                    .clickable(
-                        interactionSource = detailHover.interactionSource,
-                        indication = null,
-                        onClick = onOpenDetail
-                    )
-                    .padding(horizontal = 11.dp, vertical = 4.dp)
+                    .align(Alignment.TopStart)
+                    .padding(horizontal = 11.dp, vertical = 10.dp)
             ) {
-                Text(
-                    text = "详情",
-                    fontSize = 11.5.sp,
-                    fontWeight = FontWeight.Medium,
-                    color = SpatialPalette.TextPrimary
-                )
+                TechSpecBadge(spec = primaryBadge)
             }
         }
 
+        val playHover = rememberSpatialHoverState()
+        val playHovered = playHover.isHovered
+        val playPressed = playHover.isPressed
         Box(
             modifier = Modifier
                 .align(Alignment.Center)
-                .size(46.dp)
+                .size(50.dp)
+                .spatialHoverScale(
+                    hovered = playHovered,
+                    pressed = playPressed,
+                    targetScale = 1.10f,
+                    pressedScale = 0.92f
+                )
                 .clip(CircleShape)
-                .background(if (hovered) SpatialPalette.PrimaryButtonBg else SpatialPalette.BadgeGlassBg)
+                .background(
+                    when {
+                        playPressed -> SpatialPalette.PrimaryButtonBg.copy(alpha = 0.85f)
+                        playHovered -> SpatialPalette.PrimaryButtonBg
+                        hovered -> Color(0xCC1B2233)
+                        else -> SpatialPalette.BadgeGlassBg
+                    }
+                )
                 .border(
-                    width = 1.dp,
-                    color = if (hovered) Color.White else Color(0x4DFFFFFF),
+                    width = if (playHovered) 1.5.dp else 1.dp,
+                    color = if (playHovered) Color.White else Color(0x73FFFFFF),
                     shape = CircleShape
+                )
+                .hoverable(playHover.interactionSource)
+                .clickable(
+                    interactionSource = playHover.interactionSource,
+                    indication = null,
+                    onClick = onPlay
                 ),
             contentAlignment = Alignment.Center
         ) {
             Icon(
                 imageVector = Icons.Rounded.PlayArrow,
                 contentDescription = "继续播放",
-                tint = if (hovered) SpatialPalette.PrimaryButtonContent else SpatialPalette.TextPrimary,
-                modifier = Modifier.size(27.dp)
+                tint = if (playHovered) SpatialPalette.PrimaryButtonContent else SpatialPalette.TextPrimary,
+                modifier = Modifier.size(29.dp)
             )
         }
 
@@ -3369,17 +3449,17 @@ private fun InfuseFilterChip(
 
     Box(
         modifier = Modifier
-            .height(if (compact) 32.dp else 36.dp)
+            .height(if (compact) 40.dp else 44.dp)
             .spatialHoverScale(
                 hovered = hoverState.isHovered && !selected,
                 pressed = hoverState.isPressed,
-                targetScale = 1.032f,
+                targetScale = 1.035f,
                 pressedScale = 0.97f
             )
             .clip(shape)
             .background(bgColor)
             .border(
-                width = if (selected || hoverState.isHovered) 1.15.dp else 0.85.dp,
+                width = if (selected || hoverState.isHovered) 1.25.dp else 0.9.dp,
                 brush = if (selected || hoverState.isHovered) SpatialPalette.FocusRimBrush else SpatialPalette.GlassRimBrush,
                 shape = shape
             )
@@ -3389,15 +3469,15 @@ private fun InfuseFilterChip(
                 indication = null,
                 onClick = onClick
             )
-            .padding(horizontal = if (compact) 13.dp else 15.dp),
+            .padding(horizontal = if (compact) 16.dp else 18.dp),
         contentAlignment = Alignment.Center
     ) {
         Text(
             text = label,
-            fontSize = if (compact) 12.sp else 13.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            fontSize = if (compact) 13.5.sp else 14.5.sp,
+            fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
             color = contentColor,
-            style = tabularNumberStyle(MaterialTheme.typography.labelMedium),
+            style = tabularNumberStyle(MaterialTheme.typography.labelLarge),
             maxLines = 1
         )
     }

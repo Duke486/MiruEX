@@ -44,11 +44,16 @@ class CinemaInputSystem(
     private val isPointerHoveringHorizontalDrawer: (controllerEntityId: Long) -> Boolean,
     private val isAnyPointerHoveringHudOrDrawer: () -> Boolean,
     private val getCurrentScreenOrbit: () -> Pair<Float, Float>,
+    private val getCurrentBrowserOrbit: () -> Pair<Float, Float> = { 0f to 0f },
     private val getPlaybackClock: () -> Pair<Long, Long>,
     private val onScreenOrbitStart: () -> Unit,
     private val onScreenOrbitFrame: (yawDeg: Float, pitchDeg: Float) -> Unit,
     private val onScreenOrbitEnd: (yawDeg: Float, pitchDeg: Float) -> Unit,
     private val onGripDistanceStep: (deltaMeters: Float) -> Unit,
+    private val onBrowserOrbitStart: () -> Unit = {},
+    private val onBrowserOrbitFrame: (yawDeg: Float, pitchDeg: Float) -> Unit = { _, _ -> },
+    private val onBrowserOrbitEnd: (yawDeg: Float, pitchDeg: Float) -> Unit = { _, _ -> },
+    private val onBrowserGripDistanceStep: (deltaMeters: Float) -> Unit = {},
     private val onVolumeStep: (deltaPercent: Int) -> Unit,
     private val onBackPressed: () -> Unit,
     private val onPlayPause: () -> Unit,
@@ -69,8 +74,9 @@ class CinemaInputSystem(
     private var lastHoverPingMs: Long = 0L
     private var lastGripDistanceTimeMs: Long = 0L
 
-    // 侧扳机环绕拖拽银幕状态（90Hz 渲染循环内零分配计算）
+    // 侧扳机环绕拖拽状态（同时支持观影银幕与主界面面板，90Hz 渲染循环内零分配计算）
     private var draggingControllerId: Long? = null
+    private var draggingTargetIsPlayer: Boolean = false
     private var dragStartAimYawDeg: Float = 0f
     private var dragStartAimPitchDeg: Float = 0f
     private var dragStartScreenYawDeg: Float = 0f
@@ -99,30 +105,34 @@ class CinemaInputSystem(
             }
         }
 
-        // 播放状态切换边界：入场重置防漂移守卫（拦截卡死漂移摇杆），退场清理拖拽与微进度状态
+        // 播放状态切换边界：入场重置防漂移守卫（拦截卡死漂移摇杆），并安全结束跨模式拖拽与微进度状态
         if (playing && !wasPlaying) {
             ControllerDriftFilter.resetPlaybackGuards(checkStuckOnEntry = true)
+            if (draggingControllerId != null && !draggingTargetIsPlayer) {
+                draggingControllerId = null
+                onBrowserOrbitEnd(lastDragScreenYawDeg, lastDragScreenPitchDeg)
+            }
             resetThumbstickAndCancelScrub()
         } else if (!playing && wasPlaying) {
             ControllerDriftFilter.resetPlaybackGuards(checkStuckOnEntry = false)
-            if (draggingControllerId != null) {
+            if (draggingControllerId != null && draggingTargetIsPlayer) {
                 draggingControllerId = null
+                onScreenOrbitEnd(lastDragScreenYawDeg, lastDragScreenPitchDeg)
             }
             resetThumbstickAndCancelScrub()
         }
         wasPlaying = playing
 
         if (!playing) {
-            if (draggingControllerId != null) {
-                draggingControllerId = null
-            }
             resetThumbstickAndCancelScrub()
         }
 
-        // 1. 优先处理正在进行的侧扳机银幕环绕拖拽（拖拽期间上下摇杆调距、不调音量、不快进）
+        // 1. 优先处理正在进行的侧扳机环绕拖拽（播放态拖银幕，非播放态拖主界面与左侧导航栏；拖拽期间上下摇杆调距）
         val activeDragId = draggingControllerId
-        if (playing && activeDragId != null) {
-            resetThumbstickAndCancelScrub()
+        if (activeDragId != null && draggingTargetIsPlayer == playing) {
+            if (playing) {
+                resetThumbstickAndCancelScrub()
+            }
             var dragEntity: Entity? = null
             for (i in 0 until controllerCount) {
                 val candidate = localControllers[i]
@@ -144,37 +154,59 @@ class CinemaInputSystem(
                     val deltaYaw = normalizeDeltaAngleDeg(currAimYaw - dragStartAimYawDeg)
                     val deltaPitch = currAimPitch - dragStartAimPitchDeg
 
+                    val minYaw = if (draggingTargetIsPlayer) MIN_ORBIT_YAW_DEG else MIN_BROWSER_ORBIT_YAW_DEG
+                    val maxYaw = if (draggingTargetIsPlayer) MAX_ORBIT_YAW_DEG else MAX_BROWSER_ORBIT_YAW_DEG
+                    val minPitch = if (draggingTargetIsPlayer) MIN_ORBIT_PITCH_DEG else MIN_BROWSER_ORBIT_PITCH_DEG
+                    val maxPitch = if (draggingTargetIsPlayer) MAX_ORBIT_PITCH_DEG else MAX_BROWSER_ORBIT_PITCH_DEG
+
                     val nextYaw = normalizeAngleDeg(dragStartScreenYawDeg + deltaYaw)
-                        .coerceIn(MIN_ORBIT_YAW_DEG, MAX_ORBIT_YAW_DEG)
+                        .coerceIn(minYaw, maxYaw)
                     val nextPitch = (dragStartScreenPitchDeg + deltaPitch)
-                        .coerceIn(MIN_ORBIT_PITCH_DEG, MAX_ORBIT_PITCH_DEG)
+                        .coerceIn(minPitch, maxPitch)
 
                     lastDragScreenYawDeg = nextYaw
                     lastDragScreenPitchDeg = nextPitch
-                    onScreenOrbitFrame(nextYaw, nextPitch)
+                    if (draggingTargetIsPlayer) {
+                        onScreenOrbitFrame(nextYaw, nextPitch)
+                    } else {
+                        onBrowserOrbitFrame(nextYaw, nextPitch)
+                    }
                 }
 
-                // 按住侧扳机时配合过滤后的摇杆上下可实时拉远/拉近银幕距离（支持轻推模拟轴与数字回退）
+                // 按住侧扳机时配合过滤后的摇杆上下可实时拉远/拉近银幕或主界面距离
                 val dragIsLeft = resolveAndRegisterIsLeftHand(dragEntity, dragCtrl!!)
                 val filteredDragMask = resolveEffectiveThumbMask(dragCtrl, dragIsLeft, dragEntity.id, now)
                 if (now - lastGripDistanceTimeMs >= GRIP_DISTANCE_THROTTLE_MS) {
                     val up = (filteredDragMask and ControllerDriftFilter.DIR_UP) != 0
                     val down = (filteredDragMask and ControllerDriftFilter.DIR_DOWN) != 0
+                    val step = if (draggingTargetIsPlayer) GRIP_DISTANCE_STEP_M else BROWSER_GRIP_DISTANCE_STEP_M
                     when {
                         up && !down -> {
                             lastGripDistanceTimeMs = now
-                            onGripDistanceStep(+GRIP_DISTANCE_STEP_M)
+                            if (draggingTargetIsPlayer) {
+                                onGripDistanceStep(+step)
+                            } else {
+                                onBrowserGripDistanceStep(+step)
+                            }
                         }
                         down && !up -> {
                             lastGripDistanceTimeMs = now
-                            onGripDistanceStep(-GRIP_DISTANCE_STEP_M)
+                            if (draggingTargetIsPlayer) {
+                                onGripDistanceStep(-step)
+                            } else {
+                                onBrowserGripDistanceStep(-step)
+                            }
                         }
                     }
                 }
                 return
             } else {
                 draggingControllerId = null
-                onScreenOrbitEnd(lastDragScreenYawDeg, lastDragScreenPitchDeg)
+                if (draggingTargetIsPlayer) {
+                    onScreenOrbitEnd(lastDragScreenYawDeg, lastDragScreenPitchDeg)
+                } else {
+                    onBrowserOrbitEnd(lastDragScreenYawDeg, lastDragScreenPitchDeg)
+                }
             }
         }
 
@@ -195,22 +227,31 @@ class CinemaInputSystem(
             val hoveringDrawer = playing && isPointerHoveringDrawer(pointerId)
             val hoveringAnyPlayerPanel = hoveringHud || hoveringDrawer
 
-            // 2. 侧扳机按下瞬间：开启空间环绕移动银幕
-            if (playing && controller.isPressed(GRIP_BITS)) {
+            // 2. 侧扳机按下瞬间：播放态拖动银幕，主界面态拖动主浏览器+左侧导航栏
+            if (controller.isPressed(GRIP_BITS)) {
                 val pose = entity.tryGetComponent<Transform>()?.transform
                 if (pose != null) {
                     val aim = pose.forward()
                     val (aimYaw, aimPitch) = directionToYawPitchDeg(aim.x, aim.y, aim.z)
-                    val (screenYaw, screenPitch) = getCurrentScreenOrbit()
+                    val (targetYaw, targetPitch) = if (playing) {
+                        getCurrentScreenOrbit()
+                    } else {
+                        getCurrentBrowserOrbit()
+                    }
                     draggingControllerId = entity.id
+                    draggingTargetIsPlayer = playing
                     dragStartAimYawDeg = aimYaw
                     dragStartAimPitchDeg = aimPitch
-                    dragStartScreenYawDeg = screenYaw
-                    dragStartScreenPitchDeg = screenPitch
-                    lastDragScreenYawDeg = screenYaw
-                    lastDragScreenPitchDeg = screenPitch
-                    resetThumbstickAndCancelScrub()
-                    onScreenOrbitStart()
+                    dragStartScreenYawDeg = targetYaw
+                    dragStartScreenPitchDeg = targetPitch
+                    lastDragScreenYawDeg = targetYaw
+                    lastDragScreenPitchDeg = targetPitch
+                    if (playing) {
+                        resetThumbstickAndCancelScrub()
+                        onScreenOrbitStart()
+                    } else {
+                        onBrowserOrbitStart()
+                    }
                     return
                 }
             }
@@ -479,9 +520,15 @@ class CinemaInputSystem(
         private const val MIN_ORBIT_PITCH_DEG = -55f
         private const val MAX_ORBIT_PITCH_DEG = 78f
 
+        private const val MIN_BROWSER_ORBIT_YAW_DEG = -120f
+        private const val MAX_BROWSER_ORBIT_YAW_DEG = 120f
+        private const val MIN_BROWSER_ORBIT_PITCH_DEG = -45f
+        private const val MAX_BROWSER_ORBIT_PITCH_DEG = 55f
+
         private const val HOVER_KEEP_ALIVE_PING_MS = 400L
         private const val GRIP_DISTANCE_THROTTLE_MS = 120L
         private const val GRIP_DISTANCE_STEP_M = 0.12f
+        private const val BROWSER_GRIP_DISTANCE_STEP_M = 0.08f
         private const val ANALOG_VOLUME_THRESHOLD = 0.22f
         private const val ANALOG_SEEK_THRESHOLD = 0.30f
         private const val ANALOG_CARDINAL_DOMINANCE = 1.35f

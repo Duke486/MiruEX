@@ -168,6 +168,13 @@ class EncryptedConfigStore(
         }
     }
 
+    override fun updateConfig(transform: (AppSecretsConfig) -> AppSecretsConfig): AppSecretsConfig =
+        synchronized(lock) {
+            val updated = transform(loadConfig())
+            saveConfig(updated)
+            updated
+        }
+
     override fun upsertServer(server: ServerConfig): AppSecretsConfig = synchronized(lock) {
         val current = loadConfig()
         val updatedServers = current.servers.toMutableList()

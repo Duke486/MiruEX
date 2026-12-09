@@ -58,7 +58,9 @@ data class EmbyItemDto(
     @SerialName("ParentBackdropItemId") val parentBackdropItemId: String? = null,
     @SerialName("ParentBackdropImageTags") val parentBackdropImageTags: List<String> = emptyList(),
     @SerialName("MediaSources") val mediaSources: List<EmbyMediaSourceDto> = emptyList(),
-    @SerialName("IsFolder") val isFolder: Boolean = false
+    @SerialName("IsFolder") val isFolder: Boolean = false,
+    @SerialName("DateCreated") val dateCreated: String? = null,
+    @SerialName("PartCount") val partCount: Int? = null
 )
 
 @Serializable
@@ -85,6 +87,7 @@ data class EmbyMediaSourceDto(
     @SerialName("IsRemote") val isRemote: Boolean = false,
     @SerialName("RunTimeTicks") val runTimeTicks: Long? = null,
     @SerialName("Bitrate") val bitrate: Long? = null,
+    @SerialName("Size") val size: Long? = null,
     @SerialName("RequiredHttpHeaders") val requiredHttpHeaders: Map<String, String> = emptyMap(),
     @SerialName("MediaStreams") val mediaStreams: List<EmbyMediaStreamDto> = emptyList()
 )
@@ -94,10 +97,24 @@ data class EmbyMediaStreamDto(
     @SerialName("Type") val type: String = "",
     @SerialName("Index") val index: Int = 0,
     @SerialName("Codec") val codec: String? = null,
+    @SerialName("CodecTag") val codecTag: String? = null,
+    @SerialName("Profile") val profile: String? = null,
+    @SerialName("Level") val level: Double? = null,
+    @SerialName("Width") val width: Int? = null,
+    @SerialName("Height") val height: Int? = null,
+    @SerialName("AspectRatio") val aspectRatio: String? = null,
+    @SerialName("AverageFrameRate") val averageFrameRate: Float? = null,
+    @SerialName("RealFrameRate") val realFrameRate: Float? = null,
+    @SerialName("BitRate") val bitRate: Long? = null,
+    @SerialName("BitDepth") val bitDepth: Int? = null,
+    @SerialName("VideoRange") val videoRange: String? = null,
+    @SerialName("ColorSpace") val colorSpace: String? = null,
     @SerialName("Language") val language: String? = null,
     @SerialName("DisplayTitle") val displayTitle: String? = null,
     @SerialName("Title") val title: String? = null,
     @SerialName("Channels") val channels: Int? = null,
+    @SerialName("ChannelLayout") val channelLayout: String? = null,
+    @SerialName("SampleRate") val sampleRate: Int? = null,
     @SerialName("IsDefault") val isDefault: Boolean = false,
     @SerialName("IsExternal") val isExternal: Boolean = false,
     @SerialName("DeliveryUrl") val deliveryUrl: String? = null,
@@ -168,6 +185,9 @@ data class EmbyDeviceProfile(
                 EmbySubtitleProfile(format = "vtt", method = "External"),
                 EmbySubtitleProfile(format = "webvtt", method = "External"),
                 EmbySubtitleProfile(format = "ttml", method = "External"),
+                EmbySubtitleProfile(format = "pgssub", method = "External"),
+                EmbySubtitleProfile(format = "sup", method = "External"),
+                EmbySubtitleProfile(format = "pgs", method = "External"),
                 EmbySubtitleProfile(format = "srt", method = "Embed"),
                 EmbySubtitleProfile(format = "subrip", method = "Embed"),
                 EmbySubtitleProfile(format = "ass", method = "Embed"),

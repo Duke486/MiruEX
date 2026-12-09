@@ -1,12 +1,16 @@
 package com.spatialmedia.data.emby
 
 import com.spatialmedia.data.security.RedactingDiagnosticLogger
+import com.spatialmedia.domain.CinemaDisplayConfig
 import com.spatialmedia.domain.LibraryViewMode
 import com.spatialmedia.domain.MediaItem
+import com.spatialmedia.domain.MediaPartHelper
 import com.spatialmedia.domain.MediaSortBy
 import com.spatialmedia.domain.MediaType
 import com.spatialmedia.domain.ServerConfig
 import com.spatialmedia.domain.StereoLayout
+import com.spatialmedia.domain.SubtitleTuningConfig
+import com.spatialmedia.domain.VideoColorConfig
 import com.spatialmedia.domain.VideoFormatSpec
 import com.spatialmedia.domain.VideoProjection
 import kotlinx.coroutines.test.runTest
@@ -360,6 +364,10 @@ class EmbyRepositoryTest {
         // DirectPlayProfiles must not hardcode restrictive VideoCodec/AudioCodec lists
         assertFalse(reqBody.contains("\"AudioCodec\":\"aac,ac3"))
         assertTrue(reqBody.contains("\"TranscodingProfiles\""))
+        // SubtitleProfiles must declare External delivery for standalone PGS/SUP so Emby avoids Encode
+        assertTrue(reqBody.contains("\"Format\":\"pgssub\",\"Method\":\"External\""))
+        assertTrue(reqBody.contains("\"Format\":\"sup\",\"Method\":\"External\""))
+        assertTrue(reqBody.contains("\"Format\":\"pgs\",\"Method\":\"External\""))
     }
 
     @Test
@@ -478,7 +486,7 @@ class EmbyRepositoryTest {
     }
 
     @Test
-    fun `resolvePlayback filters out graphical external subtitles and normalizes comma container and emby api key`() = runTest {
+    fun `resolvePlayback mounts text and pgs external subtitles, filters vobsub and encode, and normalizes container and api key`() = runTest {
         mockServer.enqueue(
             MockResponse()
                 .setResponseCode(200)
@@ -598,9 +606,10 @@ class EmbyRepositoryTest {
         )
         assertFalse(spec.fallbackStreamUrls.any { it.contains("/emby/emby/", ignoreCase = true) })
 
-        // Only text subtitles (srt, ass, webvtt, ttml) are mounted; pgssub/dvdsub/sup/sub/idx/Encode are skipped
-        assertEquals(4, spec.externalSubtitles.size)
-        assertEquals(listOf("2", "3", "4", "5"), spec.externalSubtitles.map { it.id })
+        // Text subtitles (srt, ass, webvtt, ttml) + standalone Blu-ray PGS (.sup/pgssub) are mounted;
+        // external dvdsub/sub/idx (which require split .idx+.sub) and DeliveryMethod=Encode are skipped.
+        assertEquals(6, spec.externalSubtitles.size)
+        assertEquals(listOf("2", "3", "4", "5", "6", "8"), spec.externalSubtitles.map { it.id })
         assertEquals(
             "${server.baseUrl}/emby/Videos/mov-10/src-10/Subtitles/2/0/Stream.srt?api_key=emby-token-xyz",
             spec.externalSubtitles[0].url
@@ -620,7 +629,23 @@ class EmbyRepositoryTest {
             spec.externalSubtitles[3].url
         )
         assertEquals("application/ttml+xml", spec.externalSubtitles[3].mimeType)
+        assertEquals(
+            "${server.baseUrl}/emby/Videos/mov-10/src-10/Subtitles/6/Stream.sup?api_key=emby-token-xyz",
+            spec.externalSubtitles[4].url
+        )
+        assertEquals("application/pgs", spec.externalSubtitles[4].mimeType)
+        assertEquals(
+            "${server.baseUrl}/emby/Videos/mov-10/src-10/Subtitles/8/Stream.sup?api_key=emby-token-xyz",
+            spec.externalSubtitles[5].url
+        )
+        assertEquals("application/pgs", spec.externalSubtitles[5].mimeType)
         assertTrue(spec.externalSubtitles.none { it.url.orEmpty().contains("/emby/emby/", ignoreCase = true) })
+
+        val playbackReq = mockServer.takeRequest()
+        val playbackReqBody = playbackReq.body.readUtf8()
+        assertTrue(playbackReqBody.contains("\"Format\":\"pgssub\",\"Method\":\"External\""))
+        assertTrue(playbackReqBody.contains("\"Format\":\"sup\",\"Method\":\"External\""))
+        assertTrue(playbackReqBody.contains("\"Format\":\"pgs\",\"Method\":\"External\""))
     }
 
     @Test
@@ -719,7 +744,7 @@ class EmbyRepositoryTest {
         val fields = url.queryParameter("Fields").orEmpty()
         assertTrue(fields.contains("DateCreated"))
         assertTrue(fields.contains("Overview"))
-        assertTrue(fields.contains("MediaSources"))
+        assertFalse(fields.contains("MediaSources"))
     }
 
     @Test
@@ -915,7 +940,7 @@ class EmbyRepositoryTest {
         assertTrue(epFields.contains("SeriesId"))
         assertTrue(epFields.contains("Overview"))
         assertTrue(epFields.contains("Path"))
-        assertTrue(epFields.contains("MediaSources"))
+        assertFalse(epFields.contains("MediaSources"))
         assertTrue(epFields.contains("DateCreated"))
 
         // FOLDERS without search, with subfolderId
@@ -1046,7 +1071,6 @@ class EmbyRepositoryTest {
             "Genres",
             "Path",
             "OriginalTitle",
-            "MediaSources",
             "ProductionYear",
             "CommunityRating",
             "SeriesName",
@@ -1056,5 +1080,380 @@ class EmbyRepositoryTest {
         ).forEach { field ->
             assertTrue("Missing expected field $field in $fields", fields.contains(field))
         }
+        assertFalse("List shuffle query should omit heavy MediaSources field", fields.contains("MediaSources"))
+    }
+
+    @Test
+    fun `random sort maps to Emby SortBy=Random and episode shuffle queries Episode type`() = runTest {
+        mockServer.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody("""{ "Items": [], "TotalRecordCount": 0 }""")
+        )
+        mockServer.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody(
+                    """
+                    {
+                      "Items": [
+                        {
+                          "Id": "ep-rand-1",
+                          "Name": "Random Episode",
+                          "Type": "Episode",
+                          "SeriesId": "ser-1",
+                          "SeriesName": "Andor",
+                          "ParentIndexNumber": 1,
+                          "IndexNumber": 6
+                        }
+                      ],
+                      "TotalRecordCount": 1
+                    }
+                    """.trimIndent()
+                )
+        )
+
+        val repo = EmbyRepository(baseServerConfig(), okHttpClient, logger)
+        repo.getItems(libraryId = "lib-vr", sortBy = MediaSortBy.RANDOM).getOrThrow()
+        val randomEpisodes = repo.getGlobalPlayableShuffleItems(
+            mediaTypes = setOf(MediaType.EPISODE),
+            limit = 30
+        ).getOrThrow()
+
+        assertEquals(1, randomEpisodes.size)
+        assertEquals("ep-rand-1", randomEpisodes.first().id)
+        assertEquals(MediaType.EPISODE, randomEpisodes.first().type)
+
+        val sortReq = mockServer.takeRequest()
+        assertEquals("Random", sortReq.requestUrl!!.queryParameter("SortBy"))
+        assertFalse(sortReq.requestUrl!!.queryParameter("Fields").orEmpty().contains("MediaSources"))
+
+        val epShuffleReq = mockServer.takeRequest()
+        assertEquals("Episode", epShuffleReq.requestUrl!!.queryParameter("IncludeItemTypes"))
+        assertEquals("Random", epShuffleReq.requestUrl!!.queryParameter("SortBy"))
+        assertEquals("true", epShuffleReq.requestUrl!!.queryParameter("Recursive"))
+        assertEquals("30", epShuffleReq.requestUrl!!.queryParameter("Limit"))
+    }
+
+    @Test
+    fun `getItemDetail parses full media info streams and additional parts collections similar endpoints`() = runTest {
+        mockServer.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody(
+                    """
+                    {
+                      "Id": "vr-501",
+                      "Name": "Sample VR 8K",
+                      "Type": "Movie",
+                      "DateCreated": "2026-12-08T20:56:00.0000000Z",
+                      "PartCount": 3,
+                      "Path": "http://user:secretpass@192.168.1.10:19798/VR/Sample-8k-vr-CD1.mp4",
+                      "RunTimeTicks": 30000000000,
+                      "MediaSources": [
+                        {
+                          "Id": "ms-501",
+                          "Container": "mp4",
+                          "Size": 7194070220,
+                          "Bitrate": 24000000,
+                          "Path": "http://user:secretpass@192.168.1.10:19798/VR/Sample-8k-vr-CD1.mp4",
+                          "MediaStreams": [
+                            {
+                              "Type": "Video",
+                              "Index": 0,
+                              "DisplayTitle": "8K HEVC",
+                              "Codec": "hevc",
+                              "CodecTag": "hev1",
+                              "Profile": "Main",
+                              "Level": 183,
+                              "Width": 8192,
+                              "Height": 4096,
+                              "AspectRatio": "2:1",
+                              "AverageFrameRate": 60.0
+                            },
+                            {
+                              "Type": "Audio",
+                              "Index": 1,
+                              "DisplayTitle": "AAC stereo",
+                              "Language": "und",
+                              "Codec": "aac",
+                              "CodecTag": "mp4a",
+                              "Profile": "LC",
+                              "ChannelLayout": "stereo",
+                              "Channels": 2,
+                              "SampleRate": 48000
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                    """.trimIndent()
+                )
+        )
+        mockServer.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody(
+                    """
+                    {
+                      "Items": [
+                        {
+                          "Id": "vr-502",
+                          "Name": "Sample-8k-vr-CD2",
+                          "Type": "Movie",
+                          "Path": "/VR/Sample-8k-vr-CD2.mp4",
+                          "RunTimeTicks": 28000000000
+                        },
+                        {
+                          "Id": "vr-503",
+                          "Name": "Sample-8k-vr-CD3",
+                          "Type": "Movie",
+                          "Path": "/VR/Sample-8k-vr-CD3.mp4",
+                          "RunTimeTicks": 26000000000
+                        }
+                      ],
+                      "TotalRecordCount": 2
+                    }
+                    """.trimIndent()
+                )
+        )
+        mockServer.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody(
+                    """
+                    {
+                      "Items": [
+                        {
+                          "Id": "box-1",
+                          "Name": "VR Favorites",
+                          "Type": "BoxSet",
+                          "IsFolder": true
+                        }
+                      ],
+                      "TotalRecordCount": 1
+                    }
+                    """.trimIndent()
+                )
+        )
+        mockServer.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody(
+                    """
+                    {
+                      "Items": [
+                        {
+                          "Id": "sim-1",
+                          "Name": "Similar VR Title",
+                          "Type": "Movie",
+                          "ProductionYear": 2025
+                        }
+                      ],
+                      "TotalRecordCount": 1
+                    }
+                    """.trimIndent()
+                )
+        )
+
+        val repo = EmbyRepository(baseServerConfig(), okHttpClient, logger)
+        val detail = repo.getItemDetail("vr-501").getOrThrow()
+        assertEquals(3, detail.partCount)
+        assertEquals("2026-12-08T20:56:00.0000000Z", detail.dateCreated)
+        assertEquals(1, detail.mediaSources.size)
+        val src = detail.mediaSources.first()
+        assertEquals("mp4", src.container)
+        assertEquals(7194070220L, src.sizeBytes)
+        val video = src.streams.first { it.type == "Video" }
+        assertEquals("hev1", video.codecTag)
+        assertEquals("183", video.level)
+        assertEquals(8192, video.width)
+        assertEquals(4096, video.height)
+        assertEquals("2:1", video.aspectRatio)
+        val audio = src.streams.first { it.type == "Audio" }
+        assertEquals("stereo", audio.channelLayout)
+        assertEquals(2, audio.channels)
+
+        val sanitized = MediaPartHelper.sanitizePathForDisplay(src.path)
+        assertEquals("http://192.168.1.10:19798/VR/Sample-8k-vr-CD1.mp4", sanitized)
+        assertFalse(sanitized.orEmpty().contains("secretpass"))
+
+        val additional = repo.getAdditionalParts("vr-501").getOrThrow()
+        val parts = MediaPartHelper.buildEqualParts(detail, additional)
+        assertEquals(3, parts.size)
+        assertEquals(listOf("CD1", "CD2", "CD3"), parts.map { it.badgeLabel })
+        assertEquals(listOf("vr-501", "vr-502", "vr-503"), parts.map { it.item.id })
+
+        val collections = repo.getItemCollections("vr-501").getOrThrow()
+        assertEquals(1, collections.size)
+        assertTrue(collections.first().isCollection)
+
+        val similar = repo.getSimilarItems("vr-501", limit = 12).getOrThrow()
+        assertEquals(1, similar.size)
+        assertEquals("sim-1", similar.first().id)
+
+        mockServer.takeRequest() // item detail
+        val partsReq = mockServer.takeRequest()
+        assertEquals("/emby/Videos/vr-501/AdditionalParts", partsReq.requestUrl!!.encodedPath)
+        assertEquals("user-001", partsReq.requestUrl!!.queryParameter("UserId"))
+        assertTrue(partsReq.requestUrl!!.queryParameter("Fields").orEmpty().contains("MediaSources"))
+
+        val colReq = mockServer.takeRequest()
+        assertEquals("/emby/Users/user-001/Items", colReq.requestUrl!!.encodedPath)
+        assertEquals("vr-501", colReq.requestUrl!!.queryParameter("ListItemIds"))
+        assertEquals("BoxSet", colReq.requestUrl!!.queryParameter("IncludeItemTypes"))
+        assertEquals("24", colReq.requestUrl!!.queryParameter("Limit"))
+
+        val simReq = mockServer.takeRequest()
+        assertEquals("/emby/Items/vr-501/Similar", simReq.requestUrl!!.encodedPath)
+        assertEquals("user-001", simReq.requestUrl!!.queryParameter("UserId"))
+        assertEquals("12", simReq.requestUrl!!.queryParameter("Limit"))
+        assertFalse(simReq.requestUrl!!.queryParameter("Fields").orEmpty().contains("MediaSources"))
+    }
+
+    @Test
+    fun `getCollectionItems uses lightweight fields and toDomainMediaItem guards invalid partCount and frameRate`() = runTest {
+        mockServer.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody(
+                    """
+                    {
+                      "Items": [
+                        {
+                          "Id": "col-item-1",
+                          "Name": "Collection Movie",
+                          "Type": "Movie",
+                          "PartCount": 0,
+                          "MediaSources": [
+                            {
+                              "Id": "ms-c1",
+                              "MediaStreams": [
+                                {
+                                  "Type": "Video",
+                                  "Index": 0,
+                                  "AverageFrameRate": 0.0,
+                                  "RealFrameRate": 23.976
+                                }
+                              ]
+                            }
+                          ]
+                        }
+                      ],
+                      "TotalRecordCount": 1
+                    }
+                    """.trimIndent()
+                )
+        )
+
+        val repo = EmbyRepository(baseServerConfig(), okHttpClient, logger)
+        val items = repo.getCollectionItems("box-1", limit = 50).getOrThrow()
+        assertEquals(1, items.size)
+        assertEquals(1, items[0].partCount)
+        val videoStream = items[0].mediaSources.first().streams.first()
+        assertEquals(23.976f, videoStream.frameRate!!, 0.001f)
+
+        val req = mockServer.takeRequest()
+        assertEquals("/emby/Users/user-001/Items", req.requestUrl!!.encodedPath)
+        assertEquals("box-1", req.requestUrl!!.queryParameter("ParentId"))
+        assertEquals("false", req.requestUrl!!.queryParameter("Recursive"))
+        assertFalse(req.requestUrl!!.queryParameter("Fields").orEmpty().contains("MediaSources"))
+    }
+
+    @Test
+    fun `MediaPartHelper sanitizes credentials sensitive query params plus signs and extracts badges safely`() {
+        // Password containing '@' and sensitive query parameters
+        assertEquals(
+            "http://192.168.1.10:19798/VR/Sample HDR10+.mp4?api_key=***&token=***&sign=***&quality=85",
+            MediaPartHelper.sanitizePathForDisplay(
+                "http://user:p@ss@word@192.168.1.10:19798/VR/Sample%20HDR10+.mp4?api_key=secret-key&token=tok-123&sign=abc%26def&quality=85"
+            )
+        )
+        // SMB / RTSP / DAVS credential stripping and literal '+' preservation
+        assertEquals(
+            "smb://192.168.1.20/share/Dune.2160p.HDR10+.mkv",
+            MediaPartHelper.sanitizePathForDisplay("smb://admin:p@ss@192.168.1.20/share/Dune.2160p.HDR10+.mkv")
+        )
+        assertEquals(
+            "rtsp://10.0.0.5:554/live?password=***&pwd=***&access_token=***",
+            MediaPartHelper.sanitizePathForDisplay("rtsp://u:p@1@10.0.0.5:554/live?password=123&pwd=456&access_token=789")
+        )
+        // Local paths with '+' and non-percent '%' remain intact
+        assertEquals(
+            "/mnt/movies/Dune.2024.2160p.HDR10+.100% Real.mkv",
+            MediaPartHelper.sanitizePathForDisplay("/mnt/movies/Dune.2024.2160p.HDR10+.100% Real.mkv")
+        )
+        // Query param containing '@' must not be mistaken for authority credentials
+        assertEquals(
+            "https://cdn.example.com/movie.mp4?email=user@host.com&secret=***",
+            MediaPartHelper.sanitizePathForDisplay("https://cdn.example.com/movie.mp4?email=user@host.com&secret=top")
+        )
+
+        // Parent directory tag must not pollute filename; CD00 ignored; Chinese brackets supported
+        assertEquals("CD1", MediaPartHelper.extractPartBadge("/Movies/CD2/MainFeature.mkv", fallbackNumber = 1))
+        assertEquals("CD2", MediaPartHelper.extractPartBadge("/Movies/Movie-CD00.mkv", fallbackNumber = 2))
+        assertEquals("CD2", MediaPartHelper.extractPartBadge("/Movies/流浪地球（CD2）.mp4", fallbackNumber = 1))
+        assertEquals("Disc 3", MediaPartHelper.extractPartBadge("合集【Disc 3】", fallbackNumber = 1))
+
+        val p1 = MediaItem(
+            id = "p1",
+            title = "主片（Part 1）",
+            type = MediaType.MOVIE,
+            filePath = "/Movies/CD9/MainFeature.mkv"
+        )
+        val p2 = MediaItem(
+            id = "p2",
+            title = "主片【Part 2】",
+            type = MediaType.MOVIE,
+            filePath = "/Movies/CD9/ExtraFeature.mkv"
+        )
+        val p3 = MediaItem(
+            id = "p3",
+            title = "无标签标题",
+            type = MediaType.MOVIE,
+            filePath = "/Movies/CD9/Feature-CD00.mkv"
+        )
+        val equalParts = MediaPartHelper.buildEqualParts(p1, listOf(p2, p3))
+        assertEquals(listOf("Part 1", "Part 2", "CD3"), equalParts.map { it.badgeLabel })
+    }
+
+    @Test
+    fun `display color and subtitle config clamped guards NaN and Infinity to defaults`() {
+        val color = VideoColorConfig(
+            hdrPeakNits = Float.NaN,
+            exposure = Float.POSITIVE_INFINITY,
+            contrast = Float.NEGATIVE_INFINITY,
+            saturation = Float.NaN,
+            gamma = Float.POSITIVE_INFINITY
+        ).clamped()
+        assertEquals(VideoColorConfig.DEFAULT_HDR_PEAK_NITS, color.hdrPeakNits, 0.0001f)
+        assertEquals(VideoColorConfig.DEFAULT_EXPOSURE, color.exposure, 0.0001f)
+        assertEquals(VideoColorConfig.DEFAULT_CONTRAST, color.contrast, 0.0001f)
+        assertEquals(VideoColorConfig.DEFAULT_SATURATION, color.saturation, 0.0001f)
+        assertEquals(VideoColorConfig.DEFAULT_GAMMA, color.gamma, 0.0001f)
+
+        val subtitle = SubtitleTuningConfig(
+            scaleFactor = Float.NaN,
+            fontSizeSp = Float.POSITIVE_INFINITY,
+            distanceMeters = Float.NEGATIVE_INFINITY,
+            verticalOffsetDeg = Float.NaN,
+            bgAlpha = Float.POSITIVE_INFINITY
+        ).clamped()
+        assertEquals(SubtitleTuningConfig.DEFAULT_SCALE_FACTOR, subtitle.scaleFactor, 0.0001f)
+        assertEquals(SubtitleTuningConfig.DEFAULT_FONT_SP, subtitle.fontSizeSp, 0.0001f)
+        assertEquals(SubtitleTuningConfig.DEFAULT_DISTANCE_METERS, subtitle.distanceMeters, 0.0001f)
+        assertEquals(SubtitleTuningConfig.DEFAULT_VERTICAL_OFFSET_DEG, subtitle.verticalOffsetDeg, 0.0001f)
+        assertEquals(SubtitleTuningConfig.DEFAULT_BG_ALPHA, subtitle.bgAlpha, 0.0001f)
+
+        val display = CinemaDisplayConfig(
+            screenDistanceMeters = Float.NaN,
+            screenScale = Float.POSITIVE_INFINITY,
+            browserDistanceMeters = Float.NEGATIVE_INFINITY,
+            browserScale = Float.NaN
+        ).clamped()
+        assertEquals(CinemaDisplayConfig.DEFAULT_SCREEN_DISTANCE_METERS, display.screenDistanceMeters, 0.0001f)
+        assertEquals(CinemaDisplayConfig.DEFAULT_SCREEN_SCALE, display.screenScale, 0.0001f)
+        assertEquals(CinemaDisplayConfig.DEFAULT_BROWSER_DISTANCE_METERS, display.browserDistanceMeters, 0.0001f)
+        assertEquals(CinemaDisplayConfig.DEFAULT_BROWSER_SCALE, display.browserScale, 0.0001f)
     }
 }

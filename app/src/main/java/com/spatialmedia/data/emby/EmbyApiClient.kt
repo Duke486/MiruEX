@@ -116,7 +116,7 @@ class EmbyApiClient(
             .addQueryParameter("IncludeItemTypes", "Movie,Series,Video")
             .addQueryParameter(
                 "Fields",
-                "Overview,Genres,Path,OriginalTitle,MediaSources,ProductionYear,CommunityRating,DateCreated"
+                LIST_ITEM_FIELDS
             )
             .addQueryParameter("EnableImages", "true")
             .addQueryParameter("EnableImageTypes", "Primary,Backdrop,Thumb")
@@ -143,7 +143,7 @@ class EmbyApiClient(
             .addQueryParameter("Limit", limit.toString())
             .addQueryParameter(
                 "Fields",
-                "Overview,Genres,Path,OriginalTitle,MediaSources,ProductionYear,CommunityRating,DateCreated"
+                LIST_ITEM_FIELDS
             )
             .addQueryParameter("EnableImages", "true")
             .addQueryParameter("EnableImageTypes", "Primary,Backdrop,Thumb")
@@ -205,12 +205,12 @@ class EmbyApiClient(
         }
         val fields = when (viewMode) {
             LibraryViewMode.EPISODES ->
-                "ParentIndexNumber,IndexNumber,SeriesName,SeriesId,Overview,Genres,Path,OriginalTitle,MediaSources,ProductionYear,CommunityRating,DateCreated"
+                EPISODE_LIST_FIELDS
             LibraryViewMode.FOLDERS ->
-                "Overview,Genres,Path,OriginalTitle,MediaSources,ProductionYear,CommunityRating,DateCreated,SeriesName,SeriesId,ParentIndexNumber,IndexNumber"
+                FOLDER_LIST_FIELDS
             LibraryViewMode.ALL,
             LibraryViewMode.SERIES ->
-                "Overview,Genres,Path,OriginalTitle,MediaSources,ProductionYear,CommunityRating,DateCreated"
+                LIST_ITEM_FIELDS
         }
         val embySortBy = if (viewMode == LibraryViewMode.FOLDERS) {
             "IsFolder,$baseSortBy"
@@ -263,11 +263,30 @@ class EmbyApiClient(
             .addQueryParameter("Limit", limit.toString())
             .addQueryParameter(
                 "Fields",
-                "Overview,Genres,Path,OriginalTitle,MediaSources,ProductionYear,CommunityRating,SeriesName,SeriesId,ParentIndexNumber,IndexNumber"
+                SHUFFLE_PLAYABLE_FIELDS
             )
             .build()
 
         val body = executeGet(url = url, endpointCategory = "shuffle_items", targetServer = current)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun getGlobalPlayableShuffleItems(
+        includeItemTypes: String,
+        limit: Int = 50
+    ): EmbyItemsResponse {
+        val current = server
+        val url = apiUrlBuilder(current, "Users", requireUserId(current), "Items")
+            .addQueryParameter("Recursive", "true")
+            .addQueryParameter("IncludeItemTypes", includeItemTypes)
+            .addQueryParameter("SortBy", "Random")
+            .addQueryParameter("EnableImages", "true")
+            .addQueryParameter("EnableImageTypes", "Primary,Backdrop,Thumb")
+            .addQueryParameter("Limit", limit.toString())
+            .addQueryParameter("Fields", SHUFFLE_PLAYABLE_FIELDS)
+            .build()
+
+        val body = executeGet(url = url, endpointCategory = "global_playable_shuffle", targetServer = current)
         return json.decodeFromString(body)
     }
 
@@ -289,7 +308,7 @@ class EmbyApiClient(
             .addQueryParameter("IncludeItemTypes", includeItemTypes)
             .addQueryParameter(
                 "Fields",
-                "Overview,Genres,Path,OriginalTitle,MediaSources,ProductionYear,CommunityRating,DateCreated"
+                LIST_ITEM_FIELDS
             )
             .addQueryParameter("EnableImages", "true")
             .addQueryParameter("EnableImageTypes", "Primary,Backdrop,Thumb")
@@ -322,7 +341,7 @@ class EmbyApiClient(
             .addQueryParameter("Limit", limit.toString())
             .addQueryParameter(
                 "Fields",
-                "Overview,Genres,Path,OriginalTitle,MediaSources,ProductionYear,CommunityRating,DateCreated"
+                LIST_ITEM_FIELDS
             )
             .build()
 
@@ -341,6 +360,7 @@ class EmbyApiClient(
             MediaSortBy.RATING -> "CommunityRating,SortName"
             MediaSortBy.YEAR -> "ProductionYear,SortName"
             MediaSortBy.DURATION -> "Runtime,SortName"
+            MediaSortBy.RANDOM -> "Random"
         }
         return fields to order
     }
@@ -355,7 +375,7 @@ class EmbyApiClient(
             .addQueryParameter("EnableImageTypes", "Primary,Backdrop,Thumb")
             .addQueryParameter(
                 "Fields",
-                "Overview,Genres,Path,OriginalTitle,MediaSources,ProductionYear,CommunityRating"
+                RESUME_LIST_FIELDS
             )
             .build()
 
@@ -367,6 +387,72 @@ class EmbyApiClient(
         val current = server
         val url = apiUrlBuilder(current, "Users", requireUserId(current), "Items", itemId).build()
         val body = executeGet(url = url, endpointCategory = "item_detail", targetServer = current)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun getAdditionalParts(itemId: String): EmbyItemsResponse {
+        val current = server
+        val url = apiUrlBuilder(current, "Videos", itemId, "AdditionalParts")
+            .addQueryParameter("UserId", requireUserId(current))
+            .addQueryParameter("EnableImages", "true")
+            .addQueryParameter("EnableImageTypes", "Primary,Backdrop,Thumb")
+            .addQueryParameter(
+                "Fields",
+                "Overview,Genres,Path,OriginalTitle,MediaSources,ProductionYear,CommunityRating,DateCreated,PartCount"
+            )
+            .build()
+        val body = executeGet(url = url, endpointCategory = "additional_parts", targetServer = current)
+        return json.decodeFromString(body)
+    }
+
+    /**
+     * 查询影片所属合集（BoxSet）：
+     * - Emby 4.x 原生支持 `ListItemIds` 按成员 ID 反查所属合集；
+     * - 部分 Jellyfin 兼容源可能忽略 `ListItemIds` 而返回全服合集，故显式加上 `Limit=24` 兜底上限，
+     *   避免单次详情页请求瞬间拉回全服数百个合集。
+     */
+    suspend fun getItemCollections(
+        itemId: String,
+        limit: Int = DEFAULT_ITEM_COLLECTIONS_LIMIT
+    ): EmbyItemsResponse {
+        val current = server
+        val url = apiUrlBuilder(current, "Users", requireUserId(current), "Items")
+            .addQueryParameter("ListItemIds", itemId)
+            .addQueryParameter("IncludeItemTypes", "BoxSet")
+            .addQueryParameter("Recursive", "true")
+            .addQueryParameter("Limit", limit.coerceAtLeast(1).toString())
+            .addQueryParameter("EnableImages", "true")
+            .addQueryParameter("EnableImageTypes", "Primary,Backdrop,Thumb")
+            .addQueryParameter("Fields", "Overview,ImageTags,BackdropImageTags,ChildCount,RecursiveItemCount")
+            .build()
+        val body = executeGet(url = url, endpointCategory = "item_collections", targetServer = current)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun getSimilarItems(itemId: String, limit: Int = 16): EmbyItemsResponse {
+        val current = server
+        val url = apiUrlBuilder(current, "Items", itemId, "Similar")
+            .addQueryParameter("UserId", requireUserId(current))
+            .addQueryParameter("Limit", limit.toString())
+            .addQueryParameter("EnableImages", "true")
+            .addQueryParameter("EnableImageTypes", "Primary,Backdrop,Thumb")
+            .addQueryParameter("Fields", LIST_ITEM_FIELDS)
+            .build()
+        val body = executeGet(url = url, endpointCategory = "similar_items", targetServer = current)
+        return json.decodeFromString(body)
+    }
+
+    suspend fun getCollectionItems(collectionId: String, limit: Int = 120): EmbyItemsResponse {
+        val current = server
+        val url = apiUrlBuilder(current, "Users", requireUserId(current), "Items")
+            .addQueryParameter("ParentId", collectionId)
+            .addQueryParameter("Recursive", "false")
+            .addQueryParameter("Limit", limit.toString())
+            .addQueryParameter("EnableImages", "true")
+            .addQueryParameter("EnableImageTypes", "Primary,Backdrop,Thumb")
+            .addQueryParameter("Fields", LIST_ITEM_FIELDS)
+            .build()
+        val body = executeGet(url = url, endpointCategory = "collection_items", targetServer = current)
         return json.decodeFromString(body)
     }
 
@@ -831,17 +917,34 @@ class EmbyApiClient(
             "items_folders",
             "global_items",
             "global_shuffle",
+            "global_playable_shuffle",
             "latest_items",
             "shuffle_items",
             "resume",
             "item_detail",
+            "additional_parts",
+            "item_collections",
+            "similar_items",
+            "collection_items",
             "seasons",
             "episodes",
             "playback_info"
         )
+        // 列表级轻量 Fields：刻意移除笨重的 MediaSources（避免 Emby SQLite 对 60 部影片逐条联查音视频流拖慢 10 倍）
+        private const val LIST_ITEM_FIELDS =
+            "Overview,Genres,Path,OriginalTitle,ProductionYear,CommunityRating,DateCreated"
+        private const val RESUME_LIST_FIELDS =
+            "Overview,Genres,Path,OriginalTitle,ProductionYear,CommunityRating,SeriesName,SeriesId,ParentIndexNumber,IndexNumber"
+        private const val EPISODE_LIST_FIELDS =
+            "ParentIndexNumber,IndexNumber,SeriesName,SeriesId,Overview,Genres,Path,OriginalTitle,ProductionYear,CommunityRating,DateCreated"
+        private const val FOLDER_LIST_FIELDS =
+            "Overview,Genres,Path,OriginalTitle,ProductionYear,CommunityRating,DateCreated,SeriesName,SeriesId,ParentIndexNumber,IndexNumber"
+        private const val SHUFFLE_PLAYABLE_FIELDS =
+            "Overview,Genres,Path,OriginalTitle,ProductionYear,CommunityRating,SeriesName,SeriesId,ParentIndexNumber,IndexNumber"
         internal const val DEFAULT_DEVICE_ID = "quest3-spatial-cinema"
         private const val DEFAULT_CLIENT_NAME = "SpatialCinemaVR"
         private const val DEFAULT_CLIENT_VERSION = "0.1.0"
+        private const val DEFAULT_ITEM_COLLECTIONS_LIMIT = 24
         private const val DEFAULT_PRIMARY_MAX_WIDTH = 480
         private const val DEFAULT_THUMB_MAX_WIDTH = 640
         private const val DEFAULT_BACKDROP_MAX_WIDTH = 1280

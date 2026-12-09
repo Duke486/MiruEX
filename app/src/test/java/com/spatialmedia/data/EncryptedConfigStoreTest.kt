@@ -8,6 +8,9 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.util.Base64
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
 import javax.crypto.KeyGenerator
 
 class EncryptedConfigStoreTest {
@@ -133,5 +136,52 @@ class EncryptedConfigStoreTest {
 
         assertEquals(plaintext, AndroidKeystoreCipher.decryptWithKey(cipher1, secretKey))
         assertEquals(plaintext, AndroidKeystoreCipher.decryptWithKey(cipher2, secretKey))
+    }
+
+    @Test
+    fun `updateConfig atomically transforms config under lock without losing concurrent updates`() {
+        val store = EncryptedConfigStore(InMemoryKeyValueStorage())
+        val initial = store.updateConfig { current ->
+            current.copy(tmdbApiKey = "initial-tmdb-key")
+        }
+        assertEquals("initial-tmdb-key", initial.tmdbApiKey)
+        assertEquals("initial-tmdb-key", store.loadConfig().tmdbApiKey)
+
+        val workerCount = 12
+        val executor = Executors.newFixedThreadPool(workerCount)
+        val startGate = CountDownLatch(1)
+        val doneGate = CountDownLatch(workerCount)
+        try {
+            for (idx in 1..workerCount) {
+                executor.submit {
+                    try {
+                        startGate.await(5, TimeUnit.SECONDS)
+                        store.updateConfig { cfg ->
+                            Thread.yield()
+                            val srv = ServerConfig(
+                                id = "srv-$idx",
+                                name = "Server $idx",
+                                baseUrl = "https://srv$idx.example.com:8096"
+                            )
+                            cfg.copy(servers = cfg.servers + srv)
+                        }
+                    } finally {
+                        doneGate.countDown()
+                    }
+                }
+            }
+            startGate.countDown()
+            assertTrue("Concurrent updateConfig tasks timed out", doneGate.await(10, TimeUnit.SECONDS))
+        } finally {
+            executor.shutdownNow()
+        }
+
+        val finalConfig = store.loadConfig()
+        assertEquals("initial-tmdb-key", finalConfig.tmdbApiKey)
+        assertEquals(workerCount, finalConfig.servers.size)
+        assertEquals(
+            (1..workerCount).map { "srv-$it" }.toSet(),
+            finalConfig.servers.map { it.id }.toSet()
+        )
     }
 }

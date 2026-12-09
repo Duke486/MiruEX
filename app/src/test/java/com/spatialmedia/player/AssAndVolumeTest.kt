@@ -81,6 +81,109 @@ class AssAndVolumeTest {
         assertEquals(-1, repeater.tick(direction = -1, nowMs = 2_250L))
     }
 
+    @Test
+    fun `ThumbstickPlaybackController short flick emits QuickSeek and long hold starts immediately from +-15s with clamping`() {
+        val controller = ThumbstickPlaybackController()
+        val durationMs = 7_200_000L // 2 小时影片
+
+        // 1. 短拨（< 240ms）：松手发射 ±15s QuickSeek
+        assertEquals(
+            ThumbstickPlaybackAction.None,
+            controller.tick(horizDir = 1, vertDir = 0, nowMs = 0L, currentPositionMs = 600_000L, durationMs = durationMs)
+        )
+        assertEquals(
+            ThumbstickPlaybackAction.None,
+            controller.tick(horizDir = 1, vertDir = 0, nowMs = 150L, currentPositionMs = 600_000L, durationMs = durationMs)
+        )
+        assertEquals(
+            ThumbstickPlaybackAction.QuickSeek(ThumbstickPlaybackController.QUICK_SEEK_STEP_MS),
+            controller.tick(horizDir = 0, vertDir = 0, nowMs = 180L, currentPositionMs = 600_000L, durationMs = durationMs)
+        )
+
+        // 2. 长推右进跨过 240ms 阈值：首帧立即从 +15s 起计
+        val originMs = 600_000L
+        assertEquals(
+            ThumbstickPlaybackAction.None,
+            controller.tick(horizDir = 1, vertDir = 0, nowMs = 1_000L, currentPositionMs = originMs, durationMs = durationMs)
+        )
+        assertEquals(
+            ThumbstickPlaybackAction.None,
+            controller.tick(horizDir = 1, vertDir = 0, nowMs = 1_230L, currentPositionMs = originMs, durationMs = durationMs)
+        )
+        val firstPreview = controller.tick(
+            horizDir = 1,
+            vertDir = 0,
+            nowMs = 1_240L,
+            currentPositionMs = originMs,
+            durationMs = durationMs
+        ) as ThumbstickPlaybackAction.MicroScrubPreview
+        assertTrue(firstPreview.state.isActive)
+        assertEquals(originMs, firstPreview.state.originPositionMs)
+        assertEquals(15_000L, firstPreview.state.deltaMs)
+        assertEquals(originMs + 15_000L, firstPreview.state.targetPositionMs)
+
+        // 持续按住 1 秒（10ms 步进）：在更高加速度下推进明显超过起步速度
+        var now = 1_240L
+        var lastTargetMs = firstPreview.state.targetPositionMs
+        repeat(100) {
+            now += 10L
+            val action = controller.tick(
+                horizDir = 1,
+                vertDir = 0,
+                nowMs = now,
+                currentPositionMs = originMs,
+                durationMs = durationMs
+            )
+            if (action is ThumbstickPlaybackAction.MicroScrubPreview) {
+                assertTrue(action.state.targetPositionMs > lastTargetMs)
+                lastTargetMs = action.state.targetPositionMs
+            }
+        }
+        // 理论积分：15s + ∫_0^1 (7.5 + 34*t) dt = 15 + 7.5 + 17 = 39.5s 左右
+        val deltaAfter1SecMs = lastTargetMs - originMs
+        assertTrue(
+            "Expected ~39.5s scrub delta after 1s hold, got ${deltaAfter1SecMs}ms",
+            deltaAfter1SecMs in 37_000L..42_500L
+        )
+
+        // 松手提交最终预览时间戳
+        val commit = controller.tick(
+            horizDir = 0,
+            vertDir = 0,
+            nowMs = now + 10L,
+            currentPositionMs = originMs,
+            durationMs = durationMs
+        ) as ThumbstickPlaybackAction.MicroScrubCommit
+        assertEquals(lastTargetMs, commit.targetPositionMs)
+
+        // 3. 边界夹紧：靠近片头（5s 处）长推左退，首帧立即夹紧至 0ms
+        controller.reset()
+        controller.tick(horizDir = -1, vertDir = 0, nowMs = 2_000L, currentPositionMs = 5_000L, durationMs = durationMs)
+        val clampedStartPreview = controller.tick(
+            horizDir = -1,
+            vertDir = 0,
+            nowMs = 2_240L,
+            currentPositionMs = 5_000L,
+            durationMs = durationMs
+        ) as ThumbstickPlaybackAction.MicroScrubPreview
+        assertEquals(0L, clampedStartPreview.state.targetPositionMs)
+        assertEquals(-5_000L, clampedStartPreview.state.deltaMs)
+
+        // 4. 边界夹紧：靠近片尾（距结尾 4s）长推右进，首帧立即夹紧至 durationMs
+        controller.reset()
+        val nearEndMs = durationMs - 4_000L
+        controller.tick(horizDir = 1, vertDir = 0, nowMs = 3_000L, currentPositionMs = nearEndMs, durationMs = durationMs)
+        val clampedEndPreview = controller.tick(
+            horizDir = 1,
+            vertDir = 0,
+            nowMs = 3_240L,
+            currentPositionMs = nearEndMs,
+            durationMs = durationMs
+        ) as ThumbstickPlaybackAction.MicroScrubPreview
+        assertEquals(durationMs, clampedEndPreview.state.targetPositionMs)
+        assertEquals(4_000L, clampedEndPreview.state.deltaMs)
+    }
+
     // -------------------------------------------------------------------------
     // 2. ASS / SSA 字符集探测与全功能样式/坐标/绘图过滤解析
     // -------------------------------------------------------------------------
@@ -194,5 +297,22 @@ class AssAndVolumeTest {
         assertEquals("片头歌词", ev.cue.plainText)
         assertEquals(0xFF0088FF.toInt(), ev.cue.spans.single().primaryColorArgb)
         assertTrue(ev.cue.spans.single().bold)
+    }
+
+    @Test
+    fun `AssSubtitleDocumentParser resets static invisible fill flag on backslash r tag`() {
+        val script = """
+            [Script Info]
+            PlayResX: 1920
+            PlayResY: 1080
+
+            [Events]
+            Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+            Dialogue: 0,0:00:01.00,0:00:04.00,Default,,0,0,0,,{\1a&HFF&}光晕隐藏部分{\r}恢复可见文本
+        """.trimIndent()
+
+        val events = AssSubtitleDocumentParser().parseText(script)
+        assertEquals(1, events.size)
+        assertEquals("恢复可见文本", events.single().cue.plainText)
     }
 }

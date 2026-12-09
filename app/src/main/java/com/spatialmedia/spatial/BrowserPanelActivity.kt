@@ -120,6 +120,9 @@ class BrowserPanelActivity : ComponentActivity() {
                     onSelectSeason = viewModel::selectSeason,
                     onPlayItem = viewModel::playItem,
                     onPlayEpisode = viewModel::playEpisode,
+                    onPlayMediaPart = viewModel::playMediaPart,
+                    onOpenCollection = viewModel::openCollection,
+                    onCloseCollection = viewModel::closeCollection,
                     onDismissStatus = viewModel::clearStatusMessage,
                     onCloseSettings = viewModel::closeSettings,
                     onOpenSettings = viewModel::openSettings,
@@ -175,7 +178,10 @@ class BrowserPanelActivity : ComponentActivity() {
                     onRemovePrivacyPin = viewModel::removePrivacyPin,
                     onRelockPrivacySession = viewModel::relockPrivacySession,
                     onToggleServerLocked = viewModel::toggleServerLocked,
-                    onUpdateControllerAntiDrift = viewModel::updateControllerAntiDrift
+                    onUpdateControllerAntiDrift = viewModel::updateControllerAntiDrift,
+                    onUpdateBrowserDistance = viewModel::setBrowserDistance,
+                    onUpdateBrowserScale = viewModel::setBrowserScale,
+                    onResetBrowserDisplay = viewModel::resetBrowserDisplaySettings
                 )
             }
         }

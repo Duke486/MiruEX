@@ -55,7 +55,7 @@ object WebDavLocalAssetMatcher {
 
     val IMAGE_EXTENSIONS: Set<String> = setOf("jpg", "jpeg", "png", "webp")
 
-    val SUBTITLE_EXTENSIONS: Set<String> = setOf("srt", "vtt", "ass", "ssa")
+    val SUBTITLE_EXTENSIONS: Set<String> = setOf("srt", "vtt", "ass", "ssa", "sup")
 
     private val POSTER_STEMS = listOf("poster", "folder", "cover", "movie", "show", "thumb")
     private val BACKDROP_STEMS = listOf("fanart", "backdrop", "background", "fanart1", "backdrop1", "backdrop0", "landscape")
@@ -269,6 +269,86 @@ object WebDavLocalAssetMatcher {
     }
 
     /**
+     * 单目录 O(1) 哈希资产索引（一次 O(N) 构建，彻底消除多视频/长篇番剧目录下的 O(N²) 遍历卡顿）。
+     */
+    class DirectoryAssetIndex(directoryEntries: List<WebDavResource>) {
+        val videoCount: Int
+        val nfoByBaseLower: Map<String, WebDavResource>
+        val movieNfo: WebDavResource?
+        val imageByBaseLower: Map<String, WebDavResource>
+        val directoryPoster: WebDavResource?
+        val directoryBackdrop: WebDavResource?
+
+        init {
+            var videos = 0
+            val nfos = HashMap<String, WebDavResource>()
+            val images = HashMap<String, WebDavResource>()
+            var foundMovieNfo: WebDavResource? = null
+            for (entry in directoryEntries) {
+                if (entry.isDirectory) continue
+                when {
+                    isVideoFile(entry) -> videos++
+                    isNfoFile(entry) -> {
+                        val baseLower = entry.baseNameWithoutExtension.lowercase(Locale.ROOT)
+                        nfos.putIfAbsent(baseLower, entry)
+                        if (foundMovieNfo == null && entry.name.equals("movie.nfo", ignoreCase = true)) {
+                            foundMovieNfo = entry
+                        }
+                    }
+                    isImageFile(entry) -> {
+                        val baseLower = entry.baseNameWithoutExtension.lowercase(Locale.ROOT)
+                        images.putIfAbsent(baseLower, entry)
+                    }
+                }
+            }
+            videoCount = videos
+            nfoByBaseLower = nfos
+            movieNfo = foundMovieNfo
+            imageByBaseLower = images
+            directoryPoster = POSTER_STEMS.firstNotNullOfOrNull { images[it] }
+            directoryBackdrop = BACKDROP_STEMS.firstNotNullOfOrNull { images[it] }
+        }
+    }
+
+    /**
+     * 基于 [DirectoryAssetIndex] 的 O(1) 视频伴生 NFO / 海报 / 剧照匹配（建索引阶段跳过外挂字幕扫描，零冗余开销）。
+     */
+    fun matchAssetsForVideoIndexed(
+        videoFile: WebDavResource,
+        index: DirectoryAssetIndex,
+        allowDirectoryFallbackArtwork: Boolean = true,
+        allowMovieNfoFallback: Boolean = true
+    ): MatchedLocalAssets {
+        val candidateStemsLower = effectiveMediaStems(videoFile).map { it.lowercase(Locale.ROOT) }
+
+        val matchedNfo = candidateStemsLower.firstNotNullOfOrNull { stemLower ->
+            index.nfoByBaseLower[stemLower]
+        } ?: if (allowMovieNfoFallback && index.videoCount == 1) {
+            index.movieNfo
+        } else {
+            null
+        }
+
+        val posterFile = candidateStemsLower.firstNotNullOfOrNull { stemLower ->
+            VIDEO_POSTER_SUFFIXES.firstNotNullOfOrNull { suffix -> index.imageByBaseLower[stemLower + suffix] }
+        } ?: if (allowDirectoryFallbackArtwork) index.directoryPoster else null
+
+        val backdropFile = candidateStemsLower.firstNotNullOfOrNull { stemLower ->
+            VIDEO_BACKDROP_SUFFIXES.firstNotNullOfOrNull { suffix -> index.imageByBaseLower[stemLower + suffix] }
+        } ?: if (allowDirectoryFallbackArtwork) index.directoryBackdrop else null
+
+        return MatchedLocalAssets(
+            nfoFile = matchedNfo,
+            posterFile = posterFile,
+            backdropFile = backdropFile,
+            subtitleFiles = emptyList()
+        )
+    }
+
+    private val VIDEO_POSTER_SUFFIXES = listOf("-poster", "-thumb", "-cover", "")
+    private val VIDEO_BACKDROP_SUFFIXES = listOf("-fanart", "-backdrop", "-landscape")
+
+    /**
      * Matches companion `.nfo`, poster, backdrop, and external subtitle files in [directoryEntries]
      * for the given [videoFile].
      */
@@ -425,10 +505,11 @@ object WebDavLocalAssetMatcher {
 
         if (matched.isEmpty()) return emptyList()
 
-        // Sort Chinese / default subtitles first for great out-of-the-box Quest viewing experience
+        // Sort Chinese / default subtitles first, preferring lightweight text subs over .sup within the same language
         val sorted = matched.sortedWith(
             compareByDescending<MatchedSubtitleFile> { it.isDefault }
                 .thenByDescending { subtitlePriority(it.languageCode) }
+                .thenBy { if (it.mimeType == "application/pgs") 1 else 0 }
                 .thenBy { it.resource.name.lowercase(Locale.ROOT) }
         )
 
@@ -460,6 +541,7 @@ object WebDavLocalAssetMatcher {
     fun subtitleMimeType(extension: String): String = when (extension.lowercase(Locale.ROOT)) {
         "vtt", "webvtt" -> "text/vtt"
         "ass", "ssa" -> "text/x-ssa"
+        "sup" -> "application/pgs"
         else -> "application/x-subrip"
     }
 

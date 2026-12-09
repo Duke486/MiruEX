@@ -7,25 +7,30 @@ import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
-import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.hoverable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.ColumnScope
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
+import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.layout.widthIn
-import androidx.compose.foundation.lazy.LazyRow
+import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
+import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyGridState
+import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
+import androidx.compose.foundation.lazy.grid.itemsIndexed as gridItemsIndexed
+import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
-import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
@@ -34,14 +39,13 @@ import androidx.compose.material.icons.automirrored.rounded.List
 import androidx.compose.material.icons.automirrored.rounded.VolumeOff
 import androidx.compose.material.icons.automirrored.rounded.VolumeUp
 import androidx.compose.material.icons.rounded.Add
-import androidx.compose.material.icons.rounded.AspectRatio
 import androidx.compose.material.icons.rounded.Audiotrack
+import androidx.compose.material.icons.rounded.Check
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Lock
 import androidx.compose.material.icons.rounded.LockOpen
 import androidx.compose.material.icons.rounded.Pause
 import androidx.compose.material.icons.rounded.PlayArrow
-import androidx.compose.material.icons.rounded.Public
 import androidx.compose.material.icons.rounded.Refresh
 import androidx.compose.material.icons.rounded.Remove
 import androidx.compose.material.icons.rounded.Repeat
@@ -49,8 +53,10 @@ import androidx.compose.material.icons.rounded.Shuffle
 import androidx.compose.material.icons.rounded.SkipNext
 import androidx.compose.material.icons.rounded.SkipPrevious
 import androidx.compose.material.icons.rounded.Subtitles
+import androidx.compose.material.icons.rounded.SubtitlesOff
 import androidx.compose.material.icons.rounded.Tune
 import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
@@ -60,14 +66,18 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
@@ -76,18 +86,22 @@ import androidx.compose.ui.graphics.StrokeCap
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.spatialmedia.domain.EnvironmentMode
 import com.spatialmedia.domain.Episode
+import com.spatialmedia.domain.HdrToneMapMode
 import com.spatialmedia.domain.MicroScrubState
 import com.spatialmedia.domain.PlaybackQueueEntry
 import com.spatialmedia.domain.StereoLayout
 import com.spatialmedia.domain.VideoAspectOverride
+import com.spatialmedia.domain.VideoColorConfig
 import com.spatialmedia.domain.VideoFormatSpec
 import com.spatialmedia.domain.VideoProjection
 import com.spatialmedia.player.PlayerTrackItem
 import com.spatialmedia.player.PlayerUiState
+import com.spatialmedia.player.TrackDisplayFormatter
 import com.spatialmedia.ui.state.CinemaUiState
 import com.spatialmedia.ui.state.PlayerHudDrawer
 import com.spatialmedia.ui.theme.SpatialPalette
@@ -95,40 +109,49 @@ import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
+import kotlin.math.roundToInt
 
-private data class FormatPreset(
+private data class ProjectionOption(
     val label: String,
-    val spec: VideoFormatSpec
+    val projection: VideoProjection
 )
 
-private val FORMAT_PRESETS = listOf(
-    FormatPreset("微曲面 2D", VideoFormatSpec(VideoProjection.CURVED_2D, StereoLayout.MONO)),
-    FormatPreset("平面 2D", VideoFormatSpec(VideoProjection.FLAT_2D, StereoLayout.MONO)),
-    FormatPreset("3D 左右", VideoFormatSpec(VideoProjection.CURVED_2D, StereoLayout.SIDE_BY_SIDE)),
-    FormatPreset("3D 上下", VideoFormatSpec(VideoProjection.CURVED_2D, StereoLayout.TOP_BOTTOM)),
-    FormatPreset("VR180 左右", VideoFormatSpec(VideoProjection.VR180, StereoLayout.SIDE_BY_SIDE)),
-    FormatPreset("VR180 上下", VideoFormatSpec(VideoProjection.VR180, StereoLayout.TOP_BOTTOM)),
-    FormatPreset("VR360", VideoFormatSpec(VideoProjection.VR360, StereoLayout.MONO))
+private val PROJECTION_OPTIONS = listOf(
+    ProjectionOption("微曲面", VideoProjection.CURVED_2D),
+    ProjectionOption("平面", VideoProjection.FLAT_2D),
+    ProjectionOption("VR180", VideoProjection.VR180),
+    ProjectionOption("VR360", VideoProjection.VR360)
 )
 
-private data class AspectPreset(
+private data class StereoOption(
+    val label: String,
+    val layout: StereoLayout
+)
+
+private val STEREO_OPTIONS = listOf(
+    StereoOption("2D 单画面", StereoLayout.MONO),
+    StereoOption("3D 左右 (SBS)", StereoLayout.SIDE_BY_SIDE),
+    StereoOption("3D 上下 (TB)", StereoLayout.TOP_BOTTOM)
+)
+
+private data class AspectOption(
     val label: String,
     val override: VideoAspectOverride
 )
 
-private val ASPECT_PRESETS = listOf(
-    AspectPreset("自动", VideoAspectOverride.AUTO),
-    AspectPreset("16:9", VideoAspectOverride.RATIO_16_9),
-    AspectPreset("21:9", VideoAspectOverride.RATIO_21_9),
-    AspectPreset("4:3", VideoAspectOverride.RATIO_4_3),
-    AspectPreset("9:16 竖屏", VideoAspectOverride.RATIO_9_16)
+private val ASPECT_OPTIONS = listOf(
+    AspectOption("自动", VideoAspectOverride.AUTO),
+    AspectOption("16:9", VideoAspectOverride.RATIO_16_9),
+    AspectOption("21:9", VideoAspectOverride.RATIO_21_9),
+    AspectOption("4:3", VideoAspectOverride.RATIO_4_3),
+    AspectOption("9:16 竖屏", VideoAspectOverride.RATIO_9_16)
 )
 
 /**
- * Apple Vision Pro 悬浮播控底栏（912dp × 156dp..164dp @ 800 dp/m，零透明死区）：
- * - 优先响应 4XVR 风格长按摇杆微进度胶囊（无论主 HUD 显隐均清晰悬浮呈现偏移与目标进度）；
- * - 主控胶囊（`30.dp` 烟熏玻璃 + 顶光镜面边）完全去除冗杂文字提示，底部居中「上一个 — 纯白大圆播放/暂停 — 下一个」；
- * - 左侧集成 5 境空间环境循环胶囊，右侧提供音轨/字幕、画面与环境、选集/队列三大悬浮抽屉入口。
+ * Apple visionOS 极简悬浮播控底栏（912dp × 164dp @ 800 dp/m，零透明死区）：
+ * - 优先呈现 4XVR 风格长按摇杆微进度预览胶囊；
+ * - 主控胶囊克制呼吸、对称均衡：顶行仅留核心片名与状态，底行左右对称留白，
+ *   右侧精简为「音轨字幕」「画面」「选集/队列」三枚短标签触发胶囊，杜绝拥挤感。
  */
 @Composable
 fun PlayerHudPanel(
@@ -170,7 +193,7 @@ fun PlayerHudPanel(
             .padding(horizontal = 10.dp, vertical = 4.dp),
         contentAlignment = Alignment.BottomCenter
     ) {
-        // 情形 0（最高优先级）：4XVR 长按摇杆微进度预览胶囊（无论 HUD 显隐均精准呈现）
+        // 情形 0（最高优先级）：4XVR 长按摇杆微进度预览胶囊
         if (cinemaState.microScrubState.isActive) {
             Box(
                 modifier = Modifier.fillMaxSize(),
@@ -201,7 +224,7 @@ fun PlayerHudPanel(
             return@Box
         }
 
-        // 情形 3：Apple Vision Pro 悬浮烟熏玻璃主控胶囊（`30.dp` 圆角 + 顶光镜面发丝边）
+        // 情形 3：Apple visionOS 烟熏玻璃主控胶囊
         Surface(
             modifier = Modifier.fillMaxWidth(),
             shape = RoundedCornerShape(30.dp),
@@ -215,7 +238,7 @@ fun PlayerHudPanel(
                     .padding(horizontal = 18.dp, vertical = 8.dp),
                 verticalArrangement = Arrangement.spacedBy(4.dp)
             ) {
-                // 顶行：圆形返回 + 片名 + 格式微标 + 精简实时状态（仅缓冲/错误/快捷反馈）+ 音量胶囊 + 圆形锁屏
+                // 顶行：返回 + 片名 + 精简实时异常/提示 + 静谧格式微标 + 音量 + 锁屏
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -244,14 +267,13 @@ fun PlayerHudPanel(
                             overflow = TextOverflow.Ellipsis,
                             modifier = Modifier.weight(1f, fill = false)
                         )
-                        FormatStatusBadge(format = playerState.activeFormat)
 
                         val quickHint = cinemaState.playerQuickFeedback
                         if (!quickHint.isNullOrBlank()) {
                             Text(
                                 text = "· $quickHint",
                                 style = tabularNumberStyle(MaterialTheme.typography.labelSmall),
-                                color = SpatialPalette.TextPrimary,
+                                color = SpatialPalette.TextSecondary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
@@ -260,6 +282,7 @@ fun PlayerHudPanel(
                         }
                     }
 
+                    FormatStatusBadge(format = playerState.activeFormat)
                     VolumeStatusBadge(volumePercent = playerState.volumePercent)
 
                     SpatialGlassIconButton(
@@ -272,7 +295,7 @@ fun PlayerHudPanel(
                     )
                 }
 
-                // 中行：等宽时间 + Apple 风格纯白流光进度滑条
+                // 中行：等宽时间 + 纯白流光进度滑条
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -314,15 +337,20 @@ fun PlayerHudPanel(
                     )
                 }
 
-                // 底行：左（5境环境胶囊）— 中（上一个 · 纯白大圆播停 · 下一个）— 右（音轨/字幕 · 画面与环境 · 选集/队列）
+                // 底行：左（环境速切）— 中（上一个 · 纯白大圆播停 · 下一个）— 右（音轨字幕 · 画面 · 选集/队列）
                 val hasQueue = cinemaState.playbackQueue.isNotEmpty()
+                val hasMultiParts = cinemaState.detailParts.size >= 2
                 val hasPlaylist = cinemaState.playbackQueue.size > 1 || cinemaState.episodes.size > 1
+                val queueActionLabel = when {
+                    hasMultiParts -> "选盘"
+                    cinemaState.episodes.size > 1 -> "选集"
+                    else -> "队列"
+                }
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    // 左区：紧凑空间环境胶囊（点击循环切换 5 种沉浸环境）
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalAlignment = Alignment.CenterVertically,
@@ -337,7 +365,6 @@ fun PlayerHudPanel(
                         )
                     }
 
-                    // 中区：视觉绝对重心（上一个 / 48dp 纯白大圆播放暂停 / 下一个）
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(14.dp),
                         verticalAlignment = Alignment.CenterVertically
@@ -377,28 +404,27 @@ fun PlayerHudPanel(
                         )
                     }
 
-                    // 右区：极简抽屉触发胶囊
                     Row(
-                        horizontalArrangement = Arrangement.spacedBy(7.dp, Alignment.End),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.End),
                         verticalAlignment = Alignment.CenterVertically,
                         modifier = Modifier.weight(1f)
                     ) {
                         HudPillAction(
                             icon = Icons.Rounded.Subtitles,
-                            label = "音轨/字幕",
+                            label = "音轨字幕",
                             active = cinemaState.playerHudDrawer == PlayerHudDrawer.TRACKS,
                             onClick = { onSelectDrawer(PlayerHudDrawer.TRACKS) }
                         )
                         HudPillAction(
                             icon = Icons.Rounded.Tune,
-                            label = "画面与环境",
+                            label = "画面",
                             active = cinemaState.playerHudDrawer == PlayerHudDrawer.DISPLAY,
                             onClick = { onSelectDrawer(PlayerHudDrawer.DISPLAY) }
                         )
                         if (hasQueue || hasPlaylist) {
                             HudPillAction(
                                 icon = Icons.AutoMirrored.Rounded.List,
-                                label = "选集/队列",
+                                label = queueActionLabel,
                                 active = cinemaState.playerHudDrawer == PlayerHudDrawer.EPISODES,
                                 onClick = { onSelectDrawer(PlayerHudDrawer.EPISODES) }
                             )
@@ -408,6 +434,1857 @@ fun PlayerHudPanel(
             }
         }
     }
+}
+
+/**
+ * 独立悬浮播控面板与自动连播倒计时面板（`panel_player_drawer`，912dp × 432dp @ 800 dp/m）：
+ * - 音轨与字幕采用 Apple TV+ / Infuse Pro 风格双栏独立竖向滚动清单，再多音轨/字幕均完整清晰呈现；
+ * - 画面设置按「银幕与环境」「格式与比例」双页渐进披露，零横向溢出、零选项墙；
+ * - 选集与队列升级为双列竖向网格，一屏呈现 10 项并支持手柄摇杆顺滑上下滚动。
+ */
+@Composable
+fun PlayerHudDrawerPanel(
+    cinemaState: CinemaUiState,
+    playerState: PlayerUiState,
+    onSelectAudioTrack: (String) -> Unit,
+    onSelectSubtitleTrack: (String?) -> Unit,
+    onSelectFormat: (VideoFormatSpec) -> Unit,
+    onSelectAspectOverride: (VideoAspectOverride) -> Unit,
+    onAdjustScale: (Float) -> Unit,
+    onAdjustDistance: (Float) -> Unit,
+    onResetDisplay: () -> Unit,
+    @Suppress("UNUSED_PARAMETER") onToggleEnvironment: () -> Unit,
+    onUpdateSubtitleFontSize: (Float) -> Unit,
+    onUpdateSubtitleDistance: (Float) -> Unit,
+    onUpdateSubtitleVerticalOffset: (Float) -> Unit,
+    onUpdateSubtitleScale: (Float) -> Unit = {},
+    onUpdateSubtitleBgAlpha: (Float) -> Unit = {},
+    onResetSubtitleSettings: () -> Unit = {},
+    onUpdateVideoColorConfig: (VideoColorConfig) -> Unit = {},
+    onResetVideoColorConfig: () -> Unit = {},
+    onSelectDrawer: (PlayerHudDrawer) -> Unit,
+    onUserInteract: () -> Unit,
+    onPlayEpisode: (Episode) -> Unit,
+    onPlayQueueIndex: (Int) -> Unit,
+    onToggleAutoPlayNext: () -> Unit,
+    onShuffleRemainingQueue: () -> Unit,
+    onCancelNextEpisode: () -> Unit,
+    onPlayNextEpisodeNow: () -> Unit,
+    onSelectEnvironment: (EnvironmentMode) -> Unit = {},
+    onSetScale: ((Float) -> Unit)? = null,
+    onSetDistance: ((Float) -> Unit)? = null,
+    hoveredEntityIds: Set<Long> = emptySet(),
+    modifier: Modifier = Modifier
+) {
+    if (!playerState.isActive) {
+        Box(modifier = modifier.fillMaxSize())
+        return
+    }
+
+    val countdownSec = cinemaState.nextEpisodeCountdownSec
+    val activeDrawer = if (cinemaState.playerHudVisible && !cinemaState.playerHudLocked) {
+        cinemaState.playerHudDrawer
+    } else {
+        PlayerHudDrawer.NONE
+    }
+
+    Box(
+        modifier = modifier
+            .fillMaxSize()
+            .antiDriftScrollGuard(hoveredEntityIds)
+            .padding(horizontal = 10.dp, vertical = 4.dp),
+        contentAlignment = Alignment.BottomCenter
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            if (countdownSec != null && activeDrawer == PlayerHudDrawer.NONE) {
+                NextEpisodeCountdownCard(
+                    secondsRemaining = countdownSec,
+                    nextQueueEntry = cinemaState.nextQueueCandidate,
+                    nextEpisode = cinemaState.nextEpisodeCandidate,
+                    onPlayNow = onPlayNextEpisodeNow,
+                    onCancel = onCancelNextEpisode
+                )
+            }
+
+            when (activeDrawer) {
+                PlayerHudDrawer.TRACKS -> {
+                    TracksInspectorSheet(
+                        cinemaState = cinemaState,
+                        audioTracks = playerState.audioTracks,
+                        subtitleTracks = playerState.subtitleTracks,
+                        onSelectAudio = {
+                            onSelectAudioTrack(it)
+                            onUserInteract()
+                        },
+                        onSelectSubtitle = {
+                            onSelectSubtitleTrack(it)
+                            onUserInteract()
+                        },
+                        onUpdateSubtitleScale = {
+                            onUpdateSubtitleScale(it)
+                            onUserInteract()
+                        },
+                        onUpdateSubtitleFontSize = {
+                            onUpdateSubtitleFontSize(it)
+                            onUserInteract()
+                        },
+                        onUpdateSubtitleDistance = {
+                            onUpdateSubtitleDistance(it)
+                            onUserInteract()
+                        },
+                        onUpdateSubtitleVerticalOffset = {
+                            onUpdateSubtitleVerticalOffset(it)
+                            onUserInteract()
+                        },
+                        onUpdateSubtitleBgAlpha = {
+                            onUpdateSubtitleBgAlpha(it)
+                            onUserInteract()
+                        },
+                        onResetSubtitleStyle = {
+                            onResetSubtitleSettings()
+                            onUserInteract()
+                        },
+                        onClose = { onSelectDrawer(PlayerHudDrawer.NONE) }
+                    )
+                }
+
+                PlayerHudDrawer.DISPLAY -> {
+                    DisplayInspectorSheet(
+                        cinemaState = cinemaState,
+                        playerState = playerState,
+                        onSelectEnvironment = { mode ->
+                            onSelectEnvironment(mode)
+                            onUserInteract()
+                        },
+                        onSelectFormat = {
+                            onSelectFormat(it)
+                            onUserInteract()
+                        },
+                        onSelectAspectOverride = {
+                            onSelectAspectOverride(it)
+                            onUserInteract()
+                        },
+                        onAdjustScale = {
+                            onAdjustScale(it)
+                            onUserInteract()
+                        },
+                        onAdjustDistance = {
+                            onAdjustDistance(it)
+                            onUserInteract()
+                        },
+                        onSetScale = onSetScale?.let { setter ->
+                            { target ->
+                                setter(target)
+                                onUserInteract()
+                            }
+                        },
+                        onSetDistance = onSetDistance?.let { setter ->
+                            { target ->
+                                setter(target)
+                                onUserInteract()
+                            }
+                        },
+                        onResetDisplay = {
+                            onResetDisplay()
+                            onUserInteract()
+                        },
+                        onUpdateVideoColorConfig = {
+                            onUpdateVideoColorConfig(it)
+                            onUserInteract()
+                        },
+                        onResetVideoColorConfig = {
+                            onResetVideoColorConfig()
+                            onUserInteract()
+                        },
+                        onClose = { onSelectDrawer(PlayerHudDrawer.NONE) }
+                    )
+                }
+
+                PlayerHudDrawer.EPISODES -> {
+                    PlaybackQueueInspectorSheet(
+                        queue = cinemaState.playbackQueue,
+                        currentIndex = cinemaState.playbackQueueIndex,
+                        autoPlayNextEnabled = cinemaState.autoPlayNextEnabled,
+                        episodes = cinemaState.episodes,
+                        activeEpisodeId = cinemaState.activeEpisodeId,
+                        onPlayQueueIndex = { idx ->
+                            onSelectDrawer(PlayerHudDrawer.NONE)
+                            onPlayQueueIndex(idx)
+                            onUserInteract()
+                        },
+                        onToggleAutoPlayNext = {
+                            onToggleAutoPlayNext()
+                            onUserInteract()
+                        },
+                        onShuffleRemainingQueue = {
+                            onShuffleRemainingQueue()
+                            onUserInteract()
+                        },
+                        onPlayEpisode = { ep ->
+                            onSelectDrawer(PlayerHudDrawer.NONE)
+                            onPlayEpisode(ep)
+                            onUserInteract()
+                        },
+                        onClose = { onSelectDrawer(PlayerHudDrawer.NONE) }
+                    )
+                }
+
+                PlayerHudDrawer.NONE -> Unit
+            }
+        }
+    }
+}
+
+/**
+ * 音轨与字幕双栏悬浮面板（398dp 高）：
+ * - 分段标签「音轨与字幕」「字幕样式」彻底解耦选轨与排版调参；
+ * - 左栏 43% 音轨 + 右栏 57% 字幕独立竖向 `LazyColumn` + 自动滚至当前选中项 + 极简磨砂滚动条。
+ */
+@Composable
+private fun TracksInspectorSheet(
+    cinemaState: CinemaUiState,
+    audioTracks: List<PlayerTrackItem>,
+    subtitleTracks: List<PlayerTrackItem>,
+    onSelectAudio: (String) -> Unit,
+    onSelectSubtitle: (String?) -> Unit,
+    onUpdateSubtitleScale: (Float) -> Unit,
+    onUpdateSubtitleFontSize: (Float) -> Unit,
+    onUpdateSubtitleDistance: (Float) -> Unit,
+    onUpdateSubtitleVerticalOffset: (Float) -> Unit,
+    onUpdateSubtitleBgAlpha: (Float) -> Unit,
+    onResetSubtitleStyle: () -> Unit,
+    onClose: () -> Unit
+) {
+    var selectedTab by remember { mutableIntStateOf(0) }
+    val summaryBadge = buildString {
+        append("${audioTracks.size.coerceAtLeast(1)} 音轨")
+        append(" · ")
+        append(if (subtitleTracks.isEmpty()) "无字幕" else "${subtitleTracks.size} 字幕")
+    }
+
+    SpatialInspectorSheet(
+        height = 398.dp,
+        headerStart = {
+            SpatialSegmentedTabs(
+                tabs = listOf("音轨与字幕", "字幕样式"),
+                selectedIndex = selectedTab,
+                onSelect = { selectedTab = it }
+            )
+        },
+        headerEnd = {
+            InspectorMetadataBadge(text = summaryBadge)
+        },
+        onClose = onClose
+    ) {
+        if (selectedTab == 0) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                horizontalArrangement = Arrangement.spacedBy(14.dp)
+            ) {
+                // 左栏：音轨独立竖向清单
+                AudioTrackColumn(
+                    tracks = audioTracks,
+                    onSelectAudio = onSelectAudio,
+                    modifier = Modifier
+                        .weight(0.43f)
+                        .fillMaxHeight()
+                )
+
+                // 右栏：字幕独立竖向清单（首项固定「关闭字幕」）
+                SubtitleTrackColumn(
+                    tracks = subtitleTracks,
+                    onSelectSubtitle = onSelectSubtitle,
+                    modifier = Modifier
+                        .weight(0.57f)
+                        .fillMaxHeight()
+                )
+            }
+        } else {
+            SubtitleStyleTabContent(
+                cinemaState = cinemaState,
+                onUpdateSubtitleScale = onUpdateSubtitleScale,
+                onUpdateSubtitleFontSize = onUpdateSubtitleFontSize,
+                onUpdateSubtitleDistance = onUpdateSubtitleDistance,
+                onUpdateSubtitleVerticalOffset = onUpdateSubtitleVerticalOffset,
+                onUpdateSubtitleBgAlpha = onUpdateSubtitleBgAlpha,
+                onResetSubtitleStyle = onResetSubtitleStyle
+            )
+        }
+    }
+}
+
+@Composable
+private fun AudioTrackColumn(
+    tracks: List<PlayerTrackItem>,
+    onSelectAudio: (String) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val listState = rememberLazyListState()
+    val canScroll by remember {
+        derivedStateOf { listState.canScrollForward || listState.canScrollBackward }
+    }
+    LaunchedEffect(tracks.size) {
+        val selectedIdx = tracks.indexOfFirst { it.isSelected }
+        if (selectedIdx > 2) {
+            listState.scrollToItem((selectedIdx - 1).coerceAtLeast(0))
+        }
+    }
+
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        TrackColumnHeader(
+            icon = Icons.Rounded.Audiotrack,
+            title = "音轨",
+            count = tracks.size,
+            showScrollHint = canScroll
+        )
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .clip(RoundedCornerShape(18.dp))
+                .background(Color(0x520C1018))
+                .border(0.8.dp, SpatialPalette.GlassBorderSubtle, RoundedCornerShape(18.dp))
+        ) {
+            if (tracks.isEmpty()) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .padding(16.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Text(
+                        text = "默认音轨",
+                        fontSize = 13.sp,
+                        color = SpatialPalette.TextMuted
+                    )
+                }
+            } else {
+                LazyColumn(
+                    state = listState,
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .verticalGlassScrollbar(listState),
+                    contentPadding = PaddingValues(start = 8.dp, end = 12.dp, top = 8.dp, bottom = 8.dp),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    itemsIndexed(
+                        items = tracks,
+                        key = { idx, track -> "aud_${idx}_${track.id}" }
+                    ) { idx, track ->
+                        val formatted = remember(track) {
+                            TrackDisplayFormatter.formatTrackForUi(
+                                track = track,
+                                isSubtitle = false,
+                                fallbackIndex = idx + 1
+                            )
+                        }
+                        TrackSelectionRow(
+                            title = formatted.primaryTitle,
+                            secondaryTag = formatted.secondaryTag,
+                            badges = formatted.badges,
+                            selected = track.isSelected,
+                            onClick = { onSelectAudio(track.id) }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SubtitleTrackColumn(
+    tracks: List<PlayerTrackItem>,
+    onSelectSubtitle: (String?) -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val listState = rememberLazyListState()
+    val canScroll by remember {
+        derivedStateOf { listState.canScrollForward || listState.canScrollBackward }
+    }
+    val noneSelected = tracks.none { it.isSelected }
+
+    LaunchedEffect(tracks.size) {
+        val selectedIdx = tracks.indexOfFirst { it.isSelected }
+        if (selectedIdx > 1) {
+            listState.scrollToItem(selectedIdx.coerceAtLeast(0))
+        }
+    }
+
+    Column(
+        modifier = modifier,
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        TrackColumnHeader(
+            icon = Icons.Rounded.Subtitles,
+            title = "字幕",
+            count = tracks.size,
+            showScrollHint = canScroll
+        )
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .clip(RoundedCornerShape(18.dp))
+                .background(Color(0x520C1018))
+                .border(0.8.dp, SpatialPalette.GlassBorderSubtle, RoundedCornerShape(18.dp))
+        ) {
+            LazyColumn(
+                state = listState,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalGlassScrollbar(listState),
+                contentPadding = PaddingValues(start = 8.dp, end = 12.dp, top = 8.dp, bottom = 8.dp),
+                verticalArrangement = Arrangement.spacedBy(5.dp)
+            ) {
+                item(key = "sub_off") {
+                    TrackSelectionRow(
+                        title = "关闭字幕",
+                        secondaryTag = null,
+                        badges = emptyList(),
+                        selected = noneSelected,
+                        leadingIcon = if (noneSelected) Icons.Rounded.Check else Icons.Rounded.SubtitlesOff,
+                        onClick = { onSelectSubtitle(null) }
+                    )
+                }
+
+                itemsIndexed(
+                    items = tracks,
+                    key = { idx, track -> "sub_${idx}_${track.id}" }
+                ) { idx, track ->
+                    val formatted = remember(track) {
+                        TrackDisplayFormatter.formatTrackForUi(
+                            track = track,
+                            isSubtitle = true,
+                            fallbackIndex = idx + 1
+                        )
+                    }
+                    TrackSelectionRow(
+                        title = formatted.primaryTitle,
+                        secondaryTag = formatted.secondaryTag,
+                        badges = formatted.badges,
+                        selected = track.isSelected,
+                        onClick = { onSelectSubtitle(track.id) }
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun TrackColumnHeader(
+    icon: ImageVector,
+    title: String,
+    count: Int,
+    showScrollHint: Boolean
+) {
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(horizontal = 4.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Icon(
+            imageVector = icon,
+            contentDescription = null,
+            tint = SpatialPalette.TextSecondary,
+            modifier = Modifier.size(15.dp)
+        )
+        Text(
+            text = title,
+            fontSize = 13.5.sp,
+            fontWeight = FontWeight.SemiBold,
+            color = SpatialPalette.TextPrimary
+        )
+        if (count > 0) {
+            Text(
+                text = "$count",
+                style = tabularNumberStyle(MaterialTheme.typography.labelSmall),
+                color = SpatialPalette.TextMuted,
+                modifier = Modifier
+                    .clip(SpatialPalette.PillShape)
+                    .background(Color(0x1EFFFFFF))
+                    .padding(horizontal = 7.dp, vertical = 1.dp)
+            )
+        }
+        Spacer(modifier = Modifier.weight(1f))
+        if (showScrollHint) {
+            Text(
+                text = "摇杆上下翻页",
+                fontSize = 11.sp,
+                color = SpatialPalette.TextSubtle
+            )
+        }
+    }
+}
+
+@Composable
+private fun TrackSelectionRow(
+    title: String,
+    secondaryTag: String?,
+    badges: List<String>,
+    selected: Boolean,
+    leadingIcon: ImageVector? = null,
+    onClick: () -> Unit
+) {
+    val hoverState = rememberSpatialHoverState()
+    val shape = RoundedCornerShape(13.dp)
+    val bgColor by animateColorAsState(
+        targetValue = when {
+            selected -> SpatialPalette.PrimaryButtonBg
+            hoverState.isPressed -> SpatialPalette.SecondaryButtonPressedBg
+            hoverState.isHovered -> SpatialPalette.SecondaryButtonHoverBg
+            else -> Color(0x12FFFFFF)
+        },
+        animationSpec = tween(100),
+        label = "trackRowBg"
+    )
+    val titleColor = if (selected) SpatialPalette.PrimaryButtonContent else SpatialPalette.TextPrimary
+    val mutedColor = if (selected) SpatialPalette.PrimaryButtonContent.copy(alpha = 0.68f) else SpatialPalette.TextMuted
+    val badgeBg = if (selected) Color(0x1810131B) else Color(0x20FFFFFF)
+    val badgeText = if (selected) SpatialPalette.PrimaryButtonContent.copy(alpha = 0.85f) else SpatialPalette.TextSecondary
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(44.dp)
+            .spatialHoverScale(
+                hovered = hoverState.isHovered && !selected,
+                pressed = hoverState.isPressed,
+                targetScale = 1.012f,
+                pressedScale = 0.985f
+            )
+            .clip(shape)
+            .background(bgColor)
+            .border(
+                width = if (selected || hoverState.isHovered) 1.dp else 0.7.dp,
+                brush = if (selected || hoverState.isHovered) SpatialPalette.FocusRimBrush else SpatialPalette.GlassRimBrush,
+                shape = shape
+            )
+            .hoverable(hoverState.interactionSource)
+            .clickable(
+                interactionSource = hoverState.interactionSource,
+                indication = null,
+                onClick = onClick
+            )
+            .padding(horizontal = 12.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(9.dp)
+    ) {
+        Box(
+            modifier = Modifier.size(18.dp),
+            contentAlignment = Alignment.Center
+        ) {
+            when {
+                leadingIcon != null -> {
+                    Icon(
+                        imageVector = leadingIcon,
+                        contentDescription = null,
+                        tint = if (selected) SpatialPalette.PrimaryButtonContent else SpatialPalette.TextMuted,
+                        modifier = Modifier.size(16.dp)
+                    )
+                }
+                selected -> {
+                    Icon(
+                        imageVector = Icons.Rounded.Check,
+                        contentDescription = "已选中",
+                        tint = SpatialPalette.PrimaryButtonContent,
+                        modifier = Modifier.size(17.dp)
+                    )
+                }
+            }
+        }
+
+        Row(
+            modifier = Modifier.weight(1f),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(6.dp)
+        ) {
+            Text(
+                text = title,
+                fontSize = 13.5.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                color = titleColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f, fill = false)
+            )
+            if (!secondaryTag.isNullOrBlank()) {
+                Text(
+                    text = secondaryTag,
+                    fontSize = 11.5.sp,
+                    color = mutedColor,
+                    maxLines = 1
+                )
+            }
+        }
+
+        if (badges.isNotEmpty()) {
+            Row(
+                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                badges.take(2).forEach { badge ->
+                    Text(
+                        text = badge,
+                        style = tabularNumberStyle(MaterialTheme.typography.labelSmall),
+                        fontSize = 10.5.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = badgeText,
+                        maxLines = 1,
+                        modifier = Modifier
+                            .clip(RoundedCornerShape(7.dp))
+                            .background(badgeBg)
+                            .padding(horizontal = 7.dp, vertical = 2.5.dp)
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun ColumnScope.SubtitleStyleTabContent(
+    cinemaState: CinemaUiState,
+    onUpdateSubtitleScale: (Float) -> Unit,
+    onUpdateSubtitleFontSize: (Float) -> Unit,
+    onUpdateSubtitleDistance: (Float) -> Unit,
+    onUpdateSubtitleVerticalOffset: (Float) -> Unit,
+    onUpdateSubtitleBgAlpha: (Float) -> Unit,
+    onResetSubtitleStyle: () -> Unit
+) {
+    Column(
+        modifier = Modifier
+            .fillMaxWidth()
+            .weight(1f),
+        verticalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        // 排 1：字幕层比例（视差/弧度内收）+ 字幕字号（同步缩放文本与 libass）
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            SpatialSliderControlCard(
+                title = "字幕层比例",
+                valueLabel = "${(cinemaState.subtitleScale * 100).roundToInt()}%",
+                value = cinemaState.subtitleScale,
+                valueRange = CinemaUiState.MIN_SUBTITLE_SCALE..CinemaUiState.MAX_SUBTITLE_SCALE,
+                onValueChange = onUpdateSubtitleScale,
+                onMinus = { onUpdateSubtitleScale(cinemaState.subtitleScale - 0.02f) },
+                onPlus = { onUpdateSubtitleScale(cinemaState.subtitleScale + 0.02f) },
+                modifier = Modifier.weight(1f)
+            )
+            SpatialSliderControlCard(
+                title = "字幕字号",
+                valueLabel = "${cinemaState.subtitleFontSizeSp.roundToInt()} sp",
+                value = cinemaState.subtitleFontSizeSp,
+                valueRange = CinemaUiState.MIN_SUBTITLE_FONT_SP..CinemaUiState.MAX_SUBTITLE_FONT_SP,
+                onValueChange = onUpdateSubtitleFontSize,
+                onMinus = { onUpdateSubtitleFontSize(cinemaState.subtitleFontSizeSp - 2f) },
+                onPlus = { onUpdateSubtitleFontSize(cinemaState.subtitleFontSizeSp + 2f) },
+                modifier = Modifier.weight(1f)
+            )
+        }
+
+        // 排 2：空间景深 + 垂直高度
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            horizontalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            SpatialSliderControlCard(
+                title = "空间景深",
+                valueLabel = String.format(Locale.US, "%.2f 米", cinemaState.subtitleDistanceMeters),
+                value = cinemaState.subtitleDistanceMeters,
+                valueRange = CinemaUiState.MIN_SUBTITLE_DISTANCE_METERS..CinemaUiState.MAX_SUBTITLE_DISTANCE_METERS,
+                onValueChange = onUpdateSubtitleDistance,
+                onMinus = { onUpdateSubtitleDistance(cinemaState.subtitleDistanceMeters - 0.05f) },
+                onPlus = { onUpdateSubtitleDistance(cinemaState.subtitleDistanceMeters + 0.05f) },
+                modifier = Modifier.weight(1f)
+            )
+            SpatialSliderControlCard(
+                title = "垂直高度",
+                valueLabel = String.format(Locale.US, "%+.1f°", cinemaState.subtitleVerticalOffsetDeg),
+                value = cinemaState.subtitleVerticalOffsetDeg,
+                valueRange = CinemaUiState.MIN_SUBTITLE_PITCH_OFFSET_DEG..CinemaUiState.MAX_SUBTITLE_PITCH_OFFSET_DEG,
+                onValueChange = onUpdateSubtitleVerticalOffset,
+                onMinus = { onUpdateSubtitleVerticalOffset(cinemaState.subtitleVerticalOffsetDeg - 0.5f) },
+                onPlus = { onUpdateSubtitleVerticalOffset(cinemaState.subtitleVerticalOffsetDeg + 0.5f) },
+                modifier = Modifier.weight(1f)
+            )
+        }
+
+        // 排 3：字幕底衬透明度
+        SpatialSliderControlCard(
+            title = "字幕底衬透明度",
+            valueLabel = "${(cinemaState.subtitleBgAlpha * 100).roundToInt()}%",
+            value = cinemaState.subtitleBgAlpha,
+            valueRange = 0f..0.95f,
+            onValueChange = onUpdateSubtitleBgAlpha,
+            onMinus = { onUpdateSubtitleBgAlpha(cinemaState.subtitleBgAlpha - 0.05f) },
+            onPlus = { onUpdateSubtitleBgAlpha(cinemaState.subtitleBgAlpha + 0.05f) },
+            modifier = Modifier.fillMaxWidth()
+        )
+
+        Spacer(modifier = Modifier.weight(1f))
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = "字幕默认内收至视频层 90% 以贴合曲面与视差；字号同步缩放文本与 ASS 字幕",
+                fontSize = 11.5.sp,
+                color = SpatialPalette.TextMuted,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis,
+                modifier = Modifier.weight(1f)
+            )
+            Spacer(modifier = Modifier.width(12.dp))
+            HudPillAction(
+                icon = Icons.Rounded.Refresh,
+                label = "恢复默认字幕",
+                compact = true,
+                onClick = onResetSubtitleStyle
+            )
+        }
+    }
+}
+
+/**
+ * 画面与环境悬浮面板（352dp 高）：
+ * - 页签 1「银幕与环境」：3 境直选视觉卡 + 银幕大小 / 观影距离双滑条卡 + 一键复位；
+ * - 页签 2「格式与比例」：银幕形态（4）× 3D 立体（3）× 画面比例（5）正交分区，零横向滚动溢出。
+ */
+@Composable
+private fun DisplayInspectorSheet(
+    cinemaState: CinemaUiState,
+    playerState: PlayerUiState,
+    onSelectEnvironment: (EnvironmentMode) -> Unit,
+    onSelectFormat: (VideoFormatSpec) -> Unit,
+    onSelectAspectOverride: (VideoAspectOverride) -> Unit,
+    onAdjustScale: (Float) -> Unit,
+    onAdjustDistance: (Float) -> Unit,
+    onSetScale: ((Float) -> Unit)? = null,
+    onSetDistance: ((Float) -> Unit)? = null,
+    onResetDisplay: () -> Unit,
+    onUpdateVideoColorConfig: (VideoColorConfig) -> Unit,
+    onResetVideoColorConfig: () -> Unit,
+    onClose: () -> Unit
+) {
+    var selectedTab by remember { mutableIntStateOf(0) }
+    val activeFormat = playerState.activeFormat
+    val isVrSpherical = activeFormat.projection == VideoProjection.VR180 ||
+        activeFormat.projection == VideoProjection.VR360
+    val colorBadge = playerState.videoColorInfo.badge
+    val colorCfg = cinemaState.videoColorConfig
+    val isHdrToneMapActive = when (colorCfg.hdrMode) {
+        HdrToneMapMode.FORCE_PQ, HdrToneMapMode.FORCE_HLG -> true
+        HdrToneMapMode.OFF -> false
+        HdrToneMapMode.AUTO -> playerState.videoColorInfo.isHdr && !playerState.videoColorInfo.isHardwareToneMapped
+    }
+
+    val detectedMetricsLabel = buildString {
+        if (playerState.videoWidth > 0 && playerState.videoHeight > 0) {
+            append(
+                String.format(
+                    Locale.US,
+                    "%d×%d · %.2f",
+                    playerState.videoWidth,
+                    playerState.videoHeight,
+                    playerState.videoAspectRatio
+                )
+            )
+        } else {
+            append(String.format(Locale.US, "比例 %.2f", playerState.videoAspectRatio))
+        }
+        if (colorBadge.isNotBlank()) {
+            append(" · ")
+            append(colorBadge)
+        }
+    }
+
+    SpatialInspectorSheet(
+        height = 398.dp,
+        headerStart = {
+            SpatialSegmentedTabs(
+                tabs = listOf("银幕与环境", "HDR 与色彩", "格式与比例"),
+                selectedIndex = selectedTab,
+                onSelect = { selectedTab = it }
+            )
+        },
+        headerEnd = {
+            InspectorMetadataBadge(text = detectedMetricsLabel)
+        },
+        onClose = onClose
+    ) {
+        if (selectedTab == 0) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                // 区块 1：3 境空间环境等宽视觉卡片
+                InspectorSectionWell {
+                    Text(
+                        text = "空间环境",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = SpatialPalette.TextPrimary
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(10.dp)
+                    ) {
+                        EnvironmentMode.entries.forEach { mode ->
+                            EnvironmentVisualCard(
+                                mode = mode,
+                                selected = cinemaState.environmentMode == mode,
+                                onClick = { onSelectEnvironment(mode) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
+
+                // 区块 2：银幕尺寸 + 观影距离双滑条卡
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    SpatialSliderControlCard(
+                        title = "银幕大小",
+                        valueLabel = "${(cinemaState.screenScale * 100).roundToInt()}%",
+                        value = cinemaState.screenScale,
+                        valueRange = CinemaUiState.MIN_SCREEN_SCALE..CinemaUiState.MAX_SCREEN_SCALE,
+                        enabled = !isVrSpherical,
+                        onValueChange = { target ->
+                            onSetScale?.invoke(target) ?: onAdjustScale(target - cinemaState.screenScale)
+                        },
+                        onMinus = { onAdjustScale(-0.1f) },
+                        onPlus = { onAdjustScale(0.1f) },
+                        modifier = Modifier.weight(1f)
+                    )
+                    SpatialSliderControlCard(
+                        title = "观影距离",
+                        valueLabel = String.format(Locale.US, "%.1f 米", cinemaState.screenDistanceMeters),
+                        value = cinemaState.screenDistanceMeters,
+                        valueRange = CinemaUiState.MIN_SCREEN_DISTANCE_METERS..CinemaUiState.MAX_SCREEN_DISTANCE_METERS,
+                        enabled = !isVrSpherical,
+                        onValueChange = { target ->
+                            onSetDistance?.invoke(target) ?: onAdjustDistance(target - cinemaState.screenDistanceMeters)
+                        },
+                        onMinus = { onAdjustDistance(-0.25f) },
+                        onPlus = { onAdjustDistance(0.25f) },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                Spacer(modifier = Modifier.weight(1f))
+
+                // 底部提示与复位
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = if (isVrSpherical) {
+                            "全景球幕模式下自动铺满视场；长按右手柄 Meta 键可随时重置正前方"
+                        } else {
+                            "按住任一手柄侧扳机即可自由拖拽银幕位置，拖拽时上下推摇杆可实时调距"
+                        },
+                        fontSize = 11.5.sp,
+                        color = SpatialPalette.TextMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+                    HudPillAction(
+                        icon = Icons.Rounded.Refresh,
+                        label = if (cinemaState.screenYawDeg != 0f || cinemaState.screenPitchDeg != 0f) {
+                            "复位银幕"
+                        } else {
+                            "恢复默认"
+                        },
+                        compact = true,
+                        onClick = onResetDisplay
+                    )
+                }
+            }
+        } else if (selectedTab == 1) {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                // 区块 1：HDR 映射模式（自动 / HDR10 / HLG / 关闭）
+                InspectorSectionWell {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "HDR 色调映射模式",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = SpatialPalette.TextPrimary
+                        )
+                        Text(
+                            text = if (colorBadge.isNotBlank()) {
+                                "识别片源：$colorBadge"
+                            } else {
+                                "识别片源：SDR"
+                            },
+                            style = tabularNumberStyle(MaterialTheme.typography.labelMedium),
+                            fontSize = 12.sp,
+                            color = SpatialPalette.TextSecondary
+                        )
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        HdrToneMapMode.entries.forEach { mode ->
+                            EqualWidthOptionTile(
+                                label = mode.label,
+                                selected = colorCfg.hdrMode == mode,
+                                onClick = { onUpdateVideoColorConfig(colorCfg.copy(hdrMode = mode)) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
+
+                // 区块 2：HDR 峰值映射 + 画面亮度/曝光（滑块 + 加减）
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(12.dp)
+                ) {
+                    SpatialSliderControlCard(
+                        title = "HDR 峰值映射",
+                        valueLabel = "${colorCfg.hdrPeakNits.roundToInt()} nit",
+                        value = colorCfg.hdrPeakNits,
+                        valueRange = VideoColorConfig.MIN_HDR_PEAK_NITS..VideoColorConfig.MAX_HDR_PEAK_NITS,
+                        enabled = isHdrToneMapActive,
+                        onValueChange = { v -> onUpdateVideoColorConfig(colorCfg.copy(hdrPeakNits = v)) },
+                        onMinus = { onUpdateVideoColorConfig(colorCfg.copy(hdrPeakNits = colorCfg.hdrPeakNits - 100f)) },
+                        onPlus = { onUpdateVideoColorConfig(colorCfg.copy(hdrPeakNits = colorCfg.hdrPeakNits + 100f)) },
+                        modifier = Modifier.weight(1f)
+                    )
+                    SpatialSliderControlCard(
+                        title = "亮度 / 曝光",
+                        valueLabel = "${(colorCfg.exposure * 100).roundToInt()}%",
+                        value = colorCfg.exposure,
+                        valueRange = VideoColorConfig.MIN_EXPOSURE..VideoColorConfig.MAX_EXPOSURE,
+                        onValueChange = { v -> onUpdateVideoColorConfig(colorCfg.copy(exposure = v)) },
+                        onMinus = { onUpdateVideoColorConfig(colorCfg.copy(exposure = colorCfg.exposure - 0.05f)) },
+                        onPlus = { onUpdateVideoColorConfig(colorCfg.copy(exposure = colorCfg.exposure + 0.05f)) },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                // 区块 3：对比度 + 饱和度 + 暗部伽马（三列滑块 + 加减）
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    SpatialSliderControlCard(
+                        title = "对比度",
+                        valueLabel = "${(colorCfg.contrast * 100).roundToInt()}%",
+                        value = colorCfg.contrast,
+                        valueRange = VideoColorConfig.MIN_CONTRAST..VideoColorConfig.MAX_CONTRAST,
+                        onValueChange = { v -> onUpdateVideoColorConfig(colorCfg.copy(contrast = v)) },
+                        onMinus = { onUpdateVideoColorConfig(colorCfg.copy(contrast = colorCfg.contrast - 0.05f)) },
+                        onPlus = { onUpdateVideoColorConfig(colorCfg.copy(contrast = colorCfg.contrast + 0.05f)) },
+                        modifier = Modifier.weight(1f)
+                    )
+                    SpatialSliderControlCard(
+                        title = "饱和度",
+                        valueLabel = "${(colorCfg.saturation * 100).roundToInt()}%",
+                        value = colorCfg.saturation,
+                        valueRange = VideoColorConfig.MIN_SATURATION..VideoColorConfig.MAX_SATURATION,
+                        onValueChange = { v -> onUpdateVideoColorConfig(colorCfg.copy(saturation = v)) },
+                        onMinus = { onUpdateVideoColorConfig(colorCfg.copy(saturation = colorCfg.saturation - 0.05f)) },
+                        onPlus = { onUpdateVideoColorConfig(colorCfg.copy(saturation = colorCfg.saturation + 0.05f)) },
+                        modifier = Modifier.weight(1f)
+                    )
+                    SpatialSliderControlCard(
+                        title = "暗部伽马",
+                        valueLabel = String.format(Locale.US, "%.2f", colorCfg.gamma),
+                        value = colorCfg.gamma,
+                        valueRange = VideoColorConfig.MIN_GAMMA..VideoColorConfig.MAX_GAMMA,
+                        onValueChange = { v -> onUpdateVideoColorConfig(colorCfg.copy(gamma = v)) },
+                        onMinus = { onUpdateVideoColorConfig(colorCfg.copy(gamma = colorCfg.gamma - 0.05f)) },
+                        onPlus = { onUpdateVideoColorConfig(colorCfg.copy(gamma = colorCfg.gamma + 0.05f)) },
+                        modifier = Modifier.weight(1f)
+                    )
+                }
+
+                Spacer(modifier = Modifier.weight(1f))
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween
+                ) {
+                    Text(
+                        text = if (playerState.videoColorInfo.isHardwareToneMapped) {
+                            "Quest 杜比视界硬件引擎已自动完成色彩映射，请保持「自动」；强选 HDR10/HLG 会造成二次映射局部过饱和"
+                        } else {
+                            "峰值越低画面越明亮通透，越高保留更多高光层次；暂停时拖动滑块也会实时预览"
+                        },
+                        fontSize = 11.5.sp,
+                        color = SpatialPalette.TextMuted,
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    Spacer(modifier = Modifier.width(12.dp))
+                    HudPillAction(
+                        icon = Icons.Rounded.Refresh,
+                        label = "恢复默认色彩",
+                        compact = true,
+                        onClick = onResetVideoColorConfig
+                    )
+                }
+            }
+        } else {
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .weight(1f),
+                verticalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                // 正交区块 1：银幕形态（4 等宽格）
+                InspectorSectionWell {
+                    Text(
+                        text = "银幕形态",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = SpatialPalette.TextPrimary
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        PROJECTION_OPTIONS.forEach { option ->
+                            EqualWidthOptionTile(
+                                label = option.label,
+                                selected = activeFormat.projection == option.projection,
+                                onClick = {
+                                    onSelectFormat(activeFormat.copy(projection = option.projection))
+                                },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
+
+                // 正交区块 2：3D 立体格式（3 等宽格）
+                InspectorSectionWell {
+                    Text(
+                        text = "3D 立体格式",
+                        fontSize = 13.sp,
+                        fontWeight = FontWeight.SemiBold,
+                        color = SpatialPalette.TextPrimary
+                    )
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        STEREO_OPTIONS.forEach { option ->
+                            EqualWidthOptionTile(
+                                label = option.label,
+                                selected = activeFormat.stereoLayout == option.layout,
+                                onClick = {
+                                    onSelectFormat(activeFormat.copy(stereoLayout = option.layout))
+                                },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
+
+                // 正交区块 3：画面比例（5 等宽格）
+                InspectorSectionWell {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween
+                    ) {
+                        Text(
+                            text = "画面比例",
+                            fontSize = 13.sp,
+                            fontWeight = FontWeight.SemiBold,
+                            color = SpatialPalette.TextPrimary
+                        )
+                        if (isVrSpherical) {
+                            Text(
+                                text = "全景球幕模式自动铺满，无需手动切比例",
+                                fontSize = 11.sp,
+                                color = SpatialPalette.TextMuted
+                            )
+                        }
+                    }
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        ASPECT_OPTIONS.forEach { option ->
+                            EqualWidthOptionTile(
+                                label = option.label,
+                                selected = playerState.aspectOverride == option.override,
+                                enabled = !isVrSpherical,
+                                onClick = { onSelectAspectOverride(option.override) },
+                                modifier = Modifier.weight(1f)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/**
+ * 选集与播放队列双列竖向网格面板（398dp 高）：
+ * - 一屏同显 10 项，自动定位至正在播放条目，支持手柄摇杆顺滑上下翻页。
+ */
+@Composable
+private fun PlaybackQueueInspectorSheet(
+    queue: List<PlaybackQueueEntry>,
+    currentIndex: Int,
+    autoPlayNextEnabled: Boolean,
+    episodes: List<Episode>,
+    activeEpisodeId: String?,
+    onPlayQueueIndex: (Int) -> Unit,
+    onToggleAutoPlayNext: () -> Unit,
+    onShuffleRemainingQueue: () -> Unit,
+    onPlayEpisode: (Episode) -> Unit,
+    onClose: () -> Unit
+) {
+    val usingUnifiedQueue = queue.isNotEmpty()
+    val safeIndex = if (usingUnifiedQueue && currentIndex in queue.indices) currentIndex else 0
+    val hasRemainingToShuffle = usingUnifiedQueue && safeIndex + 1 < queue.size
+    val titleText = when {
+        usingUnifiedQueue && queue.any { it.subtitleLabel.startsWith("CD", ignoreCase = true) || it.subtitleLabel.startsWith("Disc", ignoreCase = true) || it.subtitleLabel.startsWith("Part", ignoreCase = true) } ->
+            "分段选盘"
+        usingUnifiedQueue -> "播放队列"
+        else -> "剧集选集"
+    }
+    val progressBadge = if (usingUnifiedQueue) {
+        "${if (currentIndex in queue.indices) currentIndex + 1 else 1} / ${queue.size}"
+    } else {
+        "共 ${episodes.size} 集"
+    }
+
+    SpatialInspectorSheet(
+        height = 398.dp,
+        headerStart = {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                Text(
+                    text = titleText,
+                    fontSize = 15.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = SpatialPalette.TextPrimary
+                )
+                InspectorMetadataBadge(text = progressBadge)
+            }
+        },
+        headerEnd = {
+            if (usingUnifiedQueue) {
+                HudPillAction(
+                    icon = Icons.Rounded.Repeat,
+                    label = if (autoPlayNextEnabled) "自动连播" else "单曲停止",
+                    active = autoPlayNextEnabled,
+                    compact = true,
+                    onClick = onToggleAutoPlayNext
+                )
+                HudPillAction(
+                    icon = Icons.Rounded.Shuffle,
+                    label = "打乱剩余",
+                    enabled = hasRemainingToShuffle,
+                    compact = true,
+                    onClick = onShuffleRemainingQueue
+                )
+            }
+        },
+        onClose = onClose
+    ) {
+        val gridState = rememberLazyGridState()
+        if (usingUnifiedQueue) {
+            LaunchedEffect(currentIndex, queue.size) {
+                if (currentIndex in queue.indices) {
+                    gridState.scrollToItem((currentIndex - 2).coerceAtLeast(0))
+                }
+            }
+        } else {
+            LaunchedEffect(activeEpisodeId, episodes.size) {
+                val activeIdx = episodes.indexOfFirst { it.id == activeEpisodeId }
+                if (activeIdx >= 0) {
+                    gridState.scrollToItem((activeIdx - 2).coerceAtLeast(0))
+                }
+            }
+        }
+
+        Box(
+            modifier = Modifier
+                .fillMaxWidth()
+                .weight(1f)
+                .clip(RoundedCornerShape(18.dp))
+                .background(Color(0x520C1018))
+                .border(0.8.dp, SpatialPalette.GlassBorderSubtle, RoundedCornerShape(18.dp))
+        ) {
+            LazyVerticalGrid(
+                columns = GridCells.Fixed(2),
+                state = gridState,
+                modifier = Modifier
+                    .fillMaxSize()
+                    .verticalGridGlassScrollbar(gridState),
+                contentPadding = PaddingValues(start = 10.dp, end = 14.dp, top = 10.dp, bottom = 10.dp),
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                if (usingUnifiedQueue) {
+                    gridItemsIndexed(
+                        items = queue,
+                        key = { idx, entry -> "q_${idx}_${entry.item.id}" }
+                    ) { idx, entry ->
+                        QueueGridItemCard(
+                            indexNumber = idx + 1,
+                            title = entry.item.title,
+                            subtitle = entry.subtitleLabel,
+                            selected = idx == currentIndex,
+                            onClick = { onPlayQueueIndex(idx) }
+                        )
+                    }
+                } else {
+                    gridItemsIndexed(
+                        items = episodes,
+                        key = { _, ep -> "ep_grid_${ep.id}" }
+                    ) { _, ep ->
+                        val title = ep.title.takeIf { it.isNotBlank() } ?: "第 ${ep.episodeNumber} 集"
+                        QueueGridItemCard(
+                            indexNumber = ep.episodeNumber,
+                            title = title,
+                            subtitle = "第 ${ep.episodeNumber} 集",
+                            selected = ep.id == activeEpisodeId,
+                            onClick = { onPlayEpisode(ep) }
+                        )
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun SpatialInspectorSheet(
+    height: Dp,
+    headerStart: @Composable () -> Unit,
+    headerEnd: (@Composable () -> Unit)? = null,
+    onClose: () -> Unit,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(height),
+        shape = RoundedCornerShape(28.dp),
+        color = Color.Transparent,
+        border = BorderStroke(1.dp, SpatialPalette.GlassRimBrush)
+    ) {
+        Box(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(SpatialPalette.ModalGlassBrush)
+        ) {
+            // 顶部柔和镜面高光，营造 Apple visionOS 玻璃层次
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .height(52.dp)
+                    .align(Alignment.TopCenter)
+                    .background(SpatialPalette.AmbientTopGlowBrush)
+            )
+
+            Column(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(horizontal = 20.dp, vertical = 14.dp),
+                verticalArrangement = Arrangement.spacedBy(12.dp)
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(10.dp)
+                ) {
+                    headerStart()
+                    Spacer(modifier = Modifier.weight(1f))
+                    headerEnd?.invoke()
+                    SpatialGlassIconButton(
+                        icon = Icons.Rounded.Close,
+                        contentDescription = "关闭面板",
+                        size = 32.dp,
+                        iconSize = 16.dp,
+                        shape = CircleShape,
+                        tint = SpatialPalette.TextSecondary,
+                        onClick = onClose
+                    )
+                }
+
+                HorizontalDivider(
+                    thickness = 0.8.dp,
+                    color = SpatialPalette.DividerHairline
+                )
+
+                content()
+            }
+        }
+    }
+}
+
+@Composable
+private fun SpatialSegmentedTabs(
+    tabs: List<String>,
+    selectedIndex: Int,
+    onSelect: (Int) -> Unit
+) {
+    Row(
+        modifier = Modifier
+            .clip(SpatialPalette.PillShape)
+            .background(SpatialPalette.SegmentedTrackBg)
+            .border(0.85.dp, SpatialPalette.GlassRimBrush, SpatialPalette.PillShape)
+            .padding(3.dp),
+        horizontalArrangement = Arrangement.spacedBy(3.dp),
+        verticalAlignment = Alignment.CenterVertically
+    ) {
+        tabs.forEachIndexed { index, label ->
+            val selected = index == selectedIndex
+            val hoverState = rememberSpatialHoverState()
+            val bgColor by animateColorAsState(
+                targetValue = when {
+                    selected -> SpatialPalette.PrimaryButtonBg
+                    hoverState.isPressed -> SpatialPalette.SecondaryButtonPressedBg
+                    hoverState.isHovered -> SpatialPalette.SecondaryButtonHoverBg
+                    else -> Color.Transparent
+                },
+                animationSpec = tween(110),
+                label = "segTabBg"
+            )
+            Box(
+                modifier = Modifier
+                    .height(30.dp)
+                    .clip(SpatialPalette.PillShape)
+                    .background(bgColor)
+                    .hoverable(hoverState.interactionSource)
+                    .clickable(
+                        interactionSource = hoverState.interactionSource,
+                        indication = null,
+                        onClick = { onSelect(index) }
+                    )
+                    .padding(horizontal = 15.dp),
+                contentAlignment = Alignment.Center
+            ) {
+                Text(
+                    text = label,
+                    fontSize = 13.sp,
+                    fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                    color = if (selected) SpatialPalette.PrimaryButtonContent else SpatialPalette.TextSecondary,
+                    maxLines = 1
+                )
+            }
+        }
+    }
+}
+
+@Composable
+private fun InspectorMetadataBadge(text: String) {
+    Surface(
+        shape = SpatialPalette.PillShape,
+        color = SpatialPalette.BadgeGlassBg,
+        border = BorderStroke(0.75.dp, SpatialPalette.BadgeGlassBorder)
+    ) {
+        Text(
+            text = text,
+            style = tabularNumberStyle(MaterialTheme.typography.labelSmall),
+            fontSize = 11.5.sp,
+            color = SpatialPalette.TextSecondary,
+            modifier = Modifier.padding(horizontal = 11.dp, vertical = 4.5.dp)
+        )
+    }
+}
+
+@Composable
+private fun InspectorSectionWell(
+    modifier: Modifier = Modifier,
+    content: @Composable ColumnScope.() -> Unit
+) {
+    Column(
+        modifier = modifier
+            .fillMaxWidth()
+            .clip(RoundedCornerShape(18.dp))
+            .background(Color(0x520C1018))
+            .border(0.8.dp, SpatialPalette.GlassBorderSubtle, RoundedCornerShape(18.dp))
+            .padding(horizontal = 14.dp, vertical = 11.dp),
+        verticalArrangement = Arrangement.spacedBy(9.dp),
+        content = content
+    )
+}
+
+@Composable
+private fun EqualWidthOptionTile(
+    label: String,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true
+) {
+    val hoverState = rememberSpatialHoverState()
+    val hovered = hoverState.isHovered && enabled
+    val pressed = hoverState.isPressed && enabled
+    val shape = RoundedCornerShape(12.dp)
+    val bgColor by animateColorAsState(
+        targetValue = when {
+            selected && enabled -> SpatialPalette.PrimaryButtonBg
+            selected && !enabled -> SpatialPalette.PrimaryButtonBg.copy(alpha = 0.35f)
+            !enabled -> Color(0x0DFFFFFF)
+            pressed -> SpatialPalette.SecondaryButtonPressedBg
+            hovered -> SpatialPalette.SecondaryButtonHoverBg
+            else -> Color(0x18FFFFFF)
+        },
+        animationSpec = tween(100),
+        label = "eqOptionBg"
+    )
+    val textColor = when {
+        selected -> SpatialPalette.PrimaryButtonContent
+        !enabled -> SpatialPalette.TextSubtle
+        else -> SpatialPalette.TextPrimary
+    }
+
+    Box(
+        modifier = modifier
+            .height(36.dp)
+            .spatialHoverScale(
+                hovered = hovered && !selected,
+                pressed = pressed,
+                targetScale = 1.022f,
+                pressedScale = 0.975f
+            )
+            .clip(shape)
+            .background(bgColor)
+            .border(
+                width = if ((selected || hovered) && enabled) 1.dp else 0.75.dp,
+                brush = if ((selected || hovered) && enabled) SpatialPalette.FocusRimBrush else SpatialPalette.GlassRimBrush,
+                shape = shape
+            )
+            .hoverable(hoverState.interactionSource, enabled = enabled)
+            .clickable(
+                interactionSource = hoverState.interactionSource,
+                indication = null,
+                enabled = enabled,
+                onClick = onClick
+            )
+            .padding(horizontal = 8.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Text(
+            text = label,
+            fontSize = 12.5.sp,
+            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+            color = textColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+private fun EnvironmentVisualCard(
+    mode: EnvironmentMode,
+    selected: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    val hoverState = rememberSpatialHoverState()
+    val shape = RoundedCornerShape(14.dp)
+    val bgColor by animateColorAsState(
+        targetValue = when {
+            selected -> SpatialPalette.PrimaryButtonBg
+            hoverState.isPressed -> SpatialPalette.SecondaryButtonPressedBg
+            hoverState.isHovered -> SpatialPalette.SecondaryButtonHoverBg
+            else -> Color(0x18FFFFFF)
+        },
+        animationSpec = tween(110),
+        label = "envVisualCardBg"
+    )
+    val subtitle = when (mode) {
+        EnvironmentMode.MR_PASSTHROUGH -> "真实空间视野"
+        EnvironmentMode.MR_DIMMED_PASSTHROUGH -> "柔暗聚光观影"
+        EnvironmentMode.VR_AMBIENT -> "沉浸影院光晕"
+    }
+    val titleColor = if (selected) SpatialPalette.PrimaryButtonContent else SpatialPalette.TextPrimary
+    val subColor = if (selected) SpatialPalette.PrimaryButtonContent.copy(alpha = 0.68f) else SpatialPalette.TextMuted
+
+    Row(
+        modifier = modifier
+            .height(54.dp)
+            .spatialHoverScale(
+                hovered = hoverState.isHovered && !selected,
+                pressed = hoverState.isPressed,
+                targetScale = 1.022f,
+                pressedScale = 0.975f
+            )
+            .clip(shape)
+            .background(bgColor)
+            .border(
+                width = if (selected || hoverState.isHovered) 1.15.dp else 0.8.dp,
+                brush = if (selected || hoverState.isHovered) SpatialPalette.FocusRimBrush else SpatialPalette.GlassRimBrush,
+                shape = shape
+            )
+            .hoverable(hoverState.interactionSource)
+            .clickable(
+                interactionSource = hoverState.interactionSource,
+                indication = null,
+                onClick = onClick
+            )
+            .padding(horizontal = 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        EnvironmentSwatchOrb(mode = mode, size = 18.dp)
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(1.dp)
+        ) {
+            Text(
+                text = mode.displayName,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = titleColor,
+                maxLines = 1
+            )
+            Text(
+                text = subtitle,
+                fontSize = 11.sp,
+                color = subColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+        }
+        if (selected) {
+            Icon(
+                imageVector = Icons.Rounded.Check,
+                contentDescription = "已启用",
+                tint = SpatialPalette.PrimaryButtonContent,
+                modifier = Modifier.size(16.dp)
+            )
+        }
+    }
+}
+
+@Composable
+private fun SpatialSliderControlCard(
+    title: String,
+    valueLabel: String,
+    value: Float,
+    valueRange: ClosedFloatingPointRange<Float>,
+    onValueChange: (Float) -> Unit,
+    onMinus: () -> Unit,
+    onPlus: () -> Unit,
+    modifier: Modifier = Modifier,
+    enabled: Boolean = true
+) {
+    Column(
+        modifier = modifier
+            .alpha(if (enabled) 1f else 0.45f)
+            .clip(RoundedCornerShape(18.dp))
+            .background(Color(0x520C1018))
+            .border(0.8.dp, SpatialPalette.GlassBorderSubtle, RoundedCornerShape(18.dp))
+            .padding(horizontal = 14.dp, vertical = 11.dp),
+        verticalArrangement = Arrangement.spacedBy(8.dp)
+    ) {
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.SpaceBetween
+        ) {
+            Text(
+                text = title,
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = SpatialPalette.TextPrimary
+            )
+            Text(
+                text = valueLabel,
+                style = tabularNumberStyle(MaterialTheme.typography.labelMedium),
+                fontSize = 13.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = SpatialPalette.TextPrimary
+            )
+        }
+
+        Row(
+            modifier = Modifier.fillMaxWidth(),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.spacedBy(8.dp)
+        ) {
+            SpatialGlassIconButton(
+                icon = Icons.Rounded.Remove,
+                contentDescription = "减小$title",
+                size = 28.dp,
+                iconSize = 15.dp,
+                shape = CircleShape,
+                enabled = enabled,
+                onClick = onMinus
+            )
+            Slider(
+                value = value.coerceIn(valueRange.start, valueRange.endInclusive),
+                onValueChange = onValueChange,
+                valueRange = valueRange,
+                enabled = enabled,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(24.dp),
+                colors = SliderDefaults.colors(
+                    thumbColor = Color.White,
+                    activeTrackColor = SpatialPalette.ProgressActive,
+                    inactiveTrackColor = SpatialPalette.ProgressTrack,
+                    disabledThumbColor = Color(0x88FFFFFF),
+                    disabledActiveTrackColor = Color(0x66FFFFFF),
+                    disabledInactiveTrackColor = Color(0x22FFFFFF)
+                )
+            )
+            SpatialGlassIconButton(
+                icon = Icons.Rounded.Add,
+                contentDescription = "增大$title",
+                size = 28.dp,
+                iconSize = 15.dp,
+                shape = CircleShape,
+                enabled = enabled,
+                onClick = onPlus
+            )
+        }
+    }
+}
+
+@Composable
+private fun QueueGridItemCard(
+    indexNumber: Int,
+    title: String,
+    subtitle: String,
+    selected: Boolean,
+    onClick: () -> Unit
+) {
+    val hoverState = rememberSpatialHoverState()
+    val shape = RoundedCornerShape(14.dp)
+    val bgColor by animateColorAsState(
+        targetValue = when {
+            selected -> SpatialPalette.PrimaryButtonBg
+            hoverState.isPressed -> SpatialPalette.SecondaryButtonPressedBg
+            hoverState.isHovered -> SpatialPalette.SecondaryButtonHoverBg
+            else -> Color(0x14FFFFFF)
+        },
+        animationSpec = tween(100),
+        label = "queueGridItemBg"
+    )
+    val primaryColor = if (selected) SpatialPalette.PrimaryButtonContent else SpatialPalette.TextPrimary
+    val secondaryColor = if (selected) SpatialPalette.PrimaryButtonContent.copy(alpha = 0.68f) else SpatialPalette.TextMuted
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(52.dp)
+            .spatialHoverScale(
+                hovered = hoverState.isHovered && !selected,
+                pressed = hoverState.isPressed,
+                targetScale = 1.015f,
+                pressedScale = 0.985f
+            )
+            .clip(shape)
+            .background(bgColor)
+            .border(
+                width = if (selected || hoverState.isHovered) 1.dp else 0.75.dp,
+                brush = if (selected || hoverState.isHovered) SpatialPalette.FocusRimBrush else SpatialPalette.GlassRimBrush,
+                shape = shape
+            )
+            .hoverable(hoverState.interactionSource)
+            .clickable(
+                interactionSource = hoverState.interactionSource,
+                indication = null,
+                onClick = onClick
+            )
+            .padding(horizontal = 13.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(28.dp)
+                .clip(RoundedCornerShape(9.dp))
+                .background(if (selected) Color(0x1A10131B) else Color(0x18FFFFFF)),
+            contentAlignment = Alignment.Center
+        ) {
+            if (selected) {
+                Icon(
+                    imageVector = Icons.Rounded.PlayArrow,
+                    contentDescription = "正在播放",
+                    tint = SpatialPalette.PrimaryButtonContent,
+                    modifier = Modifier.size(16.dp)
+                )
+            } else {
+                Text(
+                    text = String.format(Locale.US, "%02d", indexNumber),
+                    style = tabularNumberStyle(MaterialTheme.typography.labelSmall),
+                    fontWeight = FontWeight.Bold,
+                    color = SpatialPalette.TextSecondary
+                )
+            }
+        }
+
+        Column(
+            modifier = Modifier.weight(1f),
+            verticalArrangement = Arrangement.spacedBy(1.dp)
+        ) {
+            Text(
+                text = title,
+                fontSize = 13.sp,
+                lineHeight = 16.sp,
+                fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
+                color = primaryColor,
+                maxLines = 1,
+                overflow = TextOverflow.Ellipsis
+            )
+            if (subtitle.isNotBlank()) {
+                Text(
+                    text = subtitle,
+                    fontSize = 11.sp,
+                    lineHeight = 13.5.sp,
+                    color = secondaryColor,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis
+                )
+            }
+        }
+
+        if (selected) {
+            Text(
+                text = "播放中",
+                fontSize = 10.5.sp,
+                fontWeight = FontWeight.SemiBold,
+                color = SpatialPalette.PrimaryButtonContent.copy(alpha = 0.85f),
+                modifier = Modifier
+                    .clip(RoundedCornerShape(7.dp))
+                    .background(Color(0x1610131B))
+                    .padding(horizontal = 7.dp, vertical = 2.dp)
+            )
+        }
+    }
+}
+
+/**
+ * 极简 visionOS 竖向磨砂滚动条（纯绘制期零额外排版开销，仅在内容溢出可滚时浮现）。
+ */
+private fun Modifier.verticalGlassScrollbar(
+    state: LazyListState,
+    width: Dp = 3.5.dp,
+    endPadding: Dp = 4.dp,
+    verticalPadding: Dp = 8.dp
+): Modifier = drawWithContent {
+    drawContent()
+    val layoutInfo = state.layoutInfo
+    val totalItems = layoutInfo.totalItemsCount
+    val visibleItems = layoutInfo.visibleItemsInfo
+    if (totalItems <= 0 || visibleItems.isEmpty() || visibleItems.size >= totalItems) return@drawWithContent
+
+    val barWidthPx = width.toPx()
+    val padY = verticalPadding.toPx()
+    val trackHeight = (size.height - padY * 2f).coerceAtLeast(16f)
+    val trackLeft = size.width - barWidthPx - endPadding.toPx()
+    val corner = CornerRadius(barWidthPx / 2f, barWidthPx / 2f)
+
+    drawRoundRect(
+        color = Color(0x1AFFFFFF),
+        topLeft = Offset(trackLeft, padY),
+        size = Size(barWidthPx, trackHeight),
+        cornerRadius = corner
+    )
+
+    val visibleFraction = (visibleItems.size.toFloat() / totalItems.toFloat()).coerceIn(0.14f, 0.92f)
+    val thumbHeight = (trackHeight * visibleFraction).coerceAtLeast(22.dp.toPx())
+    val maxFirstIndex = (totalItems - visibleItems.size).coerceAtLeast(1)
+    val scrollProgress = (state.firstVisibleItemIndex.toFloat() / maxFirstIndex.toFloat()).coerceIn(0f, 1f)
+    val thumbTop = padY + (trackHeight - thumbHeight) * scrollProgress
+
+    drawRoundRect(
+        color = Color(0x8AFFFFFF),
+        topLeft = Offset(trackLeft, thumbTop),
+        size = Size(barWidthPx, thumbHeight),
+        cornerRadius = corner
+    )
+}
+
+/**
+ * 网格用极简 visionOS 竖向磨砂滚动条（仅在内容超过一屏时显示）。
+ */
+private fun Modifier.verticalGridGlassScrollbar(
+    state: LazyGridState,
+    width: Dp = 3.5.dp,
+    endPadding: Dp = 4.dp,
+    verticalPadding: Dp = 10.dp
+): Modifier = drawWithContent {
+    drawContent()
+    val layoutInfo = state.layoutInfo
+    val totalItems = layoutInfo.totalItemsCount
+    val visibleItems = layoutInfo.visibleItemsInfo
+    if (totalItems <= 0 || visibleItems.isEmpty() || visibleItems.size >= totalItems) return@drawWithContent
+
+    val barWidthPx = width.toPx()
+    val padY = verticalPadding.toPx()
+    val trackHeight = (size.height - padY * 2f).coerceAtLeast(16f)
+    val trackLeft = size.width - barWidthPx - endPadding.toPx()
+    val corner = CornerRadius(barWidthPx / 2f, barWidthPx / 2f)
+
+    drawRoundRect(
+        color = Color(0x1AFFFFFF),
+        topLeft = Offset(trackLeft, padY),
+        size = Size(barWidthPx, trackHeight),
+        cornerRadius = corner
+    )
+
+    val visibleFraction = (visibleItems.size.toFloat() / totalItems.toFloat()).coerceIn(0.14f, 0.92f)
+    val thumbHeight = (trackHeight * visibleFraction).coerceAtLeast(22.dp.toPx())
+    val maxFirstIndex = (totalItems - visibleItems.size).coerceAtLeast(1)
+    val scrollProgress = (state.firstVisibleItemIndex.toFloat() / maxFirstIndex.toFloat()).coerceIn(0f, 1f)
+    val thumbTop = padY + (trackHeight - thumbHeight) * scrollProgress
+
+    drawRoundRect(
+        color = Color(0x8AFFFFFF),
+        topLeft = Offset(trackLeft, thumbTop),
+        size = Size(barWidthPx, thumbHeight),
+        cornerRadius = corner
+    )
 }
 
 /**
@@ -444,7 +2321,6 @@ private fun MicroScrubCapsule(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.SpaceBetween
             ) {
-                // 左侧粗体偏移徽标
                 Text(
                     text = deltaLabel,
                     fontSize = 20.sp,
@@ -454,7 +2330,6 @@ private fun MicroScrubCapsule(
                     style = tabularNumberStyle(MaterialTheme.typography.titleLarge)
                 )
 
-                // 中央：起点 → 目标时间
                 Text(
                     text = "${formatTimeMs(microScrub.originPositionMs)}  →  ${formatTimeMs(microScrub.targetPositionMs)}",
                     fontSize = 14.5.sp,
@@ -463,7 +2338,6 @@ private fun MicroScrubCapsule(
                     style = tabularNumberStyle(MaterialTheme.typography.labelLarge)
                 )
 
-                // 右侧：总时长
                 Text(
                     text = "/ ${formatTimeMs(microScrub.durationMs)}",
                     fontSize = 13.sp,
@@ -472,7 +2346,6 @@ private fun MicroScrubCapsule(
                 )
             }
 
-            // 6.dp 精简微进度轨道（包含起点竖线与目标圆点）
             Canvas(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -489,7 +2362,6 @@ private fun MicroScrubCapsule(
                 val segStart = min(originX, targetX)
                 val segEnd = max(originX, targetX)
 
-                // 底层轨道
                 drawRoundRect(
                     color = Color(0x33FFFFFF),
                     topLeft = Offset(0f, trackTop),
@@ -497,7 +2369,6 @@ private fun MicroScrubCapsule(
                     cornerRadius = cornerRadius
                 )
 
-                // 已有基础进度柔和底光
                 if (segStart > 0f) {
                     drawRoundRect(
                         color = Color(0x4DFFFFFF),
@@ -507,7 +2378,6 @@ private fun MicroScrubCapsule(
                     )
                 }
 
-                // 起点至目标高亮偏移段
                 val segWidth = (segEnd - segStart).coerceAtLeast(trackHeight * 0.5f)
                 drawRoundRect(
                     color = Color.White,
@@ -516,7 +2386,6 @@ private fun MicroScrubCapsule(
                     cornerRadius = cornerRadius
                 )
 
-                // 起点柔和竖向标线
                 val tickHalf = 5.dp.toPx()
                 drawLine(
                     color = Color(0xCCFFFFFF),
@@ -526,7 +2395,6 @@ private fun MicroScrubCapsule(
                     cap = StrokeCap.Round
                 )
 
-                // 目标发光圆点与外光晕
                 val thumbX = targetX.coerceIn(6.dp.toPx(), (size.width - 6.dp.toPx()).coerceAtLeast(6.dp.toPx()))
                 drawCircle(
                     color = deltaColor.copy(alpha = 0.36f),
@@ -553,169 +2421,6 @@ private fun formatMicroScrubDelta(deltaMs: Long): String {
         String.format(Locale.US, "%s%d:%02d:%02d", sign, hours, minutes, seconds)
     } else {
         String.format(Locale.US, "%s%02d:%02d", sign, minutes, seconds)
-    }
-}
-
-/**
- * 独立悬浮播控抽屉与自动连播倒计时面板（`panel_player_drawer`，848dp × 236dp @ 800 dp/m）：
- * - 根容器挂载 `antiDriftScrollGuard(hoveredEntityIds)` 拦截漂移滚轮；
- * - 画面与环境抽屉集成 5 种 360° 全景空间环境直选胶囊（`onSelectEnvironment`）。
- */
-@Composable
-fun PlayerHudDrawerPanel(
-    cinemaState: CinemaUiState,
-    playerState: PlayerUiState,
-    onSelectAudioTrack: (String) -> Unit,
-    onSelectSubtitleTrack: (String?) -> Unit,
-    onSelectFormat: (VideoFormatSpec) -> Unit,
-    onSelectAspectOverride: (VideoAspectOverride) -> Unit,
-    onAdjustScale: (Float) -> Unit,
-    onAdjustDistance: (Float) -> Unit,
-    onResetDisplay: () -> Unit,
-    @Suppress("UNUSED_PARAMETER") onToggleEnvironment: () -> Unit,
-    onUpdateSubtitleFontSize: (Float) -> Unit,
-    onUpdateSubtitleDistance: (Float) -> Unit,
-    onUpdateSubtitleVerticalOffset: (Float) -> Unit,
-    onSelectDrawer: (PlayerHudDrawer) -> Unit,
-    onUserInteract: () -> Unit,
-    onPlayEpisode: (Episode) -> Unit,
-    onPlayQueueIndex: (Int) -> Unit,
-    onToggleAutoPlayNext: () -> Unit,
-    onShuffleRemainingQueue: () -> Unit,
-    onCancelNextEpisode: () -> Unit,
-    onPlayNextEpisodeNow: () -> Unit,
-    onSelectEnvironment: (EnvironmentMode) -> Unit = {},
-    hoveredEntityIds: Set<Long> = emptySet(),
-    modifier: Modifier = Modifier
-) {
-    if (!playerState.isActive) {
-        Box(modifier = modifier.fillMaxSize())
-        return
-    }
-
-    val countdownSec = cinemaState.nextEpisodeCountdownSec
-    val activeDrawer = if (cinemaState.playerHudVisible && !cinemaState.playerHudLocked) {
-        cinemaState.playerHudDrawer
-    } else {
-        PlayerHudDrawer.NONE
-    }
-
-    Box(
-        modifier = modifier
-            .fillMaxSize()
-            .antiDriftScrollGuard(hoveredEntityIds)
-            .padding(horizontal = 10.dp, vertical = 4.dp),
-        contentAlignment = Alignment.BottomCenter
-    ) {
-        Column(
-            modifier = Modifier.fillMaxWidth(),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            if (countdownSec != null) {
-                NextEpisodeCountdownCard(
-                    secondsRemaining = countdownSec,
-                    nextQueueEntry = cinemaState.nextQueueCandidate,
-                    nextEpisode = cinemaState.nextEpisodeCandidate,
-                    onPlayNow = onPlayNextEpisodeNow,
-                    onCancel = onCancelNextEpisode
-                )
-            }
-
-            when (activeDrawer) {
-                PlayerHudDrawer.TRACKS -> {
-                    TracksDrawerCard(
-                        cinemaState = cinemaState,
-                        audioTracks = playerState.audioTracks,
-                        subtitleTracks = playerState.subtitleTracks,
-                        onSelectAudio = {
-                            onSelectAudioTrack(it)
-                            onUserInteract()
-                        },
-                        onSelectSubtitle = {
-                            onSelectSubtitleTrack(it)
-                            onUserInteract()
-                        },
-                        onUpdateSubtitleFontSize = {
-                            onUpdateSubtitleFontSize(it)
-                            onUserInteract()
-                        },
-                        onUpdateSubtitleDistance = {
-                            onUpdateSubtitleDistance(it)
-                            onUserInteract()
-                        },
-                        onUpdateSubtitleVerticalOffset = {
-                            onUpdateSubtitleVerticalOffset(it)
-                            onUserInteract()
-                        },
-                        onClose = { onSelectDrawer(PlayerHudDrawer.NONE) }
-                    )
-                }
-
-                PlayerHudDrawer.DISPLAY -> {
-                    DisplaySettingsDrawerCard(
-                        cinemaState = cinemaState,
-                        playerState = playerState,
-                        onSelectEnvironment = { mode ->
-                            onSelectEnvironment(mode)
-                            onUserInteract()
-                        },
-                        onSelectFormat = {
-                            onSelectFormat(it)
-                            onUserInteract()
-                        },
-                        onSelectAspectOverride = {
-                            onSelectAspectOverride(it)
-                            onUserInteract()
-                        },
-                        onAdjustScale = {
-                            onAdjustScale(it)
-                            onUserInteract()
-                        },
-                        onAdjustDistance = {
-                            onAdjustDistance(it)
-                            onUserInteract()
-                        },
-                        onResetDisplay = {
-                            onResetDisplay()
-                            onUserInteract()
-                        },
-                        onClose = { onSelectDrawer(PlayerHudDrawer.NONE) }
-                    )
-                }
-
-                PlayerHudDrawer.EPISODES -> {
-                    PlaybackQueueDrawerCard(
-                        queue = cinemaState.playbackQueue,
-                        currentIndex = cinemaState.playbackQueueIndex,
-                        autoPlayNextEnabled = cinemaState.autoPlayNextEnabled,
-                        episodes = cinemaState.episodes,
-                        activeEpisodeId = cinemaState.activeEpisodeId,
-                        onPlayQueueIndex = { idx ->
-                            onSelectDrawer(PlayerHudDrawer.NONE)
-                            onPlayQueueIndex(idx)
-                            onUserInteract()
-                        },
-                        onToggleAutoPlayNext = {
-                            onToggleAutoPlayNext()
-                            onUserInteract()
-                        },
-                        onShuffleRemainingQueue = {
-                            onShuffleRemainingQueue()
-                            onUserInteract()
-                        },
-                        onPlayEpisode = { ep ->
-                            onSelectDrawer(PlayerHudDrawer.NONE)
-                            onPlayEpisode(ep)
-                            onUserInteract()
-                        },
-                        onClose = { onSelectDrawer(PlayerHudDrawer.NONE) }
-                    )
-                }
-
-                PlayerHudDrawer.NONE -> Unit
-            }
-        }
     }
 }
 
@@ -768,62 +2473,6 @@ private fun HudEnvironmentCyclePill(
             fontSize = 12.5.sp,
             fontWeight = FontWeight.SemiBold,
             color = SpatialPalette.TextPrimary,
-            maxLines = 1
-        )
-    }
-}
-
-@Composable
-private fun EnvironmentDrawerPill(
-    mode: EnvironmentMode,
-    selected: Boolean,
-    onClick: () -> Unit
-) {
-    val hoverState = rememberSpatialHoverState()
-    val shape = SpatialPalette.PillShape
-    val bgColor by animateColorAsState(
-        targetValue = when {
-            selected -> SpatialPalette.PrimaryButtonBg
-            hoverState.isPressed -> SpatialPalette.SecondaryButtonPressedBg
-            hoverState.isHovered -> SpatialPalette.SecondaryButtonHoverBg
-            else -> SpatialPalette.ElevatedGlass
-        },
-        animationSpec = tween(110),
-        label = "envDrawerPillBg"
-    )
-
-    Row(
-        modifier = Modifier
-            .height(32.dp)
-            .spatialHoverScale(
-                hovered = hoverState.isHovered && !selected,
-                pressed = hoverState.isPressed,
-                targetScale = 1.032f,
-                pressedScale = 0.97f
-            )
-            .clip(shape)
-            .background(bgColor)
-            .border(
-                width = if (selected || hoverState.isHovered) 1.15.dp else 0.85.dp,
-                brush = if (selected || hoverState.isHovered) SpatialPalette.FocusRimBrush else SpatialPalette.GlassRimBrush,
-                shape = shape
-            )
-            .hoverable(hoverState.interactionSource)
-            .clickable(
-                interactionSource = hoverState.interactionSource,
-                indication = null,
-                onClick = onClick
-            )
-            .padding(horizontal = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(7.dp)
-    ) {
-        EnvironmentSwatchOrb(mode = mode, size = 12.dp)
-        Text(
-            text = mode.displayName,
-            fontSize = 12.5.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            color = if (selected) SpatialPalette.PrimaryButtonContent else SpatialPalette.TextPrimary,
             maxLines = 1
         )
     }
@@ -964,9 +2613,6 @@ private fun NextEpisodeCountdownCard(
     }
 }
 
-/**
- * 仅在缓冲、续链或错误等异常/瞬时状态时展示精简提示；正常播放保持绝对纯净。
- */
 @Composable
 private fun InlinePlaybackAlert(playerState: PlayerUiState) {
     when {
@@ -1127,535 +2773,19 @@ private fun LockedHudCapsule(onUnlock: () -> Unit) {
 }
 
 @Composable
-private fun TracksDrawerCard(
-    cinemaState: CinemaUiState,
-    audioTracks: List<PlayerTrackItem>,
-    subtitleTracks: List<PlayerTrackItem>,
-    onSelectAudio: (String) -> Unit,
-    onSelectSubtitle: (String?) -> Unit,
-    onUpdateSubtitleFontSize: (Float) -> Unit,
-    onUpdateSubtitleDistance: (Float) -> Unit,
-    onUpdateSubtitleVerticalOffset: (Float) -> Unit,
-    onClose: () -> Unit
-) {
-    DrawerGlassCard(title = "音轨与字幕", onClose = onClose) {
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(7.dp)
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.Audiotrack,
-                contentDescription = null,
-                tint = SpatialPalette.TextSecondary,
-                modifier = Modifier.size(15.dp)
-            )
-            Text("音轨", fontSize = 12.5.sp, color = SpatialPalette.TextSecondary)
-            if (audioTracks.isEmpty()) {
-                Text("默认音轨", fontSize = 12.5.sp, color = SpatialPalette.TextMuted)
-            } else {
-                audioTracks.forEach { track ->
-                    DrawerChip(
-                        label = if (track.language.isNotBlank()) "${track.label} (${track.language})" else track.label,
-                        selected = track.isSelected,
-                        onClick = { onSelectAudio(track.id) }
-                    )
-                }
-            }
-        }
-
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(7.dp)
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.Subtitles,
-                contentDescription = null,
-                tint = SpatialPalette.TextSecondary,
-                modifier = Modifier.size(15.dp)
-            )
-            Text("字幕", fontSize = 12.5.sp, color = SpatialPalette.TextSecondary)
-            DrawerChip(
-                label = "关闭",
-                selected = subtitleTracks.none { it.isSelected },
-                onClick = { onSelectSubtitle(null) }
-            )
-            subtitleTracks.forEach { track ->
-                DrawerChip(
-                    label = if (track.language.isNotBlank()) "${track.label} (${track.language})" else track.label,
-                    selected = track.isSelected,
-                    onClick = { onSelectSubtitle(track.id) }
-                )
-            }
-            Spacer(modifier = Modifier.width(6.dp))
-            Text("字号", fontSize = 12.5.sp, color = SpatialPalette.TextMuted)
-            listOf("小" to 20f, "中" to 26f, "大" to 32f).forEach { (label, spVal) ->
-                DrawerChip(
-                    label = label,
-                    selected = abs(cinemaState.subtitleFontSizeSp - spVal) < 2.5f,
-                    onClick = { onUpdateSubtitleFontSize(spVal) }
-                )
-            }
-        }
-
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(10.dp)
-        ) {
-            Text("空间字幕", fontSize = 12.5.sp, color = SpatialPalette.TextSecondary)
-            StepperControl(
-                label = String.format(Locale.US, "景深 %.2f米", cinemaState.subtitleDistanceMeters),
-                onMinus = { onUpdateSubtitleDistance(cinemaState.subtitleDistanceMeters - 0.1f) },
-                onPlus = { onUpdateSubtitleDistance(cinemaState.subtitleDistanceMeters + 0.1f) }
-            )
-            StepperControl(
-                label = String.format(Locale.US, "高度 %+.1f°", cinemaState.subtitleVerticalOffsetDeg),
-                onMinus = { onUpdateSubtitleVerticalOffset(cinemaState.subtitleVerticalOffsetDeg - 1.5f) },
-                onPlus = { onUpdateSubtitleVerticalOffset(cinemaState.subtitleVerticalOffsetDeg + 1.5f) }
-            )
-        }
-    }
-}
-
-@Composable
-private fun DisplaySettingsDrawerCard(
-    cinemaState: CinemaUiState,
-    playerState: PlayerUiState,
-    onSelectEnvironment: (EnvironmentMode) -> Unit,
-    onSelectFormat: (VideoFormatSpec) -> Unit,
-    onSelectAspectOverride: (VideoAspectOverride) -> Unit,
-    onAdjustScale: (Float) -> Unit,
-    onAdjustDistance: (Float) -> Unit,
-    onResetDisplay: () -> Unit,
-    onClose: () -> Unit
-) {
-    val activeFormat = playerState.activeFormat
-    val detectedMetricsLabel = if (playerState.videoWidth > 0 && playerState.videoHeight > 0) {
-        String.format(
-            Locale.US,
-            "%d×%d · %.2f",
-            playerState.videoWidth,
-            playerState.videoHeight,
-            playerState.videoAspectRatio
-        )
-    } else {
-        String.format(Locale.US, "比例 %.2f", playerState.videoAspectRatio)
-    }
-
-    DrawerGlassCard(title = "画面与空间环境", onClose = onClose) {
-        // 行 1：播放环境（透视 / 暗化透视 / 氛围模式）3 境直选胶囊
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(7.dp)
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.Public,
-                contentDescription = null,
-                tint = SpatialPalette.TextSecondary,
-                modifier = Modifier.size(15.dp)
-            )
-            Text("播放环境", fontSize = 12.sp, color = SpatialPalette.TextSecondary)
-            EnvironmentMode.entries.forEach { mode ->
-                EnvironmentDrawerPill(
-                    mode = mode,
-                    selected = cinemaState.environmentMode == mode,
-                    onClick = { onSelectEnvironment(mode) }
-                )
-            }
-        }
-
-        // 行 2：投影格式切换
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Text("投影", fontSize = 12.sp, color = SpatialPalette.TextSecondary)
-            FORMAT_PRESETS.forEach { preset ->
-                DrawerChip(
-                    label = preset.label,
-                    selected = activeFormat == preset.spec,
-                    onClick = { onSelectFormat(preset.spec) }
-                )
-            }
-        }
-
-        // 行 3：画面比例 + 实时检测分辨率
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Icon(
-                imageVector = Icons.Rounded.AspectRatio,
-                contentDescription = null,
-                tint = SpatialPalette.TextSecondary,
-                modifier = Modifier.size(14.dp)
-            )
-            Text("画面比例", fontSize = 12.sp, color = SpatialPalette.TextSecondary)
-            ASPECT_PRESETS.forEach { preset ->
-                DrawerChip(
-                    label = preset.label,
-                    selected = playerState.aspectOverride == preset.override,
-                    onClick = { onSelectAspectOverride(preset.override) }
-                )
-            }
-            Spacer(modifier = Modifier.width(4.dp))
-            Surface(
-                shape = SpatialPalette.PillShape,
-                color = SpatialPalette.BadgeGlassBg,
-                border = BorderStroke(0.75.dp, SpatialPalette.BadgeGlassBorder)
-            ) {
-                Text(
-                    text = detectedMetricsLabel,
-                    style = tabularNumberStyle(MaterialTheme.typography.labelSmall),
-                    color = SpatialPalette.TextSecondary,
-                    modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
-                )
-            }
-        }
-
-        // 行 4：银幕尺寸 + 视距 + 复位银幕
-        Row(
-            modifier = Modifier
-                .fillMaxWidth()
-                .horizontalScroll(rememberScrollState()),
-            verticalAlignment = Alignment.CenterVertically,
-            horizontalArrangement = Arrangement.spacedBy(8.dp)
-        ) {
-            StepperControl(
-                label = "银幕 ${(cinemaState.screenScale * 100).toInt()}%",
-                onMinus = { onAdjustScale(-0.1f) },
-                onPlus = { onAdjustScale(0.1f) }
-            )
-            StepperControl(
-                label = String.format(Locale.US, "视距 %.1f米", cinemaState.screenDistanceMeters),
-                onMinus = { onAdjustDistance(-0.25f) },
-                onPlus = { onAdjustDistance(0.25f) }
-            )
-            HudPillAction(
-                icon = Icons.Rounded.Refresh,
-                label = if (cinemaState.screenYawDeg != 0f || cinemaState.screenPitchDeg != 0f) {
-                    "复位银幕"
-                } else {
-                    "恢复默认"
-                },
-                compact = true,
-                onClick = onResetDisplay
-            )
-        }
-    }
-}
-
-@Composable
-private fun PlaybackQueueDrawerCard(
-    queue: List<PlaybackQueueEntry>,
-    currentIndex: Int,
-    autoPlayNextEnabled: Boolean,
-    episodes: List<Episode>,
-    activeEpisodeId: String?,
-    onPlayQueueIndex: (Int) -> Unit,
-    onToggleAutoPlayNext: () -> Unit,
-    onShuffleRemainingQueue: () -> Unit,
-    onPlayEpisode: (Episode) -> Unit,
-    onClose: () -> Unit
-) {
-    val usingUnifiedQueue = queue.isNotEmpty()
-    val safeIndex = if (usingUnifiedQueue && currentIndex in queue.indices) currentIndex else 0
-    val hasRemainingToShuffle = usingUnifiedQueue && safeIndex + 1 < queue.size
-    val drawerTitle = if (usingUnifiedQueue) {
-        "选集与播放队列 (${if (currentIndex in queue.indices) currentIndex + 1 else 1}/${queue.size})"
-    } else {
-        "剧集选集 (${episodes.size} 集)"
-    }
-
-    DrawerGlassCard(
-        title = drawerTitle,
-        headerActions = {
-            if (usingUnifiedQueue) {
-                HudPillAction(
-                    icon = Icons.Rounded.Repeat,
-                    label = if (autoPlayNextEnabled) "自动连播：开" else "自动连播：关",
-                    active = autoPlayNextEnabled,
-                    compact = true,
-                    onClick = onToggleAutoPlayNext
-                )
-                HudPillAction(
-                    icon = Icons.Rounded.Shuffle,
-                    label = "打乱剩余",
-                    enabled = hasRemainingToShuffle,
-                    compact = true,
-                    onClick = onShuffleRemainingQueue
-                )
-            }
-        },
-        onClose = onClose
-    ) {
-        if (usingUnifiedQueue) {
-            val listState = rememberLazyListState()
-            LaunchedEffect(currentIndex, queue.size) {
-                if (currentIndex in queue.indices) {
-                    listState.animateScrollToItem((currentIndex - 1).coerceAtLeast(0))
-                }
-            }
-            LazyRow(
-                state = listState,
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                contentPadding = PaddingValues(end = 6.dp)
-            ) {
-                itemsIndexed(
-                    items = queue,
-                    key = { idx, entry -> "q_${idx}_${entry.item.id}" }
-                ) { idx, entry ->
-                    val isCurrent = idx == currentIndex
-                    QueueItemChip(
-                        indexNumber = idx + 1,
-                        title = entry.item.title,
-                        subtitle = entry.subtitleLabel,
-                        selected = isCurrent,
-                        onClick = { onPlayQueueIndex(idx) }
-                    )
-                }
-            }
-        } else {
-            val epListState = rememberLazyListState()
-            LazyRow(
-                state = epListState,
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.spacedBy(8.dp),
-                contentPadding = PaddingValues(end = 6.dp)
-            ) {
-                itemsIndexed(
-                    items = episodes,
-                    key = { _, ep -> "ep_drawer_${ep.id}" }
-                ) { _, ep ->
-                    val selected = ep.id == activeEpisodeId
-                    DrawerChip(
-                        label = "第${ep.episodeNumber}集 · ${ep.title.take(12)}",
-                        selected = selected,
-                        onClick = { onPlayEpisode(ep) }
-                    )
-                }
-            }
-        }
-    }
-}
-
-@Composable
-private fun QueueItemChip(
-    indexNumber: Int,
-    title: String,
-    subtitle: String,
-    selected: Boolean,
-    onClick: () -> Unit
-) {
-    val hoverState = rememberSpatialHoverState()
-    val shape = RoundedCornerShape(14.dp)
-    val bgColor by animateColorAsState(
-        targetValue = when {
-            selected -> SpatialPalette.PrimaryButtonBg
-            hoverState.isPressed -> SpatialPalette.SecondaryButtonPressedBg
-            hoverState.isHovered -> SpatialPalette.SecondaryButtonHoverBg
-            else -> SpatialPalette.ElevatedGlass
-        },
-        animationSpec = tween(110),
-        label = "queueChipBg"
-    )
-    val primaryColor = if (selected) SpatialPalette.PrimaryButtonContent else SpatialPalette.TextPrimary
-    val secondaryColor = if (selected) SpatialPalette.PrimaryButtonContent.copy(alpha = 0.72f) else SpatialPalette.TextMuted
-
-    Row(
-        modifier = Modifier
-            .height(44.dp)
-            .widthIn(min = 128.dp, max = 236.dp)
-            .spatialHoverScale(
-                hovered = hoverState.isHovered && !selected,
-                pressed = hoverState.isPressed,
-                targetScale = 1.032f,
-                pressedScale = 0.97f
-            )
-            .clip(shape)
-            .background(bgColor)
-            .border(
-                width = 0.9.dp,
-                brush = if (selected || hoverState.isHovered) SpatialPalette.FocusRimBrush else SpatialPalette.GlassRimBrush,
-                shape = shape
-            )
-            .hoverable(hoverState.interactionSource)
-            .clickable(
-                interactionSource = hoverState.interactionSource,
-                indication = null,
-                onClick = onClick
-            )
-            .padding(horizontal = 12.dp),
-        verticalAlignment = Alignment.CenterVertically,
-        horizontalArrangement = Arrangement.spacedBy(8.dp)
-    ) {
-        Text(
-            text = String.format(Locale.US, "%02d", indexNumber),
-            style = tabularNumberStyle(MaterialTheme.typography.labelMedium),
-            fontWeight = FontWeight.Bold,
-            color = secondaryColor
-        )
-        Column(verticalArrangement = Arrangement.spacedBy(1.dp)) {
-            Text(
-                text = title,
-                fontSize = 12.5.sp,
-                lineHeight = 15.sp,
-                fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                color = primaryColor,
-                maxLines = 1,
-                overflow = TextOverflow.Ellipsis
-            )
-            if (subtitle.isNotBlank()) {
-                Text(
-                    text = subtitle,
-                    fontSize = 10.5.sp,
-                    lineHeight = 13.sp,
-                    color = secondaryColor,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-            }
-        }
-    }
-}
-
-@Composable
-private fun DrawerGlassCard(
-    title: String,
-    onClose: () -> Unit,
-    headerActions: (@Composable () -> Unit)? = null,
-    content: @Composable () -> Unit
-) {
-    Surface(
-        modifier = Modifier.fillMaxWidth(),
-        shape = RoundedCornerShape(24.dp),
-        color = Color.Transparent,
-        border = BorderStroke(1.dp, SpatialPalette.GlassRimBrush)
-    ) {
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .background(SpatialPalette.HudCapsuleBrush)
-                .padding(horizontal = 16.dp, vertical = 8.dp),
-            verticalArrangement = Arrangement.spacedBy(6.dp)
-        ) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                verticalAlignment = Alignment.CenterVertically,
-                horizontalArrangement = Arrangement.spacedBy(8.dp)
-            ) {
-                Text(
-                    text = title,
-                    style = tabularNumberStyle(MaterialTheme.typography.labelLarge),
-                    fontWeight = FontWeight.SemiBold,
-                    color = SpatialPalette.TextPrimary,
-                    maxLines = 1,
-                    overflow = TextOverflow.Ellipsis
-                )
-                Spacer(modifier = Modifier.weight(1f))
-                headerActions?.invoke()
-                SpatialGlassIconButton(
-                    icon = Icons.Rounded.Close,
-                    contentDescription = "关闭抽屉",
-                    size = 28.dp,
-                    iconSize = 14.dp,
-                    shape = CircleShape,
-                    tint = SpatialPalette.TextSecondary,
-                    onClick = onClose
-                )
-            }
-            content()
-        }
-    }
-}
-
-@Composable
-private fun DrawerChip(
-    label: String,
-    selected: Boolean,
-    onClick: () -> Unit
-) {
-    val hoverState = rememberSpatialHoverState()
-    val shape = SpatialPalette.PillShape
-    val bgColor by animateColorAsState(
-        targetValue = when {
-            selected -> SpatialPalette.PrimaryButtonBg
-            hoverState.isPressed -> SpatialPalette.SecondaryButtonPressedBg
-            hoverState.isHovered -> SpatialPalette.SecondaryButtonHoverBg
-            else -> SpatialPalette.ElevatedGlass
-        },
-        animationSpec = tween(110),
-        label = "drawerChipBg"
-    )
-
-    Box(
-        modifier = Modifier
-            .height(30.dp)
-            .spatialHoverScale(
-                hovered = hoverState.isHovered && !selected,
-                pressed = hoverState.isPressed,
-                targetScale = 1.032f,
-                pressedScale = 0.97f
-            )
-            .clip(shape)
-            .background(bgColor)
-            .border(
-                width = if (selected || hoverState.isHovered) 1.1.dp else 0.85.dp,
-                brush = if (selected || hoverState.isHovered) SpatialPalette.FocusRimBrush else SpatialPalette.GlassRimBrush,
-                shape = shape
-            )
-            .hoverable(hoverState.interactionSource)
-            .clickable(
-                interactionSource = hoverState.interactionSource,
-                indication = null,
-                onClick = onClick
-            )
-            .padding(horizontal = 12.dp),
-        contentAlignment = Alignment.Center
-    ) {
-        Text(
-            text = label,
-            fontSize = 12.sp,
-            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Medium,
-            color = if (selected) SpatialPalette.PrimaryButtonContent else SpatialPalette.TextSecondary,
-            maxLines = 1,
-            overflow = TextOverflow.Ellipsis
-        )
-    }
-}
-
-@Composable
 private fun FormatStatusBadge(format: VideoFormatSpec) {
     val label = buildString {
         append(
             when (format.projection) {
-                VideoProjection.CURVED_2D -> "微曲面 2D"
-                VideoProjection.FLAT_2D -> "平面 2D"
+                VideoProjection.CURVED_2D -> "微曲面"
+                VideoProjection.FLAT_2D -> "平面"
                 VideoProjection.VR180 -> "VR180"
                 VideoProjection.VR360 -> "VR360"
             }
         )
         when (format.stereoLayout) {
-            StereoLayout.SIDE_BY_SIDE -> append(" · 左右")
-            StereoLayout.TOP_BOTTOM -> append(" · 上下")
+            StereoLayout.SIDE_BY_SIDE -> append(" · 3D左右")
+            StereoLayout.TOP_BOTTOM -> append(" · 3D上下")
             StereoLayout.MONO -> Unit
         }
     }
@@ -1667,10 +2797,10 @@ private fun FormatStatusBadge(format: VideoFormatSpec) {
     ) {
         Text(
             text = label,
-            fontSize = 10.5.sp,
-            fontWeight = FontWeight.SemiBold,
-            color = SpatialPalette.TextPrimary,
-            modifier = Modifier.padding(horizontal = 8.dp, vertical = 2.dp)
+            fontSize = 11.sp,
+            fontWeight = FontWeight.Medium,
+            color = SpatialPalette.TextSecondary,
+            modifier = Modifier.padding(horizontal = 9.dp, vertical = 3.5.dp)
         )
     }
 }
@@ -1736,57 +2866,11 @@ private fun HudPillAction(
         )
         Text(
             text = label,
-            fontSize = if (compact) 11.5.sp else 12.sp,
+            fontSize = if (compact) 11.5.sp else 12.5.sp,
             fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
             color = tint,
             maxLines = 1,
             overflow = TextOverflow.Ellipsis
         )
-    }
-}
-
-@Composable
-private fun StepperControl(
-    label: String,
-    onMinus: () -> Unit,
-    onPlus: () -> Unit
-) {
-    Surface(
-        modifier = Modifier.height(32.dp),
-        shape = SpatialPalette.PillShape,
-        color = SpatialPalette.ElevatedGlass,
-        border = BorderStroke(0.85.dp, SpatialPalette.GlassRimBrush)
-    ) {
-        Row(
-            verticalAlignment = Alignment.CenterVertically,
-            modifier = Modifier.padding(horizontal = 4.dp)
-        ) {
-            SpatialGlassIconButton(
-                icon = Icons.Rounded.Remove,
-                contentDescription = "减小",
-                size = 26.dp,
-                iconSize = 14.dp,
-                shape = CircleShape,
-                containerColor = Color.Transparent,
-                onClick = onMinus
-            )
-            Spacer(modifier = Modifier.width(6.dp))
-            Text(
-                text = label,
-                style = tabularNumberStyle(MaterialTheme.typography.labelMedium),
-                fontSize = 12.sp,
-                color = SpatialPalette.TextPrimary
-            )
-            Spacer(modifier = Modifier.width(6.dp))
-            SpatialGlassIconButton(
-                icon = Icons.Rounded.Add,
-                contentDescription = "增大",
-                size = 26.dp,
-                iconSize = 14.dp,
-                shape = CircleShape,
-                containerColor = Color.Transparent,
-                onClick = onPlus
-            )
-        }
     }
 }

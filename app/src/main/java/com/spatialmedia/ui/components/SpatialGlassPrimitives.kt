@@ -1,8 +1,13 @@
 package com.spatialmedia.ui.components
 
 import android.graphics.Bitmap
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import androidx.compose.animation.scaleOut
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -23,11 +28,14 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Close
 import androidx.compose.material.icons.rounded.Info
+import androidx.compose.material.icons.rounded.KeyboardArrowUp
 import androidx.compose.material.icons.rounded.Stop
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -1041,6 +1049,159 @@ internal fun SpatialStatusBanner(
                 containerColor = Color.Transparent,
                 tint = SpatialPalette.TextSecondary,
                 onClick = onDismiss
+            )
+        }
+    }
+}
+
+internal val FIXED_BACK_START_PADDING = 32.dp
+internal val FIXED_BACK_TOP_PADDING = 22.dp
+internal val FIXED_BACK_RESERVED_WIDTH = 156.dp
+
+/**
+ * 全应用统一坐标的固定左上角大号「返回」毛玻璃胶囊按钮：
+ * - 始终固定在面板左上角 `(32dp, 22dp)`，绝不随页面滚动、托盘展开或目录层级变化而移动；
+ * - VR 射线友好大热区（`54dp` 高 × `>=128dp` 宽），一眼可见、一扫即中。
+ */
+@Composable
+internal fun FixedTopLeftBackButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    label: String = "返回",
+    enabled: Boolean = true
+) {
+    val hoverState = rememberSpatialHoverState()
+    val hovered = enabled && hoverState.isHovered
+    val pressed = enabled && hoverState.isPressed
+    val shape = SpatialPalette.PillShape
+    val bgColor = when {
+        !enabled -> Color(0x88151A26)
+        pressed -> SpatialPalette.SecondaryButtonPressedBg
+        hovered -> SpatialPalette.PrimaryButtonBg
+        else -> Color(0xE8161C2A)
+    }
+    val contentColor = when {
+        !enabled -> SpatialPalette.TextMuted
+        hovered && !pressed -> SpatialPalette.PrimaryButtonContent
+        else -> SpatialPalette.TextPrimary
+    }
+
+    Row(
+        modifier = modifier
+            .height(54.dp)
+            .widthIn(min = 128.dp)
+            .zIndex(20f)
+            .spatialHoverScale(
+                hovered = hovered,
+                pressed = pressed,
+                targetScale = 1.04f,
+                pressedScale = 0.96f
+            )
+            .clip(shape)
+            .background(bgColor)
+            .border(
+                width = if (hovered) 1.6.dp else 1.15.dp,
+                brush = if (hovered) SpatialPalette.FocusRimBrush else SpatialPalette.GlassRimBrush,
+                shape = shape
+            )
+            .hoverable(hoverState.interactionSource, enabled = enabled)
+            .clickable(
+                interactionSource = hoverState.interactionSource,
+                indication = null,
+                enabled = enabled,
+                onClick = onClick
+            )
+            .padding(horizontal = 22.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center
+    ) {
+        Icon(
+            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+            contentDescription = label,
+            tint = contentColor,
+            modifier = Modifier.size(24.dp)
+        )
+        Spacer(modifier = Modifier.width(8.dp))
+        Text(
+            text = label,
+            fontSize = 17.sp,
+            fontWeight = FontWeight.Bold,
+            color = contentColor,
+            maxLines = 1
+        )
+    }
+}
+
+/**
+ * 悬浮大号「回顶部」毛玻璃胶囊按钮（滚动超过首屏后从右下角浮现，VR 射线大热区一扫即中）。
+ */
+@Composable
+internal fun FloatingScrollToTopButton(
+    visible: Boolean,
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier
+) {
+    AnimatedVisibility(
+        visible = visible,
+        modifier = modifier.zIndex(20f),
+        enter = fadeIn(tween(150)) + scaleIn(initialScale = 0.88f, animationSpec = tween(150)),
+        exit = fadeOut(tween(120)) + scaleOut(targetScale = 0.88f, animationSpec = tween(120))
+    ) {
+        val hoverState = rememberSpatialHoverState()
+        val hovered = hoverState.isHovered
+        val pressed = hoverState.isPressed
+        val shape = SpatialPalette.PillShape
+        val bgColor = when {
+            pressed -> SpatialPalette.SecondaryButtonPressedBg
+            hovered -> SpatialPalette.PrimaryButtonBg
+            else -> Color(0xEB182032)
+        }
+        val contentColor = if (hovered && !pressed) {
+            SpatialPalette.PrimaryButtonContent
+        } else {
+            SpatialPalette.TextPrimary
+        }
+
+        Row(
+            modifier = Modifier
+                .height(64.dp)
+                .widthIn(min = 152.dp)
+                .spatialHoverScale(
+                    hovered = hovered,
+                    pressed = pressed,
+                    targetScale = 1.05f,
+                    pressedScale = 0.96f
+                )
+                .clip(shape)
+                .background(bgColor)
+                .border(
+                    width = if (hovered) 1.7.dp else 1.25.dp,
+                    brush = if (hovered) SpatialPalette.FocusRimBrush else SpatialPalette.GlassRimBrush,
+                    shape = shape
+                )
+                .hoverable(hoverState.interactionSource)
+                .clickable(
+                    interactionSource = hoverState.interactionSource,
+                    indication = null,
+                    onClick = onClick
+                )
+                .padding(horizontal = 24.dp),
+            verticalAlignment = Alignment.CenterVertically,
+            horizontalArrangement = Arrangement.Center
+        ) {
+            Icon(
+                imageVector = Icons.Rounded.KeyboardArrowUp,
+                contentDescription = "回到顶部",
+                tint = contentColor,
+                modifier = Modifier.size(30.dp)
+            )
+            Spacer(modifier = Modifier.width(6.dp))
+            Text(
+                text = "回顶部",
+                fontSize = 18.sp,
+                fontWeight = FontWeight.Bold,
+                color = contentColor,
+                maxLines = 1
             )
         }
     }

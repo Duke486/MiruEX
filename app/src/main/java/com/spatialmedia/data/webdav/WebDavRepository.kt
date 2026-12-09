@@ -87,6 +87,7 @@ class WebDavRepository(
 
     private val scannedInSession = HashSet<String>()
     private val indexedLibraries = HashSet<String>()
+    private val rebuiltFromCacheLibraries = HashSet<String>()
 
     private val libraryItems = LinkedHashMap<String, List<IndexedMediaEntry>>()
     private val itemsById = LinkedHashMap<String, IndexedMediaEntry>()
@@ -141,6 +142,7 @@ class WebDavRepository(
         stateMutex.withLock {
             if (loadedServerId == null || loadedServerId == currentServer.id) {
                 directorySnapshots["/"] = buildDirectorySnapshot(propfind, hint = null)
+                invalidateRebuiltFromCacheLocked("/")
                 scannedInSession += "/"
             }
         }
@@ -164,6 +166,7 @@ class WebDavRepository(
         stateMutex.withLock {
             val rootSnapshot = buildDirectorySnapshot(propfind, hint = null)
             directorySnapshots["/"] = rootSnapshot
+            invalidateRebuiltFromCacheLocked("/")
             scannedInSession += "/"
         }
         server
@@ -208,9 +211,10 @@ class WebDavRepository(
         val updated = webDavClient.server.copy(favoriteDirs = normalized)
         webDavClient.server = updated
         stateMutex.withLock {
-            // 移除不再属于收藏目录的会话索引标记，保证媒体库实时同步
+            // 移除不再属于收藏目录的会话索引标记，并清理缓存重建锁，保证媒体库实时同步
             val favSet = normalized.toSet()
             indexedLibraries.retainAll(favSet)
+            rebuiltFromCacheLibraries.clear()
         }
     }
 
@@ -553,10 +557,52 @@ class WebDavRepository(
         }
     }
 
+    override suspend fun getGlobalPlayableShuffleItems(
+        mediaTypes: Set<MediaType>,
+        limit: Int
+    ): Result<List<MediaItem>> = safeCall {
+        val safeLimit = limit.coerceAtLeast(0)
+        if (safeLimit == 0) return@safeCall emptyList()
+
+        val currentServer = webDavClient.server
+        ensureSnapshotLoaded(currentServer)
+        val targetDirs = resolveTargetLibraryDirs(AGGREGATED_LIBRARY_ID, currentServer)
+        if (targetDirs.isEmpty()) return@safeCall emptyList()
+
+        for (dir in targetDirs) {
+            rebuildLibraryFromCachedSnapshotsIfEmpty(dir)
+        }
+
+        val effectiveTypes = if (mediaTypes.isEmpty() ||
+            (MediaType.MOVIE !in mediaTypes && MediaType.EPISODE !in mediaTypes &&
+                MediaType.SERIES !in mediaTypes && MediaType.VIDEO !in mediaTypes)
+        ) {
+            setOf(MediaType.MOVIE, MediaType.EPISODE, MediaType.VIDEO)
+        } else {
+            mediaTypes
+        }
+        val wantEpisodes = MediaType.EPISODE in effectiveTypes || MediaType.SERIES in effectiveTypes
+        val wantMovies = MediaType.MOVIE in effectiveTypes || MediaType.VIDEO in effectiveTypes
+        val candidates = stateMutex.withLock {
+            collectPlayableShuffleCandidatesLocked(targetDirs).filter { item ->
+                when (item.type) {
+                    MediaType.EPISODE -> wantEpisodes
+                    MediaType.MOVIE, MediaType.VIDEO -> wantMovies
+                    else -> false
+                }
+            }
+        }
+        candidates.shuffled().take(safeLimit)
+    }
+
     /**
      * 随机播放候选展开：优先从本地缓存/已索引条目展开全部直接可播影片与剧集单集，随机打乱返回最多 [limit] 条。
      */
-    override suspend fun getShuffleItems(libraryId: String, limit: Int): Result<List<MediaItem>> = safeCall {
+    override suspend fun getShuffleItems(
+        libraryId: String,
+        limit: Int,
+        folderId: String?
+    ): Result<List<MediaItem>> = safeCall {
         val safeLimit = limit.coerceAtLeast(0)
         if (safeLimit == 0) return@safeCall emptyList()
 
@@ -586,7 +632,21 @@ class WebDavRepository(
             }
         }
 
-        playable.shuffled().take(safeLimit)
+        val normalizedFolder = folderId?.trim()?.takeIf { it.isNotEmpty() }
+            ?.let(WebDavPathUtils::normalizePath)
+        val filtered = if (normalizedFolder != null && normalizedFolder != "/") {
+            val folderPrefix = "$normalizedFolder/"
+            val matched = playable.filter { item ->
+                val rawPath = item.filePath?.takeIf { it.isNotBlank() } ?: return@filter false
+                val itemPath = WebDavPathUtils.normalizePath(rawPath)
+                itemPath == normalizedFolder || itemPath.startsWith(folderPrefix)
+            }
+            matched.ifEmpty { playable }
+        } else {
+            playable
+        }
+
+        filtered.shuffled().take(safeLimit)
     }
 
     /**
@@ -1810,6 +1870,7 @@ class WebDavRepository(
             seasonEpisodesFetchedAtMs.clear()
             scannedInSession.clear()
             indexedLibraries.clear()
+            rebuiltFromCacheLibraries.clear()
             libraryItems.clear()
             itemsById.clear()
             seasonsBySeriesId.clear()
@@ -1843,6 +1904,7 @@ class WebDavRepository(
             seasonEpisodesFetchedAtMs.clear()
             scannedInSession.clear()
             indexedLibraries.clear()
+            rebuiltFromCacheLibraries.clear()
             libraryItems.clear()
             itemsById.clear()
             seasonsBySeriesId.clear()
@@ -2260,6 +2322,7 @@ class WebDavRepository(
 
         stateMutex.withLock {
             directorySnapshots[normalizedPath] = freshSnapshot
+            invalidateRebuiltFromCacheLocked(normalizedPath)
             scannedInSession += normalizedPath
         }
         return freshSnapshot
@@ -2335,14 +2398,29 @@ class WebDavRepository(
         return parsed
     }
 
+    private fun invalidateRebuiltFromCacheLocked(updatedDirPath: String) {
+        rebuiltFromCacheLibraries.remove(updatedDirPath)
+        if (updatedDirPath == "/") {
+            rebuiltFromCacheLibraries.remove(ROOT_VIDEOS_LIBRARY_ID)
+            rebuiltFromCacheLibraries.remove(AGGREGATED_LIBRARY_ID)
+        } else {
+            rebuiltFromCacheLibraries.removeAll { libId ->
+                libId == AGGREGATED_LIBRARY_ID ||
+                    libId == ROOT_VIDEOS_LIBRARY_ID ||
+                    updatedDirPath.startsWith(if (libId == "/") "/" else "$libId/")
+            }
+        }
+    }
+
     private suspend fun rebuildLibraryFromCachedSnapshotsIfEmpty(targetLibId: String) {
         val currentServer = webDavClient.server
         val isWholeDavFavorite = isWholeDavRootFavorite(currentServer)
-        val (dirSnapshot, cachedDirs, cachedNfos) = stateMutex.withLock {
-            if (!libraryItems[targetLibId].isNullOrEmpty()) return
+        val (dirSnapshot, cachedDirs, cachedNfoMap) = stateMutex.withLock {
+            if (targetLibId in rebuiltFromCacheLibraries || !libraryItems[targetLibId].isNullOrEmpty()) return
             val snap = directorySnapshots[targetLibId] ?: return
             Triple(snap, directorySnapshots.toMap(), nfoByPath.toMap())
         }
+        val cachedNfos = cachedNfoMap
 
         val visibleEntries = dirSnapshot.entries.filterNot(WebDavLocalAssetMatcher::isHiddenOrSystemEntry)
         val collectedItems = mutableListOf<IndexedMediaEntry>()
@@ -2352,11 +2430,12 @@ class WebDavRepository(
 
         if (targetLibId == ROOT_VIDEOS_LIBRARY_ID && !isWholeDavFavorite) {
             val rootVideos = visibleEntries.filter(WebDavLocalAssetMatcher::isVideoFile)
+            val rootAssetIndex = WebDavLocalAssetMatcher.DirectoryAssetIndex(visibleEntries)
             for (video in rootVideos) {
                 collectedItems += buildMovieOrVideoFromCacheOnly(
                     video = video,
                     parentDirName = null,
-                    dirEntries = visibleEntries,
+                    assetIndex = rootAssetIndex,
                     libraryId = ROOT_VIDEOS_LIBRARY_ID,
                     allowDirectoryFallbackArtwork = rootVideos.size == 1,
                     allowMovieNfoFallback = rootVideos.size == 1,
@@ -2378,9 +2457,11 @@ class WebDavRepository(
             )
         }
 
-        if (collectedItems.isEmpty() && collectedSeasons.isEmpty() && collectedEpisodeEntries.isEmpty()) return
-
         stateMutex.withLock {
+            rebuiltFromCacheLibraries += targetLibId
+            if (collectedItems.isEmpty() && collectedSeasons.isEmpty() && collectedEpisodeEntries.isEmpty()) {
+                return@withLock
+            }
             if (libraryItems[targetLibId].isNullOrEmpty()) {
                 libraryItems[targetLibId] = collectedItems
             }
@@ -2409,15 +2490,20 @@ class WebDavRepository(
         }
 
         val candidateLibIds = LinkedHashSet<String>()
-        for (fav in currentServer.favoriteDirs) {
-            candidateLibIds += WebDavPathUtils.normalizePath(fav)
-        }
-        val visibleRoot = rootEntries.filterNot(WebDavLocalAssetMatcher::isHiddenOrSystemEntry)
-        if (visibleRoot.any(WebDavLocalAssetMatcher::isVideoFile)) {
-            candidateLibIds += ROOT_VIDEOS_LIBRARY_ID
-        }
-        for (dir in visibleRoot.filter { it.isDirectory }) {
-            candidateLibIds += dir.path
+        val normalizedFavorites = currentServer.favoriteDirs
+            .map(WebDavPathUtils::normalizePath)
+            .distinct()
+        if (strictFavoriteLibraries || normalizedFavorites.isNotEmpty()) {
+            // 仅重建已星标媒体库目录，绝不浪费冷启动 CPU 遍历未星标的超大根目录
+            candidateLibIds.addAll(normalizedFavorites)
+        } else {
+            val visibleRoot = rootEntries.filterNot(WebDavLocalAssetMatcher::isHiddenOrSystemEntry)
+            if (visibleRoot.any(WebDavLocalAssetMatcher::isVideoFile)) {
+                candidateLibIds += ROOT_VIDEOS_LIBRARY_ID
+            }
+            for (dir in visibleRoot.filter { it.isDirectory }) {
+                candidateLibIds += dir.path
+            }
         }
 
         if (candidateLibIds.isEmpty()) return
@@ -2462,11 +2548,12 @@ class WebDavRepository(
         if (directVideos.isNotEmpty()) {
             val isDedicated = depth > 0 && directVideos.size == 1
             val parentName = if (isDedicated) WebDavResource(directoryPath, true).name else null
+            val dirAssetIndex = WebDavLocalAssetMatcher.DirectoryAssetIndex(dirEntries)
             for (video in directVideos) {
                 collectedItems += buildMovieOrVideoFromCacheOnly(
                     video = video,
                     parentDirName = parentName,
-                    dirEntries = dirEntries,
+                    assetIndex = dirAssetIndex,
                     libraryId = libraryId,
                     allowDirectoryFallbackArtwork = isDedicated,
                     allowMovieNfoFallback = isDedicated,
@@ -2531,13 +2618,13 @@ class WebDavRepository(
             val seasonVideos = visibleSeasonEntries
                 .filter(WebDavLocalAssetMatcher::isVideoFile)
                 .sortedBy { it.name.lowercase(Locale.ROOT) }
-            val seasonId = WebDavPathUtils.stableId("season", "$seriesDirPath#S$seasonNum")
+            val seasonAssetIndex = WebDavLocalAssetMatcher.DirectoryAssetIndex(visibleSeasonEntries)
 
             seasonVideos.forEachIndexed { idx, video ->
                 val parsed = WebDavLocalAssetMatcher.parseEpisodeInfo(video.name, fallbackSeasonNumber = seasonNum)
-                val assets = WebDavLocalAssetMatcher.matchAssetsForVideo(
+                val assets = WebDavLocalAssetMatcher.matchAssetsForVideoIndexed(
                     videoFile = video,
-                    directoryEntries = visibleSeasonEntries,
+                    index = seasonAssetIndex,
                     allowDirectoryFallbackArtwork = false,
                     allowMovieNfoFallback = false
                 )
@@ -2576,11 +2663,16 @@ class WebDavRepository(
         val directVideos = seriesDirEntries
             .filter(WebDavLocalAssetMatcher::isVideoFile)
             .sortedBy { it.name.lowercase(Locale.ROOT) }
+        val seriesAssetIndex = if (directVideos.isNotEmpty()) {
+            WebDavLocalAssetMatcher.DirectoryAssetIndex(seriesDirEntries)
+        } else {
+            null
+        }
         directVideos.forEachIndexed { idx, video ->
             val parsed = WebDavLocalAssetMatcher.parseEpisodeInfo(video.name, fallbackSeasonNumber = 1)
-            val assets = WebDavLocalAssetMatcher.matchAssetsForVideo(
+            val assets = WebDavLocalAssetMatcher.matchAssetsForVideoIndexed(
                 videoFile = video,
-                directoryEntries = seriesDirEntries,
+                index = seriesAssetIndex!!,
                 allowDirectoryFallbackArtwork = false,
                 allowMovieNfoFallback = false
             )
@@ -2667,15 +2759,15 @@ class WebDavRepository(
     private fun buildMovieOrVideoFromCacheOnly(
         video: WebDavResource,
         parentDirName: String?,
-        dirEntries: List<WebDavResource>,
+        assetIndex: WebDavLocalAssetMatcher.DirectoryAssetIndex,
         libraryId: String,
         allowDirectoryFallbackArtwork: Boolean,
         allowMovieNfoFallback: Boolean,
         cachedNfos: Map<String, NfoMetadata>
     ): IndexedMediaEntry {
-        val assets = WebDavLocalAssetMatcher.matchAssetsForVideo(
+        val assets = WebDavLocalAssetMatcher.matchAssetsForVideoIndexed(
             videoFile = video,
-            directoryEntries = dirEntries,
+            index = assetIndex,
             allowDirectoryFallbackArtwork = allowDirectoryFallbackArtwork,
             allowMovieNfoFallback = allowMovieNfoFallback
         )
@@ -2909,6 +3001,7 @@ class WebDavRepository(
                         .thenBy { it.item.title.lowercase(Locale.ROOT) }
                 }
             )
+            MediaSortBy.RANDOM -> filtered.shuffled()
         }
     }
 
@@ -3090,6 +3183,7 @@ class WebDavRepository(
                 if (loaded != null && loaded.rootUrl.equals(server.baseUrl.trim().trimEnd('/'), ignoreCase = true)) {
                     directorySnapshots.clear()
                     directorySnapshots.putAll(loaded.directories)
+                    rebuiltFromCacheLibraries.clear()
                     nfoByPath.clear()
                     nfoByPath.putAll(loaded.nfoByPath)
                     nfoFingerprints.clear()
@@ -3150,6 +3244,7 @@ class WebDavRepository(
         seasonEpisodesFetchedAtMs.clear()
         scannedInSession.clear()
         indexedLibraries.clear()
+        rebuiltFromCacheLibraries.clear()
         libraryItems.clear()
         itemsById.clear()
         seasonsBySeriesId.clear()

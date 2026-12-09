@@ -2,11 +2,15 @@ package com.spatialmedia.player
 
 import android.content.Context
 import android.media.AudioManager
+import android.media.MediaFormat
 import android.net.Uri
+import android.os.Handler
 import android.os.SystemClock
 import android.view.Surface
 import androidx.annotation.OptIn
+import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
+import androidx.media3.common.ColorInfo
 import androidx.media3.common.Format
 import androidx.media3.common.MediaItem
 import androidx.media3.common.MimeTypes
@@ -26,8 +30,15 @@ import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
 import androidx.media3.exoplayer.LoadControl
+import androidx.media3.exoplayer.Renderer
 import androidx.media3.exoplayer.SeekParameters
+import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.analytics.PlayerId
+import androidx.media3.exoplayer.audio.AudioSink
+import androidx.media3.exoplayer.DecoderReuseEvaluation
+import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
+import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
+import androidx.media3.exoplayer.video.VideoRendererEventListener
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
 import androidx.media3.exoplayer.source.ProgressiveMediaSource
@@ -36,6 +47,16 @@ import androidx.media3.exoplayer.trackselection.ExoTrackSelection
 import androidx.media3.exoplayer.upstream.Allocator
 import androidx.media3.exoplayer.upstream.DefaultAllocator
 import androidx.media3.extractor.DefaultExtractorsFactory
+import androidx.media3.extractor.Extractor
+import androidx.media3.extractor.ExtractorsFactory
+import androidx.media3.extractor.mkv.MatroskaExtractor
+import io.github.peerless2012.ass.AssRender
+import io.github.peerless2012.ass.AssTrack
+import io.github.peerless2012.ass.media.AssHandler
+import io.github.peerless2012.ass.media.AssHandlerConfig
+import io.github.peerless2012.ass.media.extractor.AssMatroskaExtractor
+import io.github.peerless2012.ass.media.kt.withAssSupport
+import io.github.peerless2012.ass.media.type.AssRenderType
 import com.spatialmedia.domain.DiagnosticLogger
 import com.spatialmedia.domain.PlaybackSpec
 import com.spatialmedia.domain.StereoLayout
@@ -164,8 +185,469 @@ data class PlayerTrackItem(
     val language: String,
     val groupIndex: Int,
     val trackIndex: Int,
-    val isSelected: Boolean
+    val isSelected: Boolean,
+    val codecTag: String = "",
+    val channelTag: String = "",
+    val isExternal: Boolean = false
 )
+
+data class FormattedTrackDisplay(
+    val primaryTitle: String,
+    val secondaryTag: String? = null,
+    val badges: List<String> = emptyList()
+)
+
+/**
+ * 纯 Kotlin 音轨与字幕视觉元数据格式化器（Apple TV+ / Infuse Pro 级信息层级）：
+ * - 自动将 ISO 639-1 / 639-2 语言代码映射为自然简体中文名称（如 `zh`/`chi` -> `中文`，`jpn` -> `日语`）；
+ * - 智能去重容器自带的冗余后缀（彻底消灭 `中文简体 (ZH) (zh)` 类重复拼接）；
+ * - 将编码（`TrueHD`、`Atmos`、`DTS-HD`、`ASS`、`PGS 位图`）、声道（`7.1`/`5.1`）与外挂标记拆分为独立徽章。
+ */
+object TrackDisplayFormatter {
+
+    private val TRAILING_PAREN_CODE_REGEX = Regex("\\s*[\\(\\[]\\s*([A-Za-z]{2,3}(?:-[A-Za-z]{2,4})?)\\s*[\\)\\]]\\s*$")
+    private val EXTERNAL_MARKER_REGEX = Regex("\\s*[\\(\\[]?\\s*外挂(?:字幕)?\\s*[\\)\\]]?\\s*")
+
+    fun localizedLanguageName(rawCode: String?): String? {
+        val normalized = rawCode
+            ?.trim()
+            ?.replace('_', '-')
+            ?.lowercase(Locale.ROOT)
+            ?.takeIf { it.isNotEmpty() && it != "und" && it != "unknown" && it != "none" }
+            ?: return null
+
+        return when (normalized) {
+            "zh-cn", "zh-hans", "chs", "sc", "gb" -> "简体中文"
+            "zh-tw", "zh-hk", "zh-mo", "zh-hant", "cht", "tc", "big5" -> "繁体中文"
+            "yue", "zh-yue", "cantonese" -> "粤语"
+            "zh", "zho", "chi", "cmn" -> "中文"
+            "en", "eng", "en-us", "en-gb" -> "英语"
+            "ja", "jpn", "jp" -> "日语"
+            "ko", "kor", "kr" -> "韩语"
+            "fr", "fra", "fre" -> "法语"
+            "de", "deu", "ger" -> "德语"
+            "es", "spa" -> "西班牙语"
+            "ru", "rus" -> "俄语"
+            "it", "ita" -> "意大利语"
+            "pt", "por", "pt-br", "pt-pt" -> "葡萄牙语"
+            "ar", "ara" -> "阿拉伯语"
+            "th", "tha" -> "泰语"
+            "vi", "vie" -> "越南语"
+            "hi", "hin" -> "印地语"
+            "id", "ind" -> "印尼语"
+            "ms", "msa", "may" -> "马来语"
+            "nl", "nld", "dut" -> "荷兰语"
+            "pl", "pol" -> "波兰语"
+            "sv", "swe" -> "瑞典语"
+            "tr", "tur" -> "土耳其语"
+            "uk", "ukr" -> "乌克兰语"
+            "cs", "ces", "cze" -> "捷克语"
+            "da", "dan" -> "丹麦语"
+            "fi", "fin" -> "芬兰语"
+            "no", "nor", "nb", "nn" -> "挪威语"
+            "el", "ell", "gre" -> "希腊语"
+            "he", "heb" -> "希伯来语"
+            else -> {
+                val baseTag = normalized.substringBefore('-')
+                if (baseTag != normalized) {
+                    localizedLanguageName(baseTag)
+                } else {
+                    val locale = Locale.forLanguageTag(normalized)
+                    val display = locale.getDisplayLanguage(Locale.SIMPLIFIED_CHINESE).trim()
+                    if (display.isNotEmpty() && !display.equals(normalized, ignoreCase = true)) {
+                        display
+                    } else {
+                        normalized.uppercase(Locale.ROOT)
+                    }
+                }
+            }
+        }
+    }
+
+    fun formatAudioCodecTag(sampleMimeType: String?, codecs: String? = null): String {
+        val mime = sampleMimeType?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        val codecStr = codecs?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        return when {
+            mime == MimeTypes.AUDIO_E_AC3_JOC || codecStr.contains("ec+3") -> "Atmos"
+            mime == MimeTypes.AUDIO_TRUEHD || codecStr.contains("mlpa") -> "TrueHD"
+            mime == MimeTypes.AUDIO_DTS_X || codecStr.contains("dtsx") -> "DTS:X"
+            mime == MimeTypes.AUDIO_DTS_HD || codecStr.contains("dtsh") || codecStr.contains("dtsl") -> "DTS-HD"
+            mime == MimeTypes.AUDIO_DTS || codecStr.contains("dtsc") -> "DTS"
+            mime == MimeTypes.AUDIO_E_AC3 -> "EAC3"
+            mime == MimeTypes.AUDIO_AC3 -> "AC3"
+            mime == MimeTypes.AUDIO_FLAC -> "FLAC"
+            mime == MimeTypes.AUDIO_AAC || codecStr.startsWith("mp4a") -> "AAC"
+            mime == MimeTypes.AUDIO_OPUS -> "Opus"
+            mime == MimeTypes.AUDIO_VORBIS -> "Vorbis"
+            mime == MimeTypes.AUDIO_MPEG -> "MP3"
+            mime == MimeTypes.AUDIO_RAW || mime == MimeTypes.AUDIO_ALAC -> if (mime == MimeTypes.AUDIO_ALAC) "ALAC" else "PCM"
+            mime.startsWith("audio/") -> mime.substringAfter("audio/").uppercase(Locale.ROOT).take(8)
+            else -> ""
+        }
+    }
+
+    fun formatChannelTag(channelCount: Int): String = when (channelCount) {
+        1 -> "1.0"
+        2 -> "2.0"
+        6 -> "5.1"
+        8 -> "7.1"
+        in 3..16 -> "${channelCount}声道"
+        else -> ""
+    }
+
+    fun formatSubtitleCodecTag(sampleMimeType: String?, codecs: String? = null): String {
+        val candidate = (codecs?.takeIf { it.isNotBlank() } ?: sampleMimeType)
+            ?.trim()
+            ?.lowercase(Locale.ROOT)
+            .orEmpty()
+        return when (candidate) {
+            MimeTypes.TEXT_SSA, "text/x-ass", "application/x-ass", "text/ssa" -> "ASS"
+            MimeTypes.APPLICATION_SUBRIP -> "SRT"
+            MimeTypes.TEXT_VTT -> "VTT"
+            MimeTypes.APPLICATION_PGS, "application/x-pgs" -> "PGS 位图"
+            MimeTypes.APPLICATION_VOBSUB -> "VobSub"
+            MimeTypes.APPLICATION_DVBSUBS -> "DVB 位图"
+            MimeTypes.APPLICATION_TTML -> "TTML"
+            else -> ""
+        }
+    }
+
+    fun formatTrackForUi(
+        track: PlayerTrackItem,
+        isSubtitle: Boolean,
+        fallbackIndex: Int
+    ): FormattedTrackDisplay {
+        val localizedLang = localizedLanguageName(track.language)
+        var cleanedLabel = track.label.trim()
+        val hasExternalHint = track.isExternal || EXTERNAL_MARKER_REGEX.containsMatchIn(cleanedLabel)
+
+        if (isSubtitle && hasExternalHint) {
+            cleanedLabel = cleanedLabel.replace(EXTERNAL_MARKER_REGEX, " ").trim()
+        }
+
+        // 清理容器或旧逻辑末尾附带的 `(ZH)` / `[ENG]` 重复语言码
+        val trailingMatch = TRAILING_PAREN_CODE_REGEX.find(cleanedLabel)
+        if (trailingMatch != null) {
+            val codeInside = trailingMatch.groupValues[1]
+            val matchesLang = track.language.isNotBlank() &&
+                (codeInside.equals(track.language, ignoreCase = true) ||
+                    localizedLanguageName(codeInside) == localizedLang)
+            if (matchesLang) {
+                cleanedLabel = cleanedLabel.removeRange(trailingMatch.range).trim()
+            }
+        }
+
+        // 如果清理后的标题只是纯语言代码（例如 "ZH" / "ENG" / "JPN"），直接替换为自然中文语言名
+        if (cleanedLabel.isNotEmpty() && cleanedLabel.length <= 5 && cleanedLabel.all { it.isLetter() || it == '-' }) {
+            localizedLanguageName(cleanedLabel)?.let { mapped ->
+                cleanedLabel = mapped
+            }
+        }
+
+        val primaryTitle = when {
+            cleanedLabel.isNotEmpty() -> cleanedLabel
+            localizedLang != null -> localizedLang
+            else -> if (isSubtitle) "字幕 #$fallbackIndex" else "音轨 #$fallbackIndex"
+        }
+
+        val badges = mutableListOf<String>()
+        if (isSubtitle && hasExternalHint) {
+            badges.add("外挂")
+        }
+
+        val techBadge = when {
+            track.codecTag.isNotBlank() && track.channelTag.isNotBlank() -> "${track.codecTag} · ${track.channelTag}"
+            track.codecTag.isNotBlank() -> track.codecTag
+            track.channelTag.isNotBlank() -> track.channelTag
+            else -> ""
+        }
+        if (techBadge.isNotBlank() && !primaryTitle.contains(track.codecTag.ifBlank { techBadge }, ignoreCase = true)) {
+            badges.add(techBadge)
+        }
+
+        val langAlreadyMentioned = localizedLang == null ||
+            primaryTitle.contains(localizedLang, ignoreCase = true) ||
+            (localizedLang.contains("中文") &&
+                (primaryTitle.contains("中") || primaryTitle.contains("简") || primaryTitle.contains("繁") || primaryTitle.contains("国语") || primaryTitle.contains("粤语"))) ||
+            (localizedLang == "英语" && primaryTitle.contains("英", ignoreCase = true)) ||
+            (localizedLang == "日语" && primaryTitle.contains("日", ignoreCase = true)) ||
+            (localizedLang == "韩语" && primaryTitle.contains("韩", ignoreCase = true))
+
+        val secondaryTag = if (!langAlreadyMentioned) localizedLang else null
+
+        return FormattedTrackDisplay(
+            primaryTitle = primaryTitle,
+            secondaryTag = secondaryTag,
+            badges = badges
+        )
+    }
+}
+
+data class DetectedVideoColorInfo(
+    val colorTransfer: Int = C.COLOR_TRANSFER_SDR,
+    val colorSpace: Int = C.COLOR_SPACE_BT709,
+    val colorRange: Int = Format.NO_VALUE,
+    val bitDepth: Int = 8,
+    val isHdr: Boolean = false,
+    val isDolbyVision: Boolean = false,
+    /**
+     * 当硬件杜比视界解码器（如 Quest 3 的 `c2.dolby.decoder.hevc`，内置 Dolby Vision DM 4.0，
+     * 已按 `/vendor/etc/dolby_vision.cfg` 将画面映射为 Rec.709 `POWER` SDR 输出）接管解码时为 `true`，
+     * 下游着色器绝不可对其叠加二次 PQ/HLG EOTF 或 BT.2020→BT.709 色域矩阵，否则会造成局部严重过饱和。
+     */
+    val isHardwareToneMapped: Boolean = false,
+    val badge: String = ""
+)
+
+/**
+ * 纯 Kotlin 视频色彩空间 / HDR10 / HLG / Dolby Vision 识别器（区分 10-bit BT.709 SDR 动画与真 HDR）：
+ * - 三层权威来源融合：容器 `Format.colorInfo` + `MediaCodec` 解码器输出 `MediaFormat`（HEVC VUI）+ API 33+ `SurfaceTexture.getDataSpace()`；
+ * - 真 HDR（ST.2084 PQ / HLG / Dolby Vision）才标记 `isHdr = true`；
+ * - 10-bit BT.709 SDR（常见高码率 4K 动漫 WebRip）保持 `isHdr = false`，绝不误套 PQ 映射导致发暗发艳。
+ */
+object VideoColorDetector {
+
+    // Android android.hardware.DataSpace 权威位掩码与常量（纯 Kotlin 定义，JVM 单测可直接验证）
+    private const val DS_STANDARD_MASK = 63 shl 16
+    private const val DS_TRANSFER_MASK = 31 shl 22
+    private const val DS_RANGE_MASK = 7 shl 27
+
+    const val DS_STANDARD_BT709 = 1 shl 16
+    const val DS_STANDARD_BT2020 = 6 shl 16
+    const val DS_STANDARD_BT2020_CONSTANT_LUMINANCE = 7 shl 16
+
+    const val DS_TRANSFER_SRGB = 2 shl 22
+    const val DS_TRANSFER_SMPTE_170M = 3 shl 22
+    const val DS_TRANSFER_ST2084 = 7 shl 22
+    const val DS_TRANSFER_HLG = 8 shl 22
+
+    const val DS_RANGE_FULL = 1 shl 27
+    const val DS_RANGE_LIMITED = 2 shl 27
+
+    fun detect(
+        colorInfo: ColorInfo?,
+        sampleMimeType: String?,
+        codecs: String?
+    ): DetectedVideoColorInfo {
+        val mimeLower = sampleMimeType?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        val codecLower = codecs?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        val isDv = mimeLower == MimeTypes.VIDEO_DOLBY_VISION ||
+            codecLower.startsWith("dvhe") ||
+            codecLower.startsWith("dvh1") ||
+            codecLower.startsWith("dav1")
+
+        val rawTransfer = colorInfo?.colorTransfer ?: Format.NO_VALUE
+        val rawSpace = colorInfo?.colorSpace ?: Format.NO_VALUE
+        val rawRange = colorInfo?.colorRange ?: Format.NO_VALUE
+        val rawBitDepth = colorInfo?.lumaBitdepth?.takeIf { it > 0 } ?: 8
+
+        return buildSummary(
+            rawTransfer = rawTransfer,
+            rawSpace = rawSpace,
+            rawRange = rawRange,
+            rawBitDepth = rawBitDepth,
+            isDv = isDv
+        )
+    }
+
+    /**
+     * 解析 `MediaCodec.getOutputFormat()` 的 `KEY_COLOR_TRANSFER` / `KEY_COLOR_STANDARD` / `KEY_COLOR_RANGE`，
+     * 捕获容器头缺失但写在 HEVC/AV1/VP9 码流 VUI 内的真实 HDR10 / HLG 色彩信息。
+     */
+    fun fromMediaFormatValues(
+        colorTransfer: Int,
+        colorStandard: Int,
+        colorRange: Int,
+        bitDepthHint: Int = 8,
+        isDvHint: Boolean = false
+    ): DetectedVideoColorInfo? {
+        val mappedTransfer = when (colorTransfer) {
+            MediaFormat.COLOR_TRANSFER_ST2084 -> C.COLOR_TRANSFER_ST2084
+            MediaFormat.COLOR_TRANSFER_HLG -> C.COLOR_TRANSFER_HLG
+            MediaFormat.COLOR_TRANSFER_SDR_VIDEO -> C.COLOR_TRANSFER_SDR
+            else -> Format.NO_VALUE
+        }
+        val mappedSpace = when (colorStandard) {
+            MediaFormat.COLOR_STANDARD_BT2020 -> C.COLOR_SPACE_BT2020
+            MediaFormat.COLOR_STANDARD_BT709 -> C.COLOR_SPACE_BT709
+            MediaFormat.COLOR_STANDARD_BT601_PAL,
+            MediaFormat.COLOR_STANDARD_BT601_NTSC -> C.COLOR_SPACE_BT601
+            else -> Format.NO_VALUE
+        }
+        val mappedRange = when (colorRange) {
+            MediaFormat.COLOR_RANGE_FULL -> C.COLOR_RANGE_FULL
+            MediaFormat.COLOR_RANGE_LIMITED -> C.COLOR_RANGE_LIMITED
+            else -> Format.NO_VALUE
+        }
+        if (mappedTransfer == Format.NO_VALUE && mappedSpace == Format.NO_VALUE && !isDvHint) {
+            return null
+        }
+        val effectiveBitDepth = if (mappedTransfer == C.COLOR_TRANSFER_ST2084 || mappedTransfer == C.COLOR_TRANSFER_HLG) {
+            maxOf(bitDepthHint, 10)
+        } else {
+            bitDepthHint
+        }
+        return buildSummary(
+            rawTransfer = mappedTransfer,
+            rawSpace = mappedSpace,
+            rawRange = mappedRange,
+            rawBitDepth = effectiveBitDepth,
+            isDv = isDvHint
+        )
+    }
+
+    /**
+     * 解析 Android 13+ (API 33+) `SurfaceTexture.getDataSpace()` 返回的底层硬件 `HAL_DATASPACE`，
+     * 作为每一帧渲染时的最终权威 HDR/色域信号。
+     */
+    fun fromAndroidDataSpace(dataSpace: Int): DetectedVideoColorInfo? {
+        if (dataSpace == 0) return null
+        val standard = dataSpace and DS_STANDARD_MASK
+        val transfer = dataSpace and DS_TRANSFER_MASK
+        val range = dataSpace and DS_RANGE_MASK
+
+        val mappedTransfer = when (transfer) {
+            DS_TRANSFER_ST2084 -> C.COLOR_TRANSFER_ST2084
+            DS_TRANSFER_HLG -> C.COLOR_TRANSFER_HLG
+            DS_TRANSFER_SRGB, DS_TRANSFER_SMPTE_170M -> C.COLOR_TRANSFER_SDR
+            else -> Format.NO_VALUE
+        }
+        val mappedSpace = when (standard) {
+            DS_STANDARD_BT2020, DS_STANDARD_BT2020_CONSTANT_LUMINANCE -> C.COLOR_SPACE_BT2020
+            DS_STANDARD_BT709 -> C.COLOR_SPACE_BT709
+            else -> Format.NO_VALUE
+        }
+        val mappedRange = when (range) {
+            DS_RANGE_FULL -> C.COLOR_RANGE_FULL
+            DS_RANGE_LIMITED -> C.COLOR_RANGE_LIMITED
+            else -> Format.NO_VALUE
+        }
+        if (mappedTransfer == Format.NO_VALUE && mappedSpace == Format.NO_VALUE) {
+            return null
+        }
+        val bitDepth = if (mappedTransfer == C.COLOR_TRANSFER_ST2084 || mappedTransfer == C.COLOR_TRANSFER_HLG) 10 else 8
+        return buildSummary(
+            rawTransfer = mappedTransfer,
+            rawSpace = mappedSpace,
+            rawRange = mappedRange,
+            rawBitDepth = bitDepth,
+            isDv = false
+        )
+    }
+
+    fun isDolbyVisionHardwareDecoder(decoderName: String?): Boolean {
+        val lower = decoderName?.trim()?.lowercase(Locale.ROOT).orEmpty()
+        return lower.contains("dolby") && (lower.contains("hevc") || lower.contains("vision") || lower.contains("avc"))
+    }
+
+    fun withHardwareToneMapped(
+        base: DetectedVideoColorInfo,
+        isHardwareToneMapped: Boolean
+    ): DetectedVideoColorInfo {
+        if (base.isHardwareToneMapped == isHardwareToneMapped) return base
+        return buildSummary(
+            rawTransfer = base.colorTransfer,
+            rawSpace = base.colorSpace,
+            rawRange = base.colorRange,
+            rawBitDepth = base.bitDepth,
+            isDv = base.isDolbyVision || isHardwareToneMapped,
+            isHardwareToneMapped = isHardwareToneMapped
+        )
+    }
+
+    /**
+     * 融合多源色彩信号：
+     * - 任意来源确认 ST.2084 PQ / HLG / BT.2020 均优先生效；
+     * - 若已确认硬件杜比视界解码器（如 Quest 3 `c2.dolby.decoder.hevc`）完成了片内色调映射，
+     *   或杜比视界流的实际解码输出 / `SurfaceTexture.DataSpace` 显式上报 Rec.709 SDR，则锁定 `isHardwareToneMapped = true`，
+     *   避免下游重复执行 PQ + BT.2020→BT.709 导致局部过饱和。
+     */
+    fun merge(
+        base: DetectedVideoColorInfo,
+        incoming: DetectedVideoColorInfo?
+    ): DetectedVideoColorInfo {
+        if (incoming == null) return base
+        val isDv = base.isDolbyVision || incoming.isDolbyVision
+        val incomingReportsExplicitSdr709 = !incoming.isHdr &&
+            incoming.colorTransfer == C.COLOR_TRANSFER_SDR &&
+            incoming.colorSpace == C.COLOR_SPACE_BT709 &&
+            incoming.colorRange != Format.NO_VALUE
+        val hwToneMapped = base.isHardwareToneMapped ||
+            incoming.isHardwareToneMapped ||
+            (base.isDolbyVision && incomingReportsExplicitSdr709)
+        val transfer = when {
+            incoming.colorTransfer == C.COLOR_TRANSFER_ST2084 || incoming.colorTransfer == C.COLOR_TRANSFER_HLG ->
+                incoming.colorTransfer
+            base.colorTransfer == C.COLOR_TRANSFER_ST2084 || base.colorTransfer == C.COLOR_TRANSFER_HLG ->
+                base.colorTransfer
+            incoming.colorTransfer != Format.NO_VALUE -> incoming.colorTransfer
+            else -> base.colorTransfer
+        }
+        val space = when {
+            incoming.colorSpace == C.COLOR_SPACE_BT2020 -> C.COLOR_SPACE_BT2020
+            base.colorSpace == C.COLOR_SPACE_BT2020 -> C.COLOR_SPACE_BT2020
+            incoming.colorSpace != Format.NO_VALUE -> incoming.colorSpace
+            else -> base.colorSpace
+        }
+        val range = if (incoming.colorRange != Format.NO_VALUE) incoming.colorRange else base.colorRange
+        val bitDepth = maxOf(base.bitDepth, incoming.bitDepth)
+        return buildSummary(
+            rawTransfer = transfer,
+            rawSpace = space,
+            rawRange = range,
+            rawBitDepth = bitDepth,
+            isDv = isDv,
+            isHardwareToneMapped = hwToneMapped
+        )
+    }
+
+    private fun buildSummary(
+        rawTransfer: Int,
+        rawSpace: Int,
+        rawRange: Int,
+        rawBitDepth: Int,
+        isDv: Boolean,
+        isHardwareToneMapped: Boolean = false
+    ): DetectedVideoColorInfo {
+        val effectiveTransfer = when {
+            rawTransfer == C.COLOR_TRANSFER_ST2084 -> C.COLOR_TRANSFER_ST2084
+            rawTransfer == C.COLOR_TRANSFER_HLG -> C.COLOR_TRANSFER_HLG
+            isDv -> C.COLOR_TRANSFER_ST2084
+            rawTransfer == C.COLOR_TRANSFER_SDR || rawTransfer == C.COLOR_TRANSFER_SRGB -> rawTransfer
+            rawSpace == C.COLOR_SPACE_BT2020 && rawBitDepth >= 10 -> C.COLOR_TRANSFER_ST2084
+            else -> C.COLOR_TRANSFER_SDR
+        }
+        val effectiveSpace = when {
+            rawSpace != Format.NO_VALUE -> rawSpace
+            effectiveTransfer == C.COLOR_TRANSFER_ST2084 || effectiveTransfer == C.COLOR_TRANSFER_HLG || isDv ->
+                C.COLOR_SPACE_BT2020
+            else -> C.COLOR_SPACE_BT709
+        }
+        val isHdr = isDv ||
+            effectiveTransfer == C.COLOR_TRANSFER_ST2084 ||
+            effectiveTransfer == C.COLOR_TRANSFER_HLG
+
+        val badge = when {
+            isDv && isHardwareToneMapped -> "Dolby Vision · 硬件映射"
+            isDv -> "Dolby Vision"
+            effectiveTransfer == C.COLOR_TRANSFER_ST2084 -> "HDR10"
+            effectiveTransfer == C.COLOR_TRANSFER_HLG -> "HLG"
+            rawBitDepth >= 10 -> "10-bit SDR"
+            else -> ""
+        }
+
+        return DetectedVideoColorInfo(
+            colorTransfer = effectiveTransfer,
+            colorSpace = effectiveSpace,
+            colorRange = rawRange,
+            bitDepth = rawBitDepth,
+            isHdr = isHdr,
+            isDolbyVision = isDv,
+            isHardwareToneMapped = isHardwareToneMapped,
+            badge = badge
+        )
+    }
+}
 
 data class PlayerUiState(
     val isActive: Boolean = false,
@@ -179,6 +661,7 @@ data class PlayerUiState(
     val subtitleTracks: List<PlayerTrackItem> = emptyList(),
     val currentSubtitleText: String = "",
     val subtitleCues: List<StyledSubtitleCue> = emptyList(),
+    val hasActiveLibassTrack: Boolean = false,
     val volumePercent: Int = 100,
     val errorMessage: String? = null,
     val isRecoveringExpiredLink: Boolean = false,
@@ -188,7 +671,8 @@ data class PlayerUiState(
     val videoWidth: Int = 0,
     val videoHeight: Int = 0,
     val videoAspectRatio: Float = DEFAULT_VIDEO_ASPECT_RATIO,
-    val aspectOverride: VideoAspectOverride = VideoAspectOverride.AUTO
+    val aspectOverride: VideoAspectOverride = VideoAspectOverride.AUTO,
+    val videoColorInfo: DetectedVideoColorInfo = DetectedVideoColorInfo()
 )
 
 /**
@@ -205,7 +689,7 @@ class SpatialPlaybackEngine(
     private val logger: DiagnosticLogger
 ) {
 
-    private companion object {
+    internal companion object {
         const val TAG = "SpatialPlaybackEngine"
         const val POSITION_TICK_INTERVAL_MS = 500L
         const val SPEED_SAMPLE_INTERVAL_MS = 500L
@@ -224,19 +708,32 @@ class SpatialPlaybackEngine(
         const val ALLOCATOR_SEGMENT_BYTES = 128 * 1024
         const val PROGRESSIVE_LOAD_CHECK_INTERVAL_BYTES = 1 * 1024 * 1024
         const val MAX_CAUSE_DEPTH = 10
+        const val QUEST_AUDIO_KICK_INITIAL_DELAY_MS = 85L
+        const val QUEST_AUDIO_KICK_HOLD_MS = 35L
+
+        /**
+         * 原生 libass 渲染画布像素上限（严格封顶 1080p = 2,073,600 px）：
+         * 避免 2160p（4K）影片叠加重度 `\blur` 或全屏 OP/ED 特效时按 4K 分辨率光栅化导致掉帧与显存暴涨。
+         */
+        const val LIBASS_MAX_RENDER_PIXELS = 1920 * 1080
+        const val LIBASS_CACHE_SIZE_MB = 96
+        const val LIBASS_GLYPH_CACHE_MAX = 10_000
 
         val SUPPORTED_TEXT_SUBTITLE_MIMES = setOf(
             MimeTypes.APPLICATION_SUBRIP,
             MimeTypes.TEXT_VTT,
             MimeTypes.TEXT_SSA,
             MimeTypes.APPLICATION_TTML,
+            MimeTypes.APPLICATION_PGS,
+            "application/x-pgs",
             "text/x-ass",
             "application/x-ass",
             "text/ssa"
         )
 
+        // 外挂 .sub/.idx 为分离双文件结构，无法由单 URL SingleSampleMediaSource 挂载（内封 MKV VobSub 已原生支持）
         val BLOCKED_SUBTITLE_EXTENSIONS = setOf(
-            ".sup", ".sub", ".idx", ".pgs", ".vobsub"
+            ".sub", ".idx", ".vobsub"
         )
     }
 
@@ -244,11 +741,94 @@ class SpatialPlaybackEngine(
     private val expiredStreamRecovery = ExpiredStreamRecovery()
     private val audioManager: AudioManager? =
         context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
-    private val subtitleParserFactory = EnhancedSubtitleParserFactory()
+    val assHandler: AssHandler = AssHandler(
+        renderType = AssRenderType.OVERLAY_CANVAS,
+        config = AssHandlerConfig(
+            glyphSize = LIBASS_GLYPH_CACHE_MAX,
+            cacheSize = LIBASS_CACHE_SIZE_MB,
+            maxRenderPixels = LIBASS_MAX_RENDER_PIXELS
+        )
+    )
+    private val subtitleParserFactory = EnhancedSubtitleParserFactory(assHandler = assHandler)
 
-    private val renderersFactory = DefaultRenderersFactory(context)
+    private val renderersFactory = object : DefaultRenderersFactory(context) {
+        override fun buildVideoRenderers(
+            context: Context,
+            extensionRendererMode: Int,
+            mediaCodecSelector: MediaCodecSelector,
+            enableDecoderFallback: Boolean,
+            eventHandler: Handler,
+            eventListener: VideoRendererEventListener,
+            allowedVideoJoiningTimeMs: Long,
+            out: ArrayList<Renderer>
+        ) {
+            val builder = MediaCodecVideoRenderer.Builder(context)
+                .setCodecAdapterFactory(codecAdapterFactory)
+                .setMediaCodecSelector(mediaCodecSelector)
+                .setAllowedJoiningTimeMs(allowedVideoJoiningTimeMs)
+                .setEnableDecoderFallback(enableDecoderFallback)
+                .setEventHandler(eventHandler)
+                .setEventListener(eventListener)
+                .setMaxDroppedFramesToNotify(MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY)
+            out.add(
+                object : MediaCodecVideoRenderer(builder) {
+                    override fun onOutputFormatChanged(format: Format, outputMediaFormat: MediaFormat?) {
+                        super.onOutputFormatChanged(format, outputMediaFormat)
+                        val expectedGen = playbackGeneration.get()
+                        if (outputMediaFormat != null) {
+                            val transfer = if (outputMediaFormat.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
+                                outputMediaFormat.getInteger(MediaFormat.KEY_COLOR_TRANSFER)
+                            } else {
+                                Format.NO_VALUE
+                            }
+                            val standard = if (outputMediaFormat.containsKey(MediaFormat.KEY_COLOR_STANDARD)) {
+                                outputMediaFormat.getInteger(MediaFormat.KEY_COLOR_STANDARD)
+                            } else {
+                                Format.NO_VALUE
+                            }
+                            val range = if (outputMediaFormat.containsKey(MediaFormat.KEY_COLOR_RANGE)) {
+                                outputMediaFormat.getInteger(MediaFormat.KEY_COLOR_RANGE)
+                            } else {
+                                Format.NO_VALUE
+                            }
+                            val bitHint = format.colorInfo?.lumaBitdepth?.takeIf { it > 0 } ?: 8
+                            val isDvHint = format.sampleMimeType.equals(MimeTypes.VIDEO_DOLBY_VISION, ignoreCase = true)
+                            val detected = VideoColorDetector.fromMediaFormatValues(
+                                colorTransfer = transfer,
+                                colorStandard = standard,
+                                colorRange = range,
+                                bitDepthHint = bitHint,
+                                isDvHint = isDvHint
+                            )
+                            val effectiveDetected = if (detected != null && activeVideoDecoderIsDolbyHardware) {
+                                VideoColorDetector.withHardwareToneMapped(detected, true)
+                            } else {
+                                detected
+                            }
+                            logger.log(
+                                TAG,
+                                "Codec output format: decoder=${activeVideoDecoderName.ifBlank { "unknown" }}, " +
+                                    "mime=${format.sampleMimeType}, transfer=$transfer, standard=$standard, range=$range, " +
+                                    "hwToneMapped=${effectiveDetected?.isHardwareToneMapped ?: activeVideoDecoderIsDolbyHardware}"
+                            )
+                            if (effectiveDetected != null) {
+                                scope.launch {
+                                    mergeDetectedVideoColorInfo(
+                                        incoming = effectiveDetected,
+                                        source = "codecOutput",
+                                        expectedGeneration = expectedGen
+                                    )
+                                }
+                            }
+                        }
+                    }
+                }
+            )
+        }
+    }
         .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
         .setEnableDecoderFallback(true)
+        .withAssSupport(assHandler)
 
     private val loadControl: LoadControl = AdaptiveCinemaLoadControl(
         delegate = DefaultLoadControl.Builder()
@@ -266,12 +846,42 @@ class SpatialPlaybackEngine(
         baseRebufferMs = BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS.toLong()
     )
 
-    private val extractorsFactory = DefaultExtractorsFactory()
+    private val baseExtractorsFactory = DefaultExtractorsFactory()
         .setConstantBitrateSeekingEnabled(true)
         .setSubtitleParserFactory(subtitleParserFactory)
 
+    private fun replaceMatroskaWithAss(extractors: Array<Extractor>): Array<Extractor> {
+        for (index in extractors.indices) {
+            if (extractors[index] is MatroskaExtractor) {
+                extractors[index] = AssMatroskaExtractor(subtitleParserFactory, assHandler)
+            }
+        }
+        return extractors
+    }
+
+    // 保留所有默认解复用器顺序（含 URI/HTTP 响应头嗅探排序），将 MatroskaExtractor 替换为支持 MKV 内嵌字体与原生 libass 轨提取的 AssMatroskaExtractor
+    private val extractorsFactory = object : ExtractorsFactory {
+        override fun createExtractors(): Array<Extractor> =
+            replaceMatroskaWithAss(baseExtractorsFactory.createExtractors())
+
+        override fun createExtractors(
+            uri: Uri,
+            responseHeaders: Map<String, List<String>>
+        ): Array<Extractor> =
+            replaceMatroskaWithAss(baseExtractorsFactory.createExtractors(uri, responseHeaders))
+    }
+
+    // 显式声明影院立体声媒体音频属性并禁用 Android 14 系统虚拟空间化（SPATIALIZATION_BEHAVIOR_NEVER），
+    // 防止 Quest 3 Horizon OS 将刚起播的立体声/多声道 AudioTrack 误混成干瘪单声道
+    private val mediaAudioAttributes: AudioAttributes = AudioAttributes.Builder()
+        .setUsage(C.USAGE_MEDIA)
+        .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+        .setSpatializationBehavior(C.SPATIALIZATION_BEHAVIOR_NEVER)
+        .build()
+
     private val exoPlayer: ExoPlayer = ExoPlayer.Builder(context, renderersFactory)
         .setLoadControl(loadControl)
+        .setAudioAttributes(mediaAudioAttributes, true)
         .build()
 
     private val _state = MutableStateFlow(PlayerUiState(volumePercent = readSystemVolumePercent()))
@@ -316,6 +926,13 @@ class SpatialPlaybackEngine(
     private var positionTickerJob: Job? = null
     private var bufferingMonitorJob: Job? = null
     private var recoveryJob: Job? = null
+    private var audioRouteKickJob: Job? = null
+    private var hasTriggeredStereoKickForSession: Boolean = false
+    @Volatile
+    private var activeVideoDecoderName: String = ""
+    @Volatile
+    private var activeVideoDecoderIsDolbyHardware: Boolean = false
+    private var hasUsedLibassInSession: Boolean = false
     private var isReleased: Boolean = false
 
     private val playbackGeneration = AtomicLong(0L)
@@ -415,6 +1032,7 @@ class SpatialPlaybackEngine(
             val subtitles = mutableListOf<PlayerTrackItem>()
 
             var selectedVideoFormat: Format? = null
+            var activeLibassSelected = false
             tracks.groups.forEachIndexed { groupIndex, group ->
                 when (group.type) {
                     C.TRACK_TYPE_VIDEO -> {
@@ -440,7 +1058,12 @@ class SpatialPlaybackEngine(
                                     language = format.language.orEmpty(),
                                     groupIndex = groupIndex,
                                     trackIndex = trackIndex,
-                                    isSelected = group.isTrackSelected(trackIndex)
+                                    isSelected = group.isTrackSelected(trackIndex),
+                                    codecTag = TrackDisplayFormatter.formatAudioCodecTag(
+                                        format.sampleMimeType,
+                                        format.codecs
+                                    ),
+                                    channelTag = TrackDisplayFormatter.formatChannelTag(format.channelCount)
                                 )
                             )
                         }
@@ -450,6 +1073,10 @@ class SpatialPlaybackEngine(
                         for (trackIndex in 0 until group.length) {
                             if (!group.isTrackSupported(trackIndex)) continue
                             val format = group.getTrackFormat(trackIndex)
+                            val isSelected = group.isTrackSelected(trackIndex)
+                            if (isSelected && isAssSubtitleFormat(format)) {
+                                activeLibassSelected = true
+                            }
                             subtitles.add(
                                 PlayerTrackItem(
                                     id = trackId(C.TRACK_TYPE_TEXT, groupIndex, trackIndex),
@@ -457,7 +1084,12 @@ class SpatialPlaybackEngine(
                                     language = format.language.orEmpty(),
                                     groupIndex = groupIndex,
                                     trackIndex = trackIndex,
-                                    isSelected = group.isTrackSelected(trackIndex)
+                                    isSelected = isSelected,
+                                    codecTag = TrackDisplayFormatter.formatSubtitleCodecTag(
+                                        format.sampleMimeType,
+                                        format.codecs
+                                    ),
+                                    isExternal = format.id?.startsWith("ext_") == true
                                 )
                             )
                         }
@@ -465,29 +1097,53 @@ class SpatialPlaybackEngine(
                 }
             }
 
+            if (activeLibassSelected || assHandler.render != null || assHandler.track != null || assHandler.hasTracks()) {
+                hasUsedLibassInSession = true
+            }
+
             _state.update {
                 it.copy(
                     audioTracks = audio,
-                    subtitleTracks = subtitles
+                    subtitleTracks = subtitles,
+                    hasActiveLibassTrack = activeLibassSelected,
+                    currentSubtitleText = if (activeLibassSelected) "" else it.currentSubtitleText,
+                    subtitleCues = if (activeLibassSelected) emptyList() else it.subtitleCues
                 )
             }
 
             selectedVideoFormat?.let { videoFormat ->
+                updateDetectedVideoColorInfo(videoFormat, source = "tracks")
                 inspectVideoFormatForVrAutoDetection(videoFormat)
             }
         }
 
         override fun onCues(cueGroup: CueGroup) {
+            if (_state.value.hasActiveLibassTrack) {
+                if (_state.value.currentSubtitleText.isEmpty() && _state.value.subtitleCues.isEmpty()) {
+                    return
+                }
+                _state.update {
+                    it.copy(
+                        currentSubtitleText = "",
+                        subtitleCues = emptyList()
+                    )
+                }
+                return
+            }
             val styledCues = SubtitleCueMapper.fromMedia3Cues(cueGroup.cues)
             val combinedText = styledCues
                 .mapNotNull { cue -> cue.plainText.trim().takeIf { it.isNotEmpty() } }
                 .joinToString("\n")
 
             _state.update {
-                it.copy(
-                    currentSubtitleText = combinedText,
-                    subtitleCues = styledCues
-                )
+                if (it.currentSubtitleText == combinedText && it.subtitleCues == styledCues) {
+                    it
+                } else {
+                    it.copy(
+                        currentSubtitleText = combinedText,
+                        subtitleCues = styledCues
+                    )
+                }
             }
         }
 
@@ -587,10 +1243,118 @@ class SpatialPlaybackEngine(
         }
     }
 
+    private val analyticsListener = object : AnalyticsListener {
+        override fun onVideoDecoderInitialized(
+            eventTime: AnalyticsListener.EventTime,
+            decoderName: String,
+            initializedTimestampMs: Long,
+            initializationDurationMs: Long
+        ) {
+            val expectedGen = playbackGeneration.get()
+            activeVideoDecoderName = decoderName
+            val isDolbyHw = VideoColorDetector.isDolbyVisionHardwareDecoder(decoderName)
+            activeVideoDecoderIsDolbyHardware = isDolbyHw
+            logger.log(
+                TAG,
+                "Video decoder initialized: name=$decoderName, dolbyHwToneMap=$isDolbyHw"
+            )
+            if (isDolbyHw) {
+                scope.launch {
+                    if (!isReleased && playbackGeneration.get() == expectedGen && _state.value.isActive) {
+                        val updated = VideoColorDetector.withHardwareToneMapped(
+                            _state.value.videoColorInfo,
+                            isHardwareToneMapped = true
+                        )
+                        mergeDetectedVideoColorInfo(
+                            incoming = updated,
+                            source = "dolbyDecoder($decoderName)",
+                            expectedGeneration = expectedGen
+                        )
+                    }
+                }
+            }
+        }
+
+        override fun onVideoInputFormatChanged(
+            eventTime: AnalyticsListener.EventTime,
+            format: Format,
+            decoderReuseEvaluation: DecoderReuseEvaluation?
+        ) {
+            updateDetectedVideoColorInfo(format, source = "decoder")
+        }
+
+        override fun onAudioTrackInitialized(
+            eventTime: AnalyticsListener.EventTime,
+            audioTrackConfig: AudioSink.AudioTrackConfig
+        ) {
+            // Quest 3 Horizon OS 已知系统混音缺陷（4XVR 等播放器同类现象）：
+            // 仅在每次打开视频起播、首个 AudioTrack 就绪时执行一次音频路由刷新，
+            // 严禁在快进/快退/暂停恢复重建 AudioTrack 时重复触发，避免频繁弹出系统音量条。
+            if (!hasTriggeredStereoKickForSession) {
+                hasTriggeredStereoKickForSession = true
+                scheduleQuestStereoMixerKick(
+                    reason = "initialTrackInit(ch=${audioTrackConfig.channelConfig},sr=${audioTrackConfig.sampleRate})"
+                )
+            }
+        }
+    }
+
     init {
         exoPlayer.setSeekParameters(SeekParameters.CLOSEST_SYNC)
         exoPlayer.setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF)
         exoPlayer.addListener(playerListener)
+        exoPlayer.addAnalyticsListener(analyticsListener)
+        assHandler.init(exoPlayer)
+    }
+
+    private fun updateDetectedVideoColorInfo(format: Format, source: String) {
+        val detected = VideoColorDetector.detect(
+            colorInfo = format.colorInfo,
+            sampleMimeType = format.sampleMimeType,
+            codecs = format.codecs
+        )
+        // 若此前已从容器、解码器或 SurfaceTexture DataSpace 识别出真 HDR，不因缺省 ColorInfo 回调回退
+        if (_state.value.videoColorInfo.isHdr && !detected.isHdr && format.colorInfo == null) {
+            return
+        }
+        mergeDetectedVideoColorInfo(detected, source)
+    }
+
+    /**
+     * 供 `VideoAmbientSurfaceTee`（API 33+ `SurfaceTexture.getDataSpace()`）或硬件解码器输出回调上报真实帧级 HDR 元数据。
+     */
+    fun reportHardwareVideoColorInfo(
+        detected: DetectedVideoColorInfo,
+        source: String = "surfaceDataSpace",
+        expectedGeneration: Long = playbackGeneration.get()
+    ) {
+        if (isReleased) return
+        scope.launch {
+            if (!isReleased && playbackGeneration.get() == expectedGeneration && _state.value.isActive) {
+                mergeDetectedVideoColorInfo(detected, source, expectedGeneration)
+            }
+        }
+    }
+
+    private fun mergeDetectedVideoColorInfo(
+        incoming: DetectedVideoColorInfo,
+        source: String,
+        expectedGeneration: Long = playbackGeneration.get()
+    ) {
+        if (isReleased || playbackGeneration.get() != expectedGeneration || !_state.value.isActive) {
+            return
+        }
+        val previous = _state.value.videoColorInfo
+        val merged = VideoColorDetector.merge(previous, incoming)
+        if (merged != previous) {
+            _state.update { it.copy(videoColorInfo = merged) }
+            logger.log(
+                TAG,
+                "Video color ($source): badge=${merged.badge.ifBlank { "SDR" }}, " +
+                    "transfer=${merged.colorTransfer}, space=${merged.colorSpace}, " +
+                    "bitDepth=${merged.bitDepth}, isHdr=${merged.isHdr}, hwToneMapped=${merged.isHardwareToneMapped}"
+            )
+        }
     }
 
     fun attachSurface(surface: Surface?) {
@@ -632,6 +1396,11 @@ class SpatialPlaybackEngine(
         if (isReleased) return
         recoveryJob?.cancel()
         recoveryJob = null
+        audioRouteKickJob?.cancel()
+        audioRouteKickJob = null
+        hasTriggeredStereoKickForSession = false
+        activeVideoDecoderName = ""
+        activeVideoDecoderIsDolbyHardware = false
         stopBufferingMonitor()
         expiredStreamRecovery.reset()
 
@@ -703,6 +1472,9 @@ class SpatialPlaybackEngine(
             hasNotifiedPlaybackEnded = false
         }
         exoPlayer.seekTo(clamped)
+        if (_state.value.hasActiveLibassTrack) {
+            assHandler.videoTimeCallback?.invoke(clamped * 1_000L)
+        }
         _state.update { it.copy(positionMs = clamped, playbackEnded = false) }
     }
 
@@ -722,6 +1494,9 @@ class SpatialPlaybackEngine(
     fun setVolumePercent(percent: Int): Int {
         val clamped = percent.coerceIn(0, 100)
         if (isReleased) return clamped
+        audioRouteKickJob?.cancel()
+        audioRouteKickJob = null
+        hasTriggeredStereoKickForSession = true
         val maxSteps = runCatching {
             audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 0
         }.getOrDefault(0)
@@ -731,12 +1506,55 @@ class SpatialPlaybackEngine(
         )
         if (maxSteps > 0) {
             runCatching {
-                audioManager?.setStreamVolume(AudioManager.STREAM_MUSIC, mapping.systemStep, 0)
+                val currentStep = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC)
+                if (currentStep != mapping.systemStep) {
+                    audioManager?.setStreamVolume(AudioManager.STREAM_MUSIC, mapping.systemStep, 0)
+                }
             }
         }
         exoPlayer.volume = mapping.playerGain
         _state.update { it.copy(volumePercent = mapping.clampedPercent) }
         return mapping.clampedPercent
+    }
+
+    /**
+     * 静默执行一次「等响度补偿」的 1 档系统媒体流音量触发 + 回位（`flags = 0`，不弹系统音量条、无听感跳变）：
+     * 专治 Meta Quest 3 Horizon OS 起播 AudioTrack 初期落入异常单声道、必须手动动一下音量才恢复立体声的底层路由问题。
+     */
+    private fun scheduleQuestStereoMixerKick(reason: String) {
+        if (isReleased) return
+        val expectedGen = playbackGeneration.get()
+        audioRouteKickJob?.cancel()
+        audioRouteKickJob = scope.launch {
+            delay(QUEST_AUDIO_KICK_INITIAL_DELAY_MS)
+            if (isReleased || playbackGeneration.get() != expectedGen || !_state.value.isActive) return@launch
+            val currentPct = _state.value.volumePercent
+            if (currentPct <= 0) return@launch
+            val am = audioManager ?: return@launch
+            val maxSteps = runCatching { am.getStreamMaxVolume(AudioManager.STREAM_MUSIC) }.getOrDefault(0)
+            if (maxSteps <= 1) return@launch
+
+            val targetMapping = PlaybackVolumeMapper.mapPercentToSteps(currentPct, maxSteps)
+            val baseStep = targetMapping.systemStep.coerceIn(1, maxSteps)
+            val kickStep = if (baseStep < maxSteps) baseStep + 1 else (baseStep - 1).coerceAtLeast(1)
+            if (kickStep == baseStep) return@launch
+
+            // 按步进比反向微调 ExoPlayer 浮点增益，保证 35ms 刷新瞬间耳感响度恒定无跳变
+            val compensatedGain = (targetMapping.playerGain * (baseStep.toFloat() / kickStep.toFloat()))
+                .coerceIn(0.02f, 1.0f)
+
+            runCatching {
+                exoPlayer.volume = compensatedGain
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, kickStep, 0)
+            }
+            delay(QUEST_AUDIO_KICK_HOLD_MS)
+            if (isReleased || playbackGeneration.get() != expectedGen || !_state.value.isActive) return@launch
+            runCatching {
+                am.setStreamVolume(AudioManager.STREAM_MUSIC, targetMapping.systemStep, 0)
+                exoPlayer.volume = targetMapping.playerGain
+            }
+            logger.log(TAG, "Applied Quest stereo mixer route refresh ($reason, step=$baseStep->$kickStep->$baseStep)")
+        }
     }
 
     private fun readSystemVolumePercent(): Int {
@@ -754,7 +1572,23 @@ class SpatialPlaybackEngine(
         } else {
             readSystemVolumePercent()
         }
-        setVolumePercent(initialPct)
+        val maxSteps = runCatching {
+            audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 0
+        }.getOrDefault(0)
+        val mapping = PlaybackVolumeMapper.mapPercentToSteps(
+            volumePercent = initialPct,
+            maxSystemSteps = maxSteps
+        )
+        if (maxSteps > 0) {
+            runCatching {
+                val currentStep = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC)
+                if (currentStep != mapping.systemStep) {
+                    audioManager?.setStreamVolume(AudioManager.STREAM_MUSIC, mapping.systemStep, 0)
+                }
+            }
+        }
+        exoPlayer.volume = mapping.playerGain
+        _state.update { it.copy(volumePercent = mapping.clampedPercent) }
     }
 
     private fun restoreSystemVolumeAfterPlayback() {
@@ -765,7 +1599,10 @@ class SpatialPlaybackEngine(
         if (maxSteps > 0) {
             val roundedStep = PlaybackVolumeMapper.systemStepForRestore(finalPercent, maxSteps)
             runCatching {
-                audioManager?.setStreamVolume(AudioManager.STREAM_MUSIC, roundedStep, 0)
+                val currentStep = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC)
+                if (currentStep != roundedStep) {
+                    audioManager?.setStreamVolume(AudioManager.STREAM_MUSIC, roundedStep, 0)
+                }
             }
         }
         exoPlayer.volume = 1f
@@ -799,7 +1636,8 @@ class SpatialPlaybackEngine(
             _state.update {
                 it.copy(
                     currentSubtitleText = "",
-                    subtitleCues = emptyList()
+                    subtitleCues = emptyList(),
+                    hasActiveLibassTrack = false
                 )
             }
             logger.log(TAG, "Disabled subtitle track")
@@ -862,6 +1700,11 @@ class SpatialPlaybackEngine(
         playbackGeneration.incrementAndGet()
         recoveryJob?.cancel()
         recoveryJob = null
+        audioRouteKickJob?.cancel()
+        audioRouteKickJob = null
+        hasTriggeredStereoKickForSession = false
+        activeVideoDecoderName = ""
+        activeVideoDecoderIsDolbyHardware = false
         stopBufferingMonitor()
         stopPositionTicker()
         expiredStreamRecovery.reset()
@@ -882,11 +1725,34 @@ class SpatialPlaybackEngine(
         hasNotifiedPlaybackEnded = false
         resetRawVideoSizeState()
         restoreSystemVolumeAfterPlayback()
+        val prevAssRender = assHandler.render
+        val prevAssTrack = assHandler.track
+        val hadLibassActivity = hasUsedLibassInSession ||
+            prevAssRender != null ||
+            prevAssTrack != null ||
+            assHandler.hasTracks()
         surfaceNeedsRebind = true
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
+        releasePreviousLibassResources(prevAssRender, prevAssTrack, hadLibassActivity)
         _state.value = PlayerUiState(volumePercent = readSystemVolumePercent())
         logger.log(TAG, "Playback stopped")
+    }
+
+    private fun releasePreviousLibassResources(
+        prevRender: AssRender?,
+        prevTrack: AssTrack?,
+        hadLibassActivity: Boolean
+    ) {
+        if (!hadLibassActivity) return
+        hasUsedLibassInSession = false
+        // 仅在确认曾初始化并使用过 libass 时释放旧原生句柄与累积字体，避免从未使用时误触发 lazy 加载
+        if (prevRender != null && prevRender === assHandler.render) {
+            runCatching { assHandler.renderCallback?.invoke(null) }
+        }
+        runCatching { prevRender?.release() }
+        runCatching { prevTrack?.release() }
+        runCatching { assHandler.ass.clearFont() }
     }
 
     fun release() {
@@ -896,6 +1762,12 @@ class SpatialPlaybackEngine(
         playbackGeneration.incrementAndGet()
         recoveryJob?.cancel()
         recoveryJob = null
+        audioRouteKickJob?.cancel()
+        audioRouteKickJob = null
+        hasTriggeredStereoKickForSession = false
+        activeVideoDecoderName = ""
+        activeVideoDecoderIsDolbyHardware = false
+        hasUsedLibassInSession = false
         stopBufferingMonitor()
         stopPositionTicker()
         currentRefreshCallback = null
@@ -909,7 +1781,13 @@ class SpatialPlaybackEngine(
         latestTrackMetadataHints = emptyList()
         currentSurface = null
         exoPlayer.removeListener(playerListener)
+        exoPlayer.removeListener(assHandler)
+        exoPlayer.removeAnalyticsListener(analyticsListener)
         exoPlayer.release()
+        runCatching { assHandler.renderCallback?.invoke(null) }
+        assHandler.renderCallback = null
+        assHandler.videoTimeCallback = null
+        assHandler.release()
         scope.cancel()
         logger.log(TAG, "SpatialPlaybackEngine released")
     }
@@ -1063,6 +1941,7 @@ class SpatialPlaybackEngine(
                 subtitleTracks = if (isRecovery) current.subtitleTracks else emptyList(),
                 currentSubtitleText = "",
                 subtitleCues = emptyList(),
+                hasActiveLibassTrack = false,
                 errorMessage = null,
                 isRecoveringExpiredLink = isRecovery,
                 bufferingSpeedBytesPerSec = 0L,
@@ -1071,7 +1950,8 @@ class SpatialPlaybackEngine(
                 videoWidth = if (resetVideoAspectState) 0 else current.videoWidth,
                 videoHeight = if (resetVideoAspectState) 0 else current.videoHeight,
                 videoAspectRatio = if (resetVideoAspectState) DEFAULT_VIDEO_ASPECT_RATIO else current.videoAspectRatio,
-                aspectOverride = if (resetVideoAspectState) VideoAspectOverride.AUTO else current.aspectOverride
+                aspectOverride = if (resetVideoAspectState) VideoAspectOverride.AUTO else current.aspectOverride,
+                videoColorInfo = if (resetVideoAspectState) DetectedVideoColorInfo() else current.videoColorInfo
             )
         }
 
@@ -1081,7 +1961,15 @@ class SpatialPlaybackEngine(
             surfaceNeedsRebind = false
         }
 
+        val prevAssRender = assHandler.render
+        val prevAssTrack = assHandler.track
+        val hadLibassActivity = hasUsedLibassInSession ||
+            prevAssRender != null ||
+            prevAssTrack != null ||
+            assHandler.hasTracks()
+
         exoPlayer.setMediaSource(mediaSource)
+        releasePreviousLibassResources(prevAssRender, prevAssTrack, hadLibassActivity)
         if (spec.startPositionMs > 0L) {
             exoPlayer.seekTo(spec.startPositionMs)
         }
@@ -1532,8 +2420,10 @@ class SpatialPlaybackEngine(
         }
         val mimeType = inferSubtitleMimeType(sub.mimeType, subUrl) ?: return null
         val label = sub.title.ifBlank { sub.language.ifBlank { "外挂字幕" } }
+        // 统一加 ext_ 前缀，避免外挂字幕数字 ID（如 Emby "2"）与 MKV 内封字幕轨 ID 在 AssHandler 中冲突
+        val safeExternalId = "ext_${sub.id.replace(":", "_")}"
         return MediaItem.SubtitleConfiguration.Builder(Uri.parse(subUrl))
-            .setId(sub.id)
+            .setId(safeExternalId)
             .setLabel(label)
             .setLanguage(sub.language.ifBlank { null })
             .setMimeType(mimeType)
@@ -1546,6 +2436,9 @@ class SpatialPlaybackEngine(
         if (normalizedDeclared in setOf("text/x-ass", "application/x-ass", "text/ssa", MimeTypes.TEXT_SSA)) {
             return MimeTypes.TEXT_SSA
         }
+        if (normalizedDeclared in setOf(MimeTypes.APPLICATION_PGS, "application/x-pgs")) {
+            return MimeTypes.APPLICATION_PGS
+        }
         if (normalizedDeclared in SUPPORTED_TEXT_SUBTITLE_MIMES) {
             return normalizedDeclared
         }
@@ -1557,6 +2450,7 @@ class SpatialPlaybackEngine(
             pathWithoutQuery.endsWith(".vtt") -> MimeTypes.TEXT_VTT
             pathWithoutQuery.endsWith(".ass") || pathWithoutQuery.endsWith(".ssa") -> MimeTypes.TEXT_SSA
             pathWithoutQuery.endsWith(".ttml") || pathWithoutQuery.endsWith(".xml") -> MimeTypes.APPLICATION_TTML
+            pathWithoutQuery.endsWith(".sup") || pathWithoutQuery.endsWith(".pgs") -> MimeTypes.APPLICATION_PGS
             pathWithoutQuery.endsWith(".srt") -> MimeTypes.APPLICATION_SUBRIP
             else -> null
         }
@@ -1713,36 +2607,21 @@ class SpatialPlaybackEngine(
     private fun trackId(trackType: Int, groupIndex: Int, trackIndex: Int): String =
         "$trackType:$groupIndex:$trackIndex"
 
+    private fun isAssSubtitleFormat(format: Format): Boolean =
+        EnhancedSubtitleParserFactory.canUseNativeLibass(format)
+
     private fun buildTrackLabel(format: Format, trackType: Int, fallbackIndex: Int): String {
         val explicitLabel = format.label?.trim().orEmpty()
-        val lang = format.language?.trim()?.takeIf { it.isNotEmpty() && it != "und" }?.uppercase()
         if (explicitLabel.isNotEmpty()) {
-            return if (lang != null && !explicitLabel.contains(lang, ignoreCase = true)) {
-                "$explicitLabel ($lang)"
-            } else {
-                explicitLabel
-            }
+            return explicitLabel
+        }
+        val localizedLang = TrackDisplayFormatter.localizedLanguageName(format.language)
+        if (localizedLang != null) {
+            return localizedLang
         }
         return when (trackType) {
-            C.TRACK_TYPE_AUDIO -> {
-                val codec = format.sampleMimeType
-                    ?.substringAfter('/')
-                    ?.uppercase()
-                    ?.takeIf { it.isNotEmpty() }
-                val channels = when (format.channelCount) {
-                    1 -> "1.0"
-                    2 -> "2.0"
-                    6 -> "5.1"
-                    8 -> "7.1"
-                    in 3..16 -> "${format.channelCount}ch"
-                    else -> null
-                }
-                val details = listOfNotNull(codec, channels).joinToString(" ")
-                val base = lang ?: "音轨 #$fallbackIndex"
-                if (details.isNotEmpty()) "$base ($details)" else base
-            }
-
-            else -> lang ?: "字幕 #$fallbackIndex"
+            C.TRACK_TYPE_AUDIO -> "音轨 #$fallbackIndex"
+            else -> "字幕 #$fallbackIndex"
         }
     }
 }
@@ -1843,7 +2722,7 @@ internal class AdaptiveCinemaLoadControl(
         rapidRebufferStreak = 0
     }
 
-    private companion object {
+    internal companion object {
         const val STREAK_WINDOW_MS = 25_000L
         const val MID_ESCALATED_REBUFFER_MS = 6_000L
         const val MAX_ESCALATED_REBUFFER_MS = 9_000L

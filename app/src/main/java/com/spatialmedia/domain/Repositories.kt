@@ -49,10 +49,26 @@ interface MediaRepository {
     ): Result<PaginatedItems> = Result.success(PaginatedItems(emptyList(), 0))
     suspend fun getGlobalShuffleItems(limit: Int = 16): Result<List<MediaItem>> =
         Result.success(emptyList())
-    suspend fun getShuffleItems(libraryId: String, limit: Int = 50): Result<List<MediaItem>> =
+    suspend fun getGlobalPlayableShuffleItems(
+        mediaTypes: Set<MediaType>,
+        limit: Int = 50
+    ): Result<List<MediaItem>> = getGlobalShuffleItems(limit = limit)
+    suspend fun getShuffleItems(
+        libraryId: String,
+        limit: Int = 50,
+        folderId: String? = null
+    ): Result<List<MediaItem>> =
         getItems(libraryId = libraryId, startIndex = 0, limit = limit, sortBy = MediaSortBy.DATE_CREATED)
             .map { page -> page.items.filter { !it.isFolder && it.type != MediaType.FOLDER }.shuffled() }
     suspend fun getItemDetail(itemId: String): Result<MediaItem>
+    suspend fun getAdditionalParts(itemId: String): Result<List<MediaItem>> =
+        Result.success(emptyList())
+    suspend fun getItemCollections(itemId: String): Result<List<MediaItem>> =
+        Result.success(emptyList())
+    suspend fun getSimilarItems(itemId: String, limit: Int = 16): Result<List<MediaItem>> =
+        Result.success(emptyList())
+    suspend fun getCollectionItems(collectionId: String, limit: Int = 120): Result<List<MediaItem>> =
+        Result.success(emptyList())
     suspend fun getSeasons(seriesId: String): Result<List<Season>>
     suspend fun getEpisodes(seriesId: String, seasonId: String): Result<List<Episode>>
     suspend fun resolvePlayback(item: MediaItem, mediaSourceId: String? = null): Result<PlaybackSpec>
@@ -64,6 +80,11 @@ interface MediaRepository {
 interface AppConfigStore {
     fun loadConfig(): AppSecretsConfig
     fun saveConfig(config: AppSecretsConfig)
+    fun updateConfig(transform: (AppSecretsConfig) -> AppSecretsConfig): AppSecretsConfig {
+        val updated = transform(loadConfig())
+        saveConfig(updated)
+        return updated
+    }
     fun upsertServer(server: ServerConfig): AppSecretsConfig
     fun setActiveServer(serverId: String): AppSecretsConfig
     fun removeServer(serverId: String): AppSecretsConfig

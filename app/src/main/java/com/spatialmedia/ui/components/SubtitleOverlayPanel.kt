@@ -1,5 +1,6 @@
 package com.spatialmedia.ui.components
 
+import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -24,7 +25,9 @@ import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
+import androidx.compose.ui.graphics.FilterQuality
 import androidx.compose.ui.graphics.Shadow
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.layout.onSizeChanged
@@ -42,33 +45,38 @@ import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.viewinterop.AndroidView
 import com.spatialmedia.domain.VideoProjection
 import com.spatialmedia.player.PlayerUiState
+import com.spatialmedia.player.SpatialLibassSubtitleView
 import com.spatialmedia.player.StyledSubtitleCue
 import com.spatialmedia.player.StyledSubtitleSpan
 import com.spatialmedia.player.VideoAspectRatioCalculator
 import com.spatialmedia.ui.state.CinemaUiState
 import com.spatialmedia.ui.theme.SpatialPalette
+import io.github.peerless2012.ass.media.AssHandler
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
 
 /**
- * 独立悬浮透明全画幅空间字幕面板（完整支持 ASS / SSA / SRT / WebVTT / TTML）：
+ * 独立悬浮透明全画幅空间字幕面板（完整支持 ASS / SSA / SRT / WebVTT / TTML 文本字幕 + PGS / `.sup` / VobSub / DVB 位图字幕）：
  * - 通过 `Hittable(MeshCollision.NoCollision)` 保证绝不拦截手柄射线；
  * - 2D / 曲面影院模式下内嵌与当前影片精确等比的画幅容器（配合外层等比缩放），使 ASS 顶部/四角
- *   （`\an7`–`\an9`、`\an1`–`\an3`）与 `\pos(x,y)` 精准落位于银幕实际边界与角落，且字体 0% 拉伸；
+ *   （`\an7`–`\an9`、`\an1`–`\an3`）、`\pos(x,y)` 以及 PGS/VobSub/DVB 归一化位图坐标 1:1 精准贴合银幕；
  * - 内置高对比度暗色字救护策略：自动识别深灰/纯黑/极低透明字幕，避免在暗色画面或黑底上消失看不清。
  */
 @Composable
 fun SubtitleOverlayPanel(
     cinemaState: CinemaUiState,
     playerState: PlayerUiState,
+    assHandler: AssHandler? = null,
     modifier: Modifier = Modifier
 ) {
-    val activeCues = remember(playerState.isActive, playerState.subtitleCues, playerState.currentSubtitleText) {
+    val showLibass = playerState.isActive && playerState.hasActiveLibassTrack && assHandler != null
+    val activeCues = remember(playerState.isActive, showLibass, playerState.subtitleCues, playerState.currentSubtitleText) {
         when {
-            !playerState.isActive -> emptyList()
+            !playerState.isActive || showLibass -> emptyList()
             playerState.subtitleCues.isNotEmpty() -> playerState.subtitleCues
             playerState.currentSubtitleText.isNotBlank() -> listOf(
                 StyledSubtitleCue(
@@ -94,9 +102,9 @@ fun SubtitleOverlayPanel(
             .background(Color.Transparent),
         contentAlignment = Alignment.Center
     ) {
-        if (activeCues.isEmpty()) return@BoxWithConstraints
+        if (!showLibass && activeCues.isEmpty()) return@BoxWithConstraints
 
-        // 2D/曲面影院模式：严格按影片真实画幅比例精确居中计算帧框，使顶部/边角/精确坐标 ASS 字幕 1:1 贴合银幕边缘且零字形拉伸
+        // 2D/曲面影院模式：严格按影片真实画幅比例精确居中计算帧框，使 libass / 位图 / 文本字幕 1:1 贴合银幕边缘且零拉伸
         val outerAr = if (maxHeight > 0.dp) maxWidth / maxHeight else safeVideoAspect
         val frameWidth = if (!isScreenMatched2D || safeVideoAspect >= outerAr) {
             maxWidth
@@ -109,120 +117,190 @@ fun SubtitleOverlayPanel(
             maxWidth / safeVideoAspect
         }
 
-        BoxWithConstraints(
+        val bitmapCues = remember(activeCues) {
+            activeCues.filter { it.isBitmap }.sortedBy { it.layer }
+        }
+        val textCues = remember(activeCues) {
+            activeCues.filterNot { it.isBitmap }
+        }
+
+        Box(
             modifier = Modifier
                 .size(width = frameWidth, height = frameHeight)
                 .background(Color.Transparent)
-                .padding(horizontal = 22.dp, vertical = 14.dp)
         ) {
-            val bgAlpha = cinemaState.subtitleBgAlpha.coerceIn(0f, 0.95f)
-            val baseFontSp = cinemaState.subtitleFontSizeSp
-            val innerMaxWidth = maxWidth
-            val density = LocalDensity.current
-            val maxWidthPx = with(density) { innerMaxWidth.toPx() }
-            val maxHeightPx = with(density) { maxHeight.toPx() }
-
-            // 2D 银幕对齐模式下，用户设置的「字幕高度偏移」仅温和调节底部标准对白（\an1..\an3）的底边距，
-            // 绝不把顶部/四角注释与 \pos(x,y) 拖离银幕边缘！
-            val bottomDialogueExtraPaddingDp = if (isScreenMatched2D) {
-                val norm = ((cinemaState.subtitleVerticalOffsetDeg - CinemaUiState.MIN_SUBTITLE_PITCH_OFFSET_DEG) /
-                    (CinemaUiState.MAX_SUBTITLE_PITCH_OFFSET_DEG - CinemaUiState.MIN_SUBTITLE_PITCH_OFFSET_DEG))
-                    .coerceIn(0f, 1f)
-                // 默认 -7.5° -> norm ≈ 0.425 -> 约占画高 5% 底部留白；上调最高可抬升至约 22%
-                val frac = (norm * 0.22f - 0.04f).coerceIn(0f, 0.24f)
-                maxHeight * frac
-            } else {
-                0.dp
-            }
-
-            val positionedCues = remember(activeCues) {
-                activeCues
-                    .filter { it.posXFraction != null && it.posYFraction != null }
-                    .sortedBy { it.layer }
-            }
-            val zonedCues = remember(activeCues) {
-                activeCues.filter { it.posXFraction == null || it.posYFraction == null }
-            }
-            val byAlignment = remember(zonedCues) {
-                zonedCues.groupBy { it.alignment.coerceIn(1, 9) }
-            }
-            val positionedBgAlpha = (bgAlpha * 0.55f).coerceIn(0f, 0.7f)
-            val explicitBoxColors = remember(activeCues) {
-                activeCues.mapNotNull { it.boxBackgroundArgb }.distinct()
-            }
-
-            // =========================================================================
-            // 三层同层融合绘制管线（彻底解决 ASS 逐字/逐区特效字幕背景相互重叠并遮盖旧字的问题）：
-            // Layer 1（最底层）：全部背景胶囊按同透明组在 CompositingStrategy.Offscreen 离屏层内
-            //   以 100% 不透明实色融合后再整体按目标 alpha 贴合——相邻/重叠逐字区域自动融合成一整片
-            //   均匀半透底衬，零重影暗缝，且严格位于所有文字下方，绝不遮盖任何旧字！
-            // Layer 2（中间层）：统一绘制全部字幕高对比度外描边，相邻字描边不再切咬前字字心。
-            // Layer 3（最顶层）：统一绘制全部真彩色主字形与柔和阴影，所有文字永远清晰无遮挡。
-            // =========================================================================
-
-            // Layer 1A：9 宫格标准区域默认半透底衬（统一离屏融合）
-            if (bgAlpha > 0.01f && byAlignment.isNotEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer {
-                            alpha = bgAlpha
-                            compositingStrategy = CompositingStrategy.Offscreen
-                        }
-                ) {
-                    ZonedSubtitleLayer(
-                        byAlignment = byAlignment,
-                        maxWidth = innerMaxWidth,
-                        bottomDialogueExtraPaddingDp = bottomDialogueExtraPaddingDp,
-                        baseFontSp = baseFontSp,
-                        renderPass = SubtitleRenderPass.BACKGROUND_DEFAULT,
-                        targetExplicitBoxArgb = null
-                    )
+            // 原生 libass 实时特效渲染层（1080p 画布封顶 + 后台线程渲染 + MKV 内嵌字体 + 完整 \p1/\blur/\move/\t/多层叠绘）
+            if (showLibass) {
+                val activeHandler = assHandler!!
+                val libassFontScale = (cinemaState.subtitleFontSizeSp / CinemaUiState.DEFAULT_SUBTITLE_FONT_SP)
+                    .coerceIn(0.65f, 1.75f)
+                val selectedSubtitleTrackId = remember(playerState.subtitleTracks) {
+                    playerState.subtitleTracks.firstOrNull { it.isSelected }?.id
                 }
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { ctx ->
+                        SpatialLibassSubtitleView(ctx, activeHandler).apply {
+                            setFontScale(libassFontScale)
+                            onSelectedTrackChanged(selectedSubtitleTrackId)
+                        }
+                    },
+                    update = { view ->
+                        view.setFontScale(libassFontScale)
+                        view.onSelectedTrackChanged(selectedSubtitleTrackId)
+                    }
+                )
             }
 
-            // Layer 1B：精确 \pos(x,y) 定位/逐字字幕默认底衬（全部逐字区域在单张离屏层内 100% 实色合并后再统一半透，零叠黑、零挡字！）
-            if (positionedBgAlpha > 0.01f && positionedCues.isNotEmpty()) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .graphicsLayer {
-                            alpha = positionedBgAlpha
-                            compositingStrategy = CompositingStrategy.Offscreen
-                        }
-                ) {
-                    PositionedSubtitleLayer(
-                        positionedCues = positionedCues,
-                        maxWidth = innerMaxWidth,
-                        maxWidthPx = maxWidthPx,
-                        maxHeightPx = maxHeightPx,
-                        baseFontSp = baseFontSp,
-                        renderPass = SubtitleRenderPass.BACKGROUND_DEFAULT,
-                        targetExplicitBoxArgb = null
-                    )
-                }
+            // 位图字幕（PGS / .sup / VobSub / DVB）：直接绘制在精确 1:1 影片画幅帧框上（无文本内边距偏移）
+            if (bitmapCues.isNotEmpty()) {
+                BitmapSubtitleLayer(
+                    bitmapCues = bitmapCues,
+                    isScreenMatched2D = isScreenMatched2D,
+                    subtitleVerticalOffsetDeg = cinemaState.subtitleVerticalOffsetDeg
+                )
             }
 
-            // Layer 1C：ASS 显式 BorderStyle=3 底盒（按同色组离屏融合，同样严格置于所有文字下方）
-            for (explicitArgb in explicitBoxColors) {
-                val boxAlpha = ((explicitArgb ushr 24) and 0xFF) / 255f
-                if (boxAlpha <= 0.01f) continue
-                Box(
+            if (textCues.isNotEmpty()) {
+                BoxWithConstraints(
                     modifier = Modifier
                         .fillMaxSize()
-                        .graphicsLayer {
-                            alpha = boxAlpha
-                            compositingStrategy = CompositingStrategy.Offscreen
-                        }
+                        .background(Color.Transparent)
+                        .padding(horizontal = 22.dp, vertical = 14.dp)
                 ) {
+                    val bgAlpha = cinemaState.subtitleBgAlpha.coerceIn(0f, 0.95f)
+                    val baseFontSp = cinemaState.subtitleFontSizeSp
+                    val innerMaxWidth = maxWidth
+                    val density = LocalDensity.current
+                    val maxWidthPx = with(density) { innerMaxWidth.toPx() }
+                    val maxHeightPx = with(density) { maxHeight.toPx() }
+
+                    // 2D 银幕对齐模式下，用户设置的「字幕高度偏移」仅温和调节底部标准对白（\an1..\an3）的底边距，
+                    // 绝不把顶部/四角注释与 \pos(x,y) 拖离银幕边缘！
+                    val bottomDialogueExtraPaddingDp = if (isScreenMatched2D) {
+                        val norm = ((cinemaState.subtitleVerticalOffsetDeg - CinemaUiState.MIN_SUBTITLE_PITCH_OFFSET_DEG) /
+                            (CinemaUiState.MAX_SUBTITLE_PITCH_OFFSET_DEG - CinemaUiState.MIN_SUBTITLE_PITCH_OFFSET_DEG))
+                            .coerceIn(0f, 1f)
+                        // 默认 -7.5° -> norm ≈ 0.425 -> 约占画高 5% 底部留白；上调最高可抬升至约 22%
+                        val frac = (norm * 0.22f - 0.04f).coerceIn(0f, 0.24f)
+                        maxHeight * frac
+                    } else {
+                        0.dp
+                    }
+
+                    val positionedCues = remember(textCues) {
+                        textCues
+                            .filter { it.posXFraction != null && it.posYFraction != null }
+                            .sortedBy { it.layer }
+                    }
+                    val zonedCues = remember(textCues) {
+                        textCues.filter { it.posXFraction == null || it.posYFraction == null }
+                    }
+                    val byAlignment = remember(zonedCues) {
+                        zonedCues.groupBy { it.alignment.coerceIn(1, 9) }
+                    }
+                    val positionedBgAlpha = (bgAlpha * 0.55f).coerceIn(0f, 0.7f)
+                    val explicitBoxColors = remember(textCues) {
+                        textCues.mapNotNull { it.boxBackgroundArgb }.distinct()
+                    }
+
+                    // =========================================================================
+                    // 三层同层融合绘制管线（彻底解决 ASS 逐字/逐区特效字幕背景相互重叠并遮盖旧字的问题）：
+                    // Layer 1（最底层）：全部背景胶囊按同透明组在 CompositingStrategy.Offscreen 离屏层内
+                    //   以 100% 不透明实色融合后再整体按目标 alpha 贴合——相邻/重叠逐字区域自动融合成一整片
+                    //   均匀半透底衬，零重影暗缝，且严格位于所有文字下方，绝不遮盖任何旧字！
+                    // Layer 2（中间层）：统一绘制全部字幕高对比度外描边，相邻字描边不再切咬前字字心。
+                    // Layer 3（最顶层）：统一绘制全部真彩色主字形与柔和阴影，所有文字永远清晰无遮挡。
+                    // =========================================================================
+
+                    // Layer 1A：9 宫格标准区域默认半透底衬（统一离屏融合）
+                    if (bgAlpha > 0.01f && byAlignment.isNotEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer {
+                                    alpha = bgAlpha
+                                    compositingStrategy = CompositingStrategy.Offscreen
+                                }
+                        ) {
+                            ZonedSubtitleLayer(
+                                byAlignment = byAlignment,
+                                maxWidth = innerMaxWidth,
+                                bottomDialogueExtraPaddingDp = bottomDialogueExtraPaddingDp,
+                                baseFontSp = baseFontSp,
+                                renderPass = SubtitleRenderPass.BACKGROUND_DEFAULT,
+                                targetExplicitBoxArgb = null
+                            )
+                        }
+                    }
+
+                    // Layer 1B：精确 \pos(x,y) 定位/逐字字幕默认底衬（全部逐字区域在单张离屏层内 100% 实色合并后再统一半透，零叠黑、零挡字！）
+                    if (positionedBgAlpha > 0.01f && positionedCues.isNotEmpty()) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer {
+                                    alpha = positionedBgAlpha
+                                    compositingStrategy = CompositingStrategy.Offscreen
+                                }
+                        ) {
+                            PositionedSubtitleLayer(
+                                positionedCues = positionedCues,
+                                maxWidth = innerMaxWidth,
+                                maxWidthPx = maxWidthPx,
+                                maxHeightPx = maxHeightPx,
+                                baseFontSp = baseFontSp,
+                                renderPass = SubtitleRenderPass.BACKGROUND_DEFAULT,
+                                targetExplicitBoxArgb = null
+                            )
+                        }
+                    }
+
+                    // Layer 1C：ASS 显式 BorderStyle=3 底盒（按同色组离屏融合，同样严格置于所有文字下方）
+                    for (explicitArgb in explicitBoxColors) {
+                        val boxAlpha = ((explicitArgb ushr 24) and 0xFF) / 255f
+                        if (boxAlpha <= 0.01f) continue
+                        Box(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .graphicsLayer {
+                                    alpha = boxAlpha
+                                    compositingStrategy = CompositingStrategy.Offscreen
+                                }
+                        ) {
+                            if (byAlignment.isNotEmpty()) {
+                                ZonedSubtitleLayer(
+                                    byAlignment = byAlignment,
+                                    maxWidth = innerMaxWidth,
+                                    bottomDialogueExtraPaddingDp = bottomDialogueExtraPaddingDp,
+                                    baseFontSp = baseFontSp,
+                                    renderPass = SubtitleRenderPass.BACKGROUND_EXPLICIT,
+                                    targetExplicitBoxArgb = explicitArgb
+                                )
+                            }
+                            if (positionedCues.isNotEmpty()) {
+                                PositionedSubtitleLayer(
+                                    positionedCues = positionedCues,
+                                    maxWidth = innerMaxWidth,
+                                    maxWidthPx = maxWidthPx,
+                                    maxHeightPx = maxHeightPx,
+                                    baseFontSp = baseFontSp,
+                                    renderPass = SubtitleRenderPass.BACKGROUND_EXPLICIT,
+                                    targetExplicitBoxArgb = explicitArgb
+                                )
+                            }
+                        }
+                    }
+
+                    // Layer 2：统一绘制全部字幕的外描边层（严格高于全部背景层，且不遮挡其他字的主字形）
                     if (byAlignment.isNotEmpty()) {
                         ZonedSubtitleLayer(
                             byAlignment = byAlignment,
                             maxWidth = innerMaxWidth,
                             bottomDialogueExtraPaddingDp = bottomDialogueExtraPaddingDp,
                             baseFontSp = baseFontSp,
-                            renderPass = SubtitleRenderPass.BACKGROUND_EXPLICIT,
-                            targetExplicitBoxArgb = explicitArgb
+                            renderPass = SubtitleRenderPass.TEXT_STROKE,
+                            targetExplicitBoxArgb = null
                         )
                     }
                     if (positionedCues.isNotEmpty()) {
@@ -232,58 +310,104 @@ fun SubtitleOverlayPanel(
                             maxWidthPx = maxWidthPx,
                             maxHeightPx = maxHeightPx,
                             baseFontSp = baseFontSp,
-                            renderPass = SubtitleRenderPass.BACKGROUND_EXPLICIT,
-                            targetExplicitBoxArgb = explicitArgb
+                            renderPass = SubtitleRenderPass.TEXT_STROKE,
+                            targetExplicitBoxArgb = null
+                        )
+                    }
+
+                    // Layer 3：最顶层统一绘制全部字幕主字形（确保逐字动画、卡拉 OK 与多行对白全部清晰可读）
+                    if (byAlignment.isNotEmpty()) {
+                        ZonedSubtitleLayer(
+                            byAlignment = byAlignment,
+                            maxWidth = innerMaxWidth,
+                            bottomDialogueExtraPaddingDp = bottomDialogueExtraPaddingDp,
+                            baseFontSp = baseFontSp,
+                            renderPass = SubtitleRenderPass.TEXT_FILL,
+                            targetExplicitBoxArgb = null
+                        )
+                    }
+                    if (positionedCues.isNotEmpty()) {
+                        PositionedSubtitleLayer(
+                            positionedCues = positionedCues,
+                            maxWidth = innerMaxWidth,
+                            maxWidthPx = maxWidthPx,
+                            maxHeightPx = maxHeightPx,
+                            baseFontSp = baseFontSp,
+                            renderPass = SubtitleRenderPass.TEXT_FILL,
+                            targetExplicitBoxArgb = null
                         )
                     }
                 }
             }
+        }
+    }
+}
 
-            // Layer 2：统一绘制全部字幕的外描边层（严格高于全部背景层，且不遮挡其他字的主字形）
-            if (byAlignment.isNotEmpty()) {
-                ZonedSubtitleLayer(
-                    byAlignment = byAlignment,
-                    maxWidth = innerMaxWidth,
-                    bottomDialogueExtraPaddingDp = bottomDialogueExtraPaddingDp,
-                    baseFontSp = baseFontSp,
-                    renderPass = SubtitleRenderPass.TEXT_STROKE,
-                    targetExplicitBoxArgb = null
-                )
-            }
-            if (positionedCues.isNotEmpty()) {
-                PositionedSubtitleLayer(
-                    positionedCues = positionedCues,
-                    maxWidth = innerMaxWidth,
-                    maxWidthPx = maxWidthPx,
-                    maxHeightPx = maxHeightPx,
-                    baseFontSp = baseFontSp,
-                    renderPass = SubtitleRenderPass.TEXT_STROKE,
-                    targetExplicitBoxArgb = null
-                )
+/**
+ * 位图字幕高精度渲染层（PGS / `.sup` / VobSub / DVB）：
+ * - 按原视频画幅 1:1 映射归一化矩形，采用 `FilterQuality.High` 高质量缩放插值防锯齿；
+ * - 默认高度偏移（`-7.5°`）下严格保持蓝光/DVD 原始坐标；若用户主动调节了「字幕高度偏移」，
+ *   仅对底部区域位图字幕施加温和上下微调，绝不移动顶部注释或特效标牌。
+ */
+@Composable
+private fun BitmapSubtitleLayer(
+    bitmapCues: List<StyledSubtitleCue>,
+    isScreenMatched2D: Boolean,
+    subtitleVerticalOffsetDeg: Float
+) {
+    val prepared = remember(bitmapCues) {
+        bitmapCues.mapNotNull { cue ->
+            val data = cue.bitmapCue ?: return@mapNotNull null
+            val bmp = data.bitmap
+            if (bmp.isRecycled || bmp.width <= 0 || bmp.height <= 0) return@mapNotNull null
+            data to bmp.asImageBitmap()
+        }
+    }
+    if (prepared.isEmpty()) return
+
+    val relativePitchDelta = if (isScreenMatched2D) {
+        (subtitleVerticalOffsetDeg - CinemaUiState.DEFAULT_SUBTITLE_PITCH_OFFSET_DEG)
+            .coerceIn(-12f, 12f)
+    } else {
+        0f
+    }
+
+    Canvas(modifier = Modifier.fillMaxSize()) {
+        val canvasW = size.width
+        val canvasH = size.height
+        if (canvasW <= 1f || canvasH <= 1f) return@Canvas
+
+        for ((data, imageBitmap) in prepared) {
+            val bmpW = imageBitmap.width.coerceAtLeast(1)
+            val bmpH = imageBitmap.height.coerceAtLeast(1)
+            val dstW = (data.widthFraction * canvasW).roundToInt().coerceIn(1, canvasW.roundToInt())
+            val dstH = if (data.heightFraction != null) {
+                (data.heightFraction * canvasH).roundToInt().coerceIn(1, canvasH.roundToInt())
+            } else {
+                (dstW.toFloat() * (bmpH.toFloat() / bmpW.toFloat()))
+                    .roundToInt()
+                    .coerceIn(1, canvasH.roundToInt())
             }
 
-            // Layer 3：最顶层统一绘制全部字幕主字形（确保逐字动画、卡拉 OK 与多行对白全部清晰可读）
-            if (byAlignment.isNotEmpty()) {
-                ZonedSubtitleLayer(
-                    byAlignment = byAlignment,
-                    maxWidth = innerMaxWidth,
-                    bottomDialogueExtraPaddingDp = bottomDialogueExtraPaddingDp,
-                    baseFontSp = baseFontSp,
-                    renderPass = SubtitleRenderPass.TEXT_FILL,
-                    targetExplicitBoxArgb = null
-                )
+            val maxX = (canvasW.roundToInt() - dstW).coerceAtLeast(0)
+            val maxY = (canvasH.roundToInt() - dstH).coerceAtLeast(0)
+            val dstX = (data.leftFraction * canvasW).roundToInt().coerceIn(0, maxX)
+
+            val estBottomFrac = data.topFraction + (dstH.toFloat() / canvasH)
+            val verticalNudgePx = if (isScreenMatched2D && estBottomFrac >= 0.62f) {
+                // 倾角上调（正差值）→ 字幕向上抬升（负 Y 偏移）；默认倾角差值为 0 保持原生蓝光位置
+                (-relativePitchDelta * 0.008f * canvasH).roundToInt()
+            } else {
+                0
             }
-            if (positionedCues.isNotEmpty()) {
-                PositionedSubtitleLayer(
-                    positionedCues = positionedCues,
-                    maxWidth = innerMaxWidth,
-                    maxWidthPx = maxWidthPx,
-                    maxHeightPx = maxHeightPx,
-                    baseFontSp = baseFontSp,
-                    renderPass = SubtitleRenderPass.TEXT_FILL,
-                    targetExplicitBoxArgb = null
-                )
-            }
+            val dstY = ((data.topFraction * canvasH).roundToInt() + verticalNudgePx).coerceIn(0, maxY)
+
+            drawImage(
+                image = imageBitmap,
+                dstOffset = IntOffset(dstX, dstY),
+                dstSize = IntSize(dstW, dstH),
+                filterQuality = FilterQuality.High
+            )
         }
     }
 }

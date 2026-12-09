@@ -166,6 +166,14 @@ android {
     }
 }
 
+configurations.configureEach {
+    resolutionStrategy.eachDependency {
+        if (requested.group == "androidx.media3") {
+            useVersion(libs.versions.media3.get())
+        }
+    }
+}
+
 tasks.register("verifyPublicBuildClean") {
     group = "verification"
     description = "Verify that a public release build does not inject any personal secrets."
@@ -205,6 +213,8 @@ dependencies {
     implementation(libs.media3.datasource.okhttp)
     implementation(libs.media3.common)
     implementation(libs.jellyfin.media3.ffmpeg)
+    implementation(libs.libass.media)
+    implementation(libs.libass.kt)
 
     implementation(libs.okhttp)
     implementation(libs.coil.compose)

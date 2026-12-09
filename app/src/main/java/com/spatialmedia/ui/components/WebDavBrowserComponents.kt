@@ -11,14 +11,18 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.aspectRatio
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.lazy.LazyColumn
+import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.grid.GridCells
+import androidx.compose.foundation.lazy.grid.LazyGridState
 import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items as gridItems
 import androidx.compose.foundation.lazy.items
@@ -48,7 +52,11 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.derivedStateOf
+import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberCoroutineScope
+import kotlinx.coroutines.launch
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
@@ -89,6 +97,7 @@ internal fun WebDavDirectoryBrowserView(
     state: CinemaUiState,
     onNavigateDir: (path: String, forceRefresh: Boolean) -> Unit,
     onNavigateUp: () -> Unit,
+    onCloseBrowser: () -> Unit = {},
     onToggleFavoriteDir: (dirPath: String) -> Unit,
     onTogglePinnedDir: (dirPath: String) -> Unit = {},
     onSelectBrowseLayout: (WebDavBrowseLayout) -> Unit = {},
@@ -119,28 +128,37 @@ internal fun WebDavDirectoryBrowserView(
     val pathSegments = remember(currentPath) {
         if (currentPath == "/") emptyList() else currentPath.trim('/').split('/')
     }
+    val gridState = remember(currentPath) { LazyGridState() }
+    val listState = remember(currentPath) { LazyListState() }
+    val coroutineScope = rememberCoroutineScope()
+    val showScrollToTop by remember(gridState, listState, state.webDavBrowseLayout) {
+        derivedStateOf {
+            if (state.webDavBrowseLayout == WebDavBrowseLayout.GRID) {
+                gridState.firstVisibleItemIndex > 0 || gridState.firstVisibleItemScrollOffset > 260
+            } else {
+                listState.firstVisibleItemIndex > 0 || listState.firstVisibleItemScrollOffset > 260
+            }
+        }
+    }
 
+    val canGoBack = currentPath != "/" || state.libraries.isNotEmpty()
+
+    Box(modifier = Modifier.fillMaxSize()) {
     Column(
         modifier = Modifier
             .fillMaxSize()
-            .padding(horizontal = 36.dp, vertical = 24.dp),
+            .padding(horizontal = 36.dp, vertical = 22.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // 极简顶栏：上一级 + 标题与收藏数 + 刷新（彻底去除多余「前往海报墙」按钮）
+        // 顶栏（左侧固定预留给统一左上角返回按钮，标题位置永不跳动）
         Row(
-            modifier = Modifier.fillMaxWidth(),
+            modifier = Modifier
+                .fillMaxWidth()
+                .height(54.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            if (currentPath != "/") {
-                SpatialSecondaryGlassButton(
-                    text = "上一级",
-                    icon = Icons.AutoMirrored.Rounded.ArrowBack,
-                    height = 44.dp,
-                    horizontalPadding = 14.dp,
-                    onClick = onNavigateUp
-                )
-            }
+            Spacer(modifier = Modifier.width(FIXED_BACK_RESERVED_WIDTH))
 
             Row(
                 modifier = Modifier.weight(1f),
@@ -566,6 +584,7 @@ internal fun WebDavDirectoryBrowserView(
 
                 state.webDavBrowseLayout == WebDavBrowseLayout.GRID -> {
                     LazyVerticalGrid(
+                        state = gridState,
                         columns = GridCells.Fixed(6),
                         modifier = Modifier.fillMaxSize(),
                         horizontalArrangement = Arrangement.spacedBy(14.dp),
@@ -602,6 +621,7 @@ internal fun WebDavDirectoryBrowserView(
 
                 else -> {
                     LazyColumn(
+                        state = listState,
                         modifier = Modifier.fillMaxSize(),
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                         contentPadding = PaddingValues(bottom = 20.dp)
@@ -632,7 +652,38 @@ internal fun WebDavDirectoryBrowserView(
                     }
                 }
             }
+
+            FloatingScrollToTopButton(
+                visible = showScrollToTop,
+                onClick = {
+                    coroutineScope.launch {
+                        if (state.webDavBrowseLayout == WebDavBrowseLayout.GRID) {
+                            gridState.animateScrollToItem(0)
+                        } else {
+                            listState.animateScrollToItem(0)
+                        }
+                    }
+                },
+                modifier = Modifier
+                    .align(Alignment.BottomEnd)
+                    .padding(end = 28.dp, bottom = 24.dp)
+            )
         }
+    }
+
+    FixedTopLeftBackButton(
+        onClick = {
+            if (currentPath != "/") {
+                onNavigateUp()
+            } else {
+                onCloseBrowser()
+            }
+        },
+        enabled = canGoBack,
+        modifier = Modifier
+            .align(Alignment.TopStart)
+            .padding(start = FIXED_BACK_START_PADDING, top = FIXED_BACK_TOP_PADDING)
+    )
     }
 }
 

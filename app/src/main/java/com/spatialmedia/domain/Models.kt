@@ -1,6 +1,12 @@
 package com.spatialmedia.domain
 
 import kotlinx.serialization.Serializable
+import java.nio.ByteBuffer
+import java.nio.charset.CodingErrorAction
+import java.util.Locale
+
+private fun Float.coerceFiniteIn(min: Float, max: Float, defaultValue: Float): Float =
+    if (isFinite()) coerceIn(min, max) else defaultValue
 
 @Serializable
 enum class MediaType {
@@ -186,6 +192,172 @@ data class ControllerAntiDriftConfig(
     )
 }
 
+/**
+ * 视频 HDR 色调映射模式（面向 Quest 3 8-bit sRGB OpenXR 交换链的实时 GPU 色彩还原）：
+ * - [AUTO]：根据视频轨 `ColorInfo`（ST.2084 PQ / HLG / Dolby Vision / BT.2020）自动启用精确 EOTF + 色域映射，SDR 10-bit 动画保持直通不误映射；
+ * - [FORCE_PQ]：强制按 HDR10 (ST.2084 PQ + BT.2020) 映射（救护缺少容器色彩标签的 HDR 片源）；
+ * - [FORCE_HLG]：强制按 HLG (BT.2100 + BT.2020) 映射；
+ * - [OFF]：关闭 GPU 色调映射（仅应用常规曝光/对比度/饱和度/伽马或直通输出）。
+ */
+@Serializable
+enum class HdrToneMapMode(val label: String) {
+    AUTO("自动"),
+    FORCE_PQ("HDR10"),
+    FORCE_HLG("HLG"),
+    OFF("关闭")
+}
+
+/**
+ * 实时视频 HDR 与色彩调校参数（90Hz GLES 3.0 零重连即时生效，可持久化）：
+ * - [hdrPeakNits]：HDR 高光峰值映射参考（尼特，默认 1000 nit；越低画面越明亮通透，越高保留越多高光层次）；
+ * - [exposure]：画面亮度 / 曝光增益（默认 1.00×）；
+ * - [contrast]：对比度（默认 1.00×）；
+ * - [saturation]：色彩饱和度（默认 1.00×）；
+ * - [gamma]：暗部伽马（默认 1.00；>1 提亮暗部细节，<1 压深黑位）。
+ */
+@Serializable
+data class VideoColorConfig(
+    val hdrMode: HdrToneMapMode = HdrToneMapMode.AUTO,
+    val hdrPeakNits: Float = DEFAULT_HDR_PEAK_NITS,
+    val exposure: Float = DEFAULT_EXPOSURE,
+    val contrast: Float = DEFAULT_CONTRAST,
+    val saturation: Float = DEFAULT_SATURATION,
+    val gamma: Float = DEFAULT_GAMMA
+) {
+    fun clamped(): VideoColorConfig = copy(
+        hdrPeakNits = hdrPeakNits.coerceFiniteIn(MIN_HDR_PEAK_NITS, MAX_HDR_PEAK_NITS, DEFAULT_HDR_PEAK_NITS),
+        exposure = exposure.coerceFiniteIn(MIN_EXPOSURE, MAX_EXPOSURE, DEFAULT_EXPOSURE),
+        contrast = contrast.coerceFiniteIn(MIN_CONTRAST, MAX_CONTRAST, DEFAULT_CONTRAST),
+        saturation = saturation.coerceFiniteIn(MIN_SATURATION, MAX_SATURATION, DEFAULT_SATURATION),
+        gamma = gamma.coerceFiniteIn(MIN_GAMMA, MAX_GAMMA, DEFAULT_GAMMA)
+    )
+
+    val hasCustomGrading: Boolean
+        get() = kotlin.math.abs(exposure - DEFAULT_EXPOSURE) > EPSILON ||
+            kotlin.math.abs(contrast - DEFAULT_CONTRAST) > EPSILON ||
+            kotlin.math.abs(saturation - DEFAULT_SATURATION) > EPSILON ||
+            kotlin.math.abs(gamma - DEFAULT_GAMMA) > EPSILON
+
+    val hasCustomHdrPeakNits: Boolean
+        get() = kotlin.math.abs(hdrPeakNits - DEFAULT_HDR_PEAK_NITS) > 1f
+
+    fun isDefault(): Boolean = hdrMode == HdrToneMapMode.AUTO &&
+        !hasCustomHdrPeakNits &&
+        !hasCustomGrading
+
+    companion object {
+        const val MIN_HDR_PEAK_NITS = 300f
+        const val MAX_HDR_PEAK_NITS = 4000f
+        const val DEFAULT_HDR_PEAK_NITS = 1000f
+
+        const val MIN_EXPOSURE = 0.50f
+        const val MAX_EXPOSURE = 2.00f
+        const val DEFAULT_EXPOSURE = 1.00f
+
+        const val MIN_CONTRAST = 0.60f
+        const val MAX_CONTRAST = 1.60f
+        const val DEFAULT_CONTRAST = 1.00f
+
+        const val MIN_SATURATION = 0.40f
+        const val MAX_SATURATION = 1.60f
+        const val DEFAULT_SATURATION = 1.00f
+
+        const val MIN_GAMMA = 0.60f
+        const val MAX_GAMMA = 1.60f
+        const val DEFAULT_GAMMA = 1.00f
+
+        private const val EPSILON = 0.005f
+    }
+}
+
+/**
+ * 持久化空间字幕参数：
+ * - [scaleFactor] 默认 `0.90f`（90%），确保位于视频前方的字幕层在立体视差与微曲面弧度下略小于视频层、边界内收不外溢；
+ * - [fontSizeSp] 同时作用于文本字幕字号与 `libass` 相对字体倍率（`fontSizeSp / 24f`）。
+ */
+@Serializable
+data class SubtitleTuningConfig(
+    val scaleFactor: Float = DEFAULT_SCALE_FACTOR,
+    val fontSizeSp: Float = DEFAULT_FONT_SP,
+    val distanceMeters: Float = DEFAULT_DISTANCE_METERS,
+    val verticalOffsetDeg: Float = DEFAULT_VERTICAL_OFFSET_DEG,
+    val bgAlpha: Float = DEFAULT_BG_ALPHA
+) {
+    fun clamped(): SubtitleTuningConfig = copy(
+        scaleFactor = scaleFactor.coerceFiniteIn(MIN_SCALE_FACTOR, MAX_SCALE_FACTOR, DEFAULT_SCALE_FACTOR),
+        fontSizeSp = fontSizeSp.coerceFiniteIn(MIN_FONT_SP, MAX_FONT_SP, DEFAULT_FONT_SP),
+        distanceMeters = distanceMeters.coerceFiniteIn(MIN_DISTANCE_METERS, MAX_DISTANCE_METERS, DEFAULT_DISTANCE_METERS),
+        verticalOffsetDeg = verticalOffsetDeg.coerceFiniteIn(MIN_VERTICAL_OFFSET_DEG, MAX_VERTICAL_OFFSET_DEG, DEFAULT_VERTICAL_OFFSET_DEG),
+        bgAlpha = bgAlpha.coerceFiniteIn(MIN_BG_ALPHA, MAX_BG_ALPHA, DEFAULT_BG_ALPHA)
+    )
+
+    companion object {
+        const val MIN_SCALE_FACTOR = 0.65f
+        const val MAX_SCALE_FACTOR = 1.05f
+        const val DEFAULT_SCALE_FACTOR = 0.90f
+
+        const val MIN_FONT_SP = 16f
+        const val MAX_FONT_SP = 42f
+        const val DEFAULT_FONT_SP = 24f
+
+        const val MIN_DISTANCE_METERS = 1.40f
+        const val MAX_DISTANCE_METERS = 2.60f
+        const val DEFAULT_DISTANCE_METERS = 1.85f
+
+        const val MIN_VERTICAL_OFFSET_DEG = -16f
+        const val MAX_VERTICAL_OFFSET_DEG = 4f
+        const val DEFAULT_VERTICAL_OFFSET_DEG = -7.5f
+
+        const val MIN_BG_ALPHA = 0f
+        const val MAX_BG_ALPHA = 0.95f
+        const val DEFAULT_BG_ALPHA = 0.65f
+    }
+}
+
+/**
+ * 持久化空间观影与主界面尺寸/距离配置（自动记住用户的屏幕大小与距离，不包含 HDR 临时调色参数）。
+ */
+@Serializable
+data class CinemaDisplayConfig(
+    val screenDistanceMeters: Float = DEFAULT_SCREEN_DISTANCE_METERS,
+    val screenScale: Float = DEFAULT_SCREEN_SCALE,
+    val browserDistanceMeters: Float = DEFAULT_BROWSER_DISTANCE_METERS,
+    val browserScale: Float = DEFAULT_BROWSER_SCALE
+) {
+    fun clamped(): CinemaDisplayConfig = copy(
+        screenDistanceMeters = screenDistanceMeters.coerceFiniteIn(
+            MIN_SCREEN_DISTANCE_METERS,
+            MAX_SCREEN_DISTANCE_METERS,
+            DEFAULT_SCREEN_DISTANCE_METERS
+        ),
+        screenScale = screenScale.coerceFiniteIn(MIN_SCREEN_SCALE, MAX_SCREEN_SCALE, DEFAULT_SCREEN_SCALE),
+        browserDistanceMeters = browserDistanceMeters.coerceFiniteIn(
+            MIN_BROWSER_DISTANCE_METERS,
+            MAX_BROWSER_DISTANCE_METERS,
+            DEFAULT_BROWSER_DISTANCE_METERS
+        ),
+        browserScale = browserScale.coerceFiniteIn(MIN_BROWSER_SCALE, MAX_BROWSER_SCALE, DEFAULT_BROWSER_SCALE)
+    )
+
+    companion object {
+        const val MIN_SCREEN_DISTANCE_METERS = 1.6f
+        const val MAX_SCREEN_DISTANCE_METERS = 4.5f
+        const val DEFAULT_SCREEN_DISTANCE_METERS = 2.6f
+
+        const val MIN_SCREEN_SCALE = 0.6f
+        const val MAX_SCREEN_SCALE = 1.6f
+        const val DEFAULT_SCREEN_SCALE = 1.0f
+
+        const val MIN_BROWSER_DISTANCE_METERS = 1.20f
+        const val MAX_BROWSER_DISTANCE_METERS = 3.20f
+        const val DEFAULT_BROWSER_DISTANCE_METERS = 1.85f
+
+        const val MIN_BROWSER_SCALE = 0.70f
+        const val MAX_BROWSER_SCALE = 1.40f
+        const val DEFAULT_BROWSER_SCALE = 1.00f
+    }
+}
+
 @Serializable
 data class VideoFormatSpec(
     val projection: VideoProjection = VideoProjection.CURVED_2D,
@@ -249,7 +421,10 @@ data class AppSecretsConfig(
     val defaultUserAgent: String = ServerConfig.DEFAULT_USER_AGENT,
     val privacyPinHash: String = "",
     val controllerAntiDrift: ControllerAntiDriftConfig = ControllerAntiDriftConfig(),
-    val embyPosterAspect: PosterCardAspect = PosterCardAspect.PORTRAIT
+    val embyPosterAspect: PosterCardAspect = PosterCardAspect.PORTRAIT,
+    val videoColorConfig: VideoColorConfig = VideoColorConfig(),
+    val subtitleTuningConfig: SubtitleTuningConfig = SubtitleTuningConfig(),
+    val cinemaDisplayConfig: CinemaDisplayConfig = CinemaDisplayConfig()
 ) {
     companion object {
         const val SEED_VOLC_ASR_RESOURCE_ID = "volc.seedasr.sauc.duration"
@@ -264,6 +439,44 @@ data class MediaLibrary(
     val name: String,
     val collectionType: String = "movies",
     val imageUrl: String? = null
+)
+
+@Serializable
+data class MediaStreamInfo(
+    val type: String,
+    val index: Int = 0,
+    val displayTitle: String? = null,
+    val title: String? = null,
+    val codec: String? = null,
+    val codecTag: String? = null,
+    val profile: String? = null,
+    val level: String? = null,
+    val width: Int? = null,
+    val height: Int? = null,
+    val aspectRatio: String? = null,
+    val frameRate: Float? = null,
+    val bitRate: Long? = null,
+    val bitDepth: Int? = null,
+    val videoRange: String? = null,
+    val colorSpace: String? = null,
+    val language: String? = null,
+    val channels: Int? = null,
+    val channelLayout: String? = null,
+    val sampleRate: Int? = null,
+    val isDefault: Boolean = false,
+    val isExternal: Boolean = false
+)
+
+@Serializable
+data class MediaSourceInfo(
+    val id: String = "",
+    val name: String? = null,
+    val path: String? = null,
+    val container: String? = null,
+    val sizeBytes: Long? = null,
+    val bitrate: Long? = null,
+    val runtimeTicks: Long? = null,
+    val streams: List<MediaStreamInfo> = emptyList()
 )
 
 @Serializable
@@ -288,12 +501,170 @@ data class MediaItem(
     val seasonNumber: Int? = null,
     val episodeNumber: Int? = null,
     val tmdbId: Int? = null,
-    val isFolder: Boolean = false
+    val isFolder: Boolean = false,
+    val dateCreated: String? = null,
+    val partCount: Int = 1,
+    val mediaSources: List<MediaSourceInfo> = emptyList(),
+    val isCollection: Boolean = false
 ) {
     val durationMs: Long get() = runtimeTicks / 10_000L
     val positionMs: Long get() = playbackPositionTicks / 10_000L
     val progressFraction: Float
         get() = if (runtimeTicks > 0L) (playbackPositionTicks.toFloat() / runtimeTicks).coerceIn(0f, 1f) else 0f
+}
+
+/**
+ * 平等多 CD / 多分段条目（主片 CD1 与 Emby AdditionalParts CD2/CD3... 完全平权展示，类似剧集选集）。
+ */
+data class MediaPartItem(
+    val partNumber: Int,
+    val badgeLabel: String,
+    val item: MediaItem
+)
+
+object MediaPartHelper {
+    private val PART_TAG_REGEX = Regex(
+        pattern = """(?i)(?:^|[\s._\-\[\(（【])(cd|disc|disk|part|pt)[\s._\-]?0*(\d{1,2})(?:$|[\s._\-\]\)）】])"""
+    )
+    private val URL_CREDS_REGEX = Regex("""(?i)\b(https?|davs?|ftp|smb|rtsp|rtmp)://[^/\s?#]+@""")
+    private val PERCENT_ENCODED_RUN_REGEX = Regex("""(?:%[0-9A-Fa-f]{2})+""")
+    private val SENSITIVE_QUERY_KEYS = setOf(
+        "api_key",
+        "apikey",
+        "token",
+        "access_token",
+        "sign",
+        "signature",
+        "password",
+        "pwd",
+        "secret",
+        "auth",
+        "key"
+    )
+
+    /**
+     * 将主片与额外分段合并为平权的完整分段列表（仅当总段数 >= 2 时返回非空列表）。
+     */
+    fun buildEqualParts(primary: MediaItem, additionalParts: List<MediaItem>): List<MediaPartItem> {
+        if (additionalParts.isEmpty()) return emptyList()
+        val seenIds = linkedSetOf(primary.id)
+        val ordered = mutableListOf(primary)
+        additionalParts.forEach { extra ->
+            if (seenIds.add(extra.id)) {
+                ordered += extra
+            }
+        }
+        if (ordered.size < 2) return emptyList()
+
+        return ordered.mapIndexed { idx, partItem ->
+            val partNum = idx + 1
+            val badge = partItem.filePath?.trim()?.takeIf { it.isNotEmpty() }
+                ?.let { matchPartBadge(extractFileName(it)) }
+                ?: partItem.title.trim().takeIf { it.isNotEmpty() }?.let(::matchPartBadge)
+                ?: "CD$partNum"
+            MediaPartItem(
+                partNumber = partNum,
+                badgeLabel = badge,
+                item = partItem
+            )
+        }
+    }
+
+    fun extractPartBadge(pathOrTitle: String?, fallbackNumber: Int): String {
+        val raw = pathOrTitle?.trim().orEmpty()
+        if (raw.isNotEmpty()) {
+            val isPath = '/' in raw || '\\' in raw
+            val target = if (isPath) extractFileName(raw) else raw
+            matchPartBadge(target)?.let { return it }
+        }
+        return "CD$fallbackNumber"
+    }
+
+    /**
+     * 剥离 URL 中可能内嵌的 `user:pass@` 凭据并脱敏敏感 query 参数，
+     * 同时安全解码 `%XX` UTF-8 编码而不破坏字面量 `+` 与本地路径，用于界面「媒体信息」路径展示。
+     */
+    fun sanitizePathForDisplay(rawPath: String?): String? {
+        val trimmed = rawPath?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+        val withoutCreds = URL_CREDS_REGEX.replace(trimmed) { match ->
+            "${match.groupValues[1]}://"
+        }
+        val redacted = redactSensitiveQueryParams(withoutCreds)
+        return decodePercentSequences(redacted)
+    }
+
+    private fun extractFileName(rawPath: String): String =
+        rawPath.substringBefore('#')
+            .substringBefore('?')
+            .substringAfterLast('/')
+            .substringAfterLast('\\')
+
+    private fun matchPartBadge(text: String): String? {
+        if (text.isEmpty()) return null
+        val match = PART_TAG_REGEX.findAll(text)
+            .mapNotNull { m ->
+                val num = m.groupValues[2].toIntOrNull() ?: return@mapNotNull null
+                if (num <= 0) return@mapNotNull null
+                m.groupValues[1].uppercase(Locale.ROOT) to num
+            }
+            .lastOrNull()
+            ?: return null
+        val (prefixRaw, num) = match
+        val normalizedPrefix = when (prefixRaw) {
+            "CD" -> "CD"
+            "DISC", "DISK" -> "Disc "
+            else -> "Part "
+        }
+        return "$normalizedPrefix$num"
+    }
+
+    private fun redactSensitiveQueryParams(input: String): String {
+        val qIndex = input.indexOf('?')
+        if (qIndex < 0) return input
+        val prefix = input.substring(0, qIndex)
+        val afterQuery = input.substring(qIndex + 1)
+        val hashIndex = afterQuery.indexOf('#')
+        val queryPart = if (hashIndex >= 0) afterQuery.substring(0, hashIndex) else afterQuery
+        val fragmentPart = if (hashIndex >= 0) afterQuery.substring(hashIndex) else ""
+        if (queryPart.isEmpty()) return input
+
+        val sanitizedQuery = queryPart.split('&').joinToString("&") { param ->
+            val eqIdx = param.indexOf('=')
+            if (eqIdx > 0) {
+                val rawKey = param.substring(0, eqIdx)
+                val normalizedKey = decodePercentSequences(rawKey).trim().lowercase(Locale.ROOT)
+                if (normalizedKey in SENSITIVE_QUERY_KEYS) {
+                    "$rawKey=***"
+                } else {
+                    param
+                }
+            } else {
+                param
+            }
+        }
+        return "$prefix?$sanitizedQuery$fragmentPart"
+    }
+
+    private fun decodePercentSequences(input: String): String {
+        if (!PERCENT_ENCODED_RUN_REGEX.containsMatchIn(input)) return input
+        return PERCENT_ENCODED_RUN_REGEX.replace(input) { match ->
+            val encoded = match.value
+            val byteCount = encoded.length / 3
+            val bytes = ByteArray(byteCount)
+            for (i in 0 until byteCount) {
+                val hi = Character.digit(encoded[i * 3 + 1], 16)
+                val lo = Character.digit(encoded[i * 3 + 2], 16)
+                bytes[i] = ((hi shl 4) or lo).toByte()
+            }
+            runCatching {
+                Charsets.UTF_8.newDecoder()
+                    .onMalformedInput(CodingErrorAction.REPORT)
+                    .onUnmappableCharacter(CodingErrorAction.REPORT)
+                    .decode(ByteBuffer.wrap(bytes))
+                    .toString()
+            }.getOrDefault(encoded)
+        }
+    }
 }
 
 @Serializable
@@ -400,7 +771,8 @@ enum class MediaSortBy {
     NAME,
     RATING,
     YEAR,
-    DURATION
+    DURATION,
+    RANDOM
 }
 
 @Serializable
@@ -416,7 +788,8 @@ enum class SortDirection {
             MediaSortBy.DATE_CREATED,
             MediaSortBy.RATING,
             MediaSortBy.YEAR,
-            MediaSortBy.DURATION -> DESCENDING
+            MediaSortBy.DURATION,
+            MediaSortBy.RANDOM -> DESCENDING
         }
     }
 }

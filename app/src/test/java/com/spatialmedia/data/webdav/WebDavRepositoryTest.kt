@@ -1160,6 +1160,100 @@ class WebDavRepositoryTest {
         val limited = repo2.getShuffleItems(WebDavRepository.AGGREGATED_LIBRARY_ID, limit = 2).getOrThrow()
         assertEquals(2, limited.size)
         assertTrue(repo2.getShuffleItems(WebDavRepository.AGGREGATED_LIBRARY_ID, limit = 0).getOrThrow().isEmpty())
+
+        // 支持按 folderId 目录前缀过滤；未匹配时回退原候选列表
+        val filteredByFolder = repo2.getShuffleItems(
+            libraryId = WebDavRepository.AGGREGATED_LIBRARY_ID,
+            limit = 20,
+            folderId = "/电影/流浪地球2 (2023)"
+        ).getOrThrow()
+        assertEquals(1, filteredByFolder.size)
+        assertEquals("流浪地球2", filteredByFolder.single().title)
+
+        val unmatchedFolderFallback = repo2.getShuffleItems(
+            libraryId = WebDavRepository.AGGREGATED_LIBRARY_ID,
+            limit = 20,
+            folderId = "/不存在目录"
+        ).getOrThrow()
+        assertEquals(5, unmatchedFolderFallback.size)
+    }
+
+    @Test
+    fun `getGlobalPlayableShuffleItems treats empty mediaTypes as all playable types matching Emby contract`() = runTest {
+        registerVirtualLibraryFixture()
+        val cache = FileWebDavCatalogCache(tempFolder.newFolder("global-shuffle-cache"))
+        val favConfig = serverConfig().copy(favoriteDirs = listOf("/电影", "/剧集", "/VR全景"))
+
+        val repo1 = WebDavRepository(
+            initialServer = favConfig,
+            okHttpClient = okHttpClient,
+            logger = logger,
+            catalogCache = cache,
+            formatDetector = VideoProjectionDetector::detect,
+            strictFavoriteLibraries = true
+        )
+        repo1.indexLibraryProgressive(WebDavRepository.AGGREGATED_LIBRARY_ID).getOrThrow()
+
+        val repo2 = WebDavRepository(
+            initialServer = favConfig,
+            okHttpClient = okHttpClient,
+            logger = logger,
+            catalogCache = cache,
+            formatDetector = VideoProjectionDetector::detect,
+            strictFavoriteLibraries = true
+        )
+
+        val allDefault = repo2.getGlobalPlayableShuffleItems(mediaTypes = emptySet(), limit = 20).getOrThrow()
+        assertEquals(5, allDefault.size)
+        assertEquals(2, allDefault.count { it.type == MediaType.EPISODE })
+        assertEquals(3, allDefault.count { it.type == MediaType.MOVIE || it.type == MediaType.VIDEO })
+
+        val episodesOnly = repo2.getGlobalPlayableShuffleItems(
+            mediaTypes = setOf(MediaType.EPISODE),
+            limit = 20
+        ).getOrThrow()
+        assertEquals(2, episodesOnly.size)
+        assertTrue(episodesOnly.all { it.type == MediaType.EPISODE })
+
+        val moviesOnly = repo2.getGlobalPlayableShuffleItems(
+            mediaTypes = setOf(MediaType.MOVIE),
+            limit = 20
+        ).getOrThrow()
+        assertEquals(3, moviesOnly.size)
+        assertTrue(moviesOnly.none { it.type == MediaType.EPISODE })
+    }
+
+    @Test
+    fun `rebuiltFromCacheLibraries does not permanently lock out library before snapshots arrive`() = runTest {
+        registerVirtualLibraryFixture()
+        val favConfig = serverConfig().copy(favoriteDirs = listOf("/电影"))
+        val repo = WebDavRepository(
+            initialServer = favConfig,
+            okHttpClient = okHttpClient,
+            logger = logger,
+            formatDetector = VideoProjectionDetector::detect,
+            strictFavoriteLibraries = true
+        )
+
+        // 快照尚未落入 directorySnapshots 时触发一次即时读取：应返回空但绝不能永久锁死该库
+        assertTrue(repo.getCachedItemsImmediate("/电影").isEmpty())
+
+        // 随后通过目录浏览延迟填充目录快照（未调用 indexLibraryProgressive）
+        repo.browseDirectory("/电影").getOrThrow()
+        repo.browseDirectory("/电影/流浪地球2 (2023)").getOrThrow()
+
+        // 再次调用即时缓存读取：必须从新写入的快照成功重建出影片条目
+        val rebuiltAfterBrowse = repo.getCachedItemsImmediate("/电影")
+        assertEquals(1, rebuiltAfterBrowse.size)
+        assertEquals("流浪地球2", rebuiltAfterBrowse.single().title)
+
+        // 新增收藏目录后 updateFavoriteDirs 清理缓存重建标记，延迟加载新库快照后同样能重建
+        repo.updateFavoriteDirs(listOf("/电影", "/VR全景"))
+        assertTrue(repo.getCachedItemsImmediate("/VR全景").isEmpty())
+        repo.browseDirectory("/VR全景").getOrThrow()
+        val rebuiltVr = repo.getCachedItemsImmediate("/VR全景")
+        assertEquals(1, rebuiltVr.size)
+        assertTrue(rebuiltVr.single().filePath!!.contains("Tokyo_Walk_VR180_SBS.mp4"))
     }
 
     @Test

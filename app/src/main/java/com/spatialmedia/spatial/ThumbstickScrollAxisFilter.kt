@@ -19,6 +19,10 @@ object ThumbstickScrollAxisFilter {
     internal const val AXIS_NOISE_EPSILON = 0.002f
     internal const val VERTICAL_PRIORITY_RATIO = 0.45f
 
+    /** 主界面侧扳机拖拽期间临时屏蔽摇杆滚轮，防止拖拽时上下推摇杆调距误滚动海报墙。 */
+    @Volatile
+    var suppressScrollForBrowserDrag: Boolean = false
+
     /**
      * 纯 Kotlin 轴向裁剪算法（支持 JVM 单元测试直测，零 Android 依赖）。
      *
@@ -49,6 +53,9 @@ object ThumbstickScrollAxisFilter {
     ): Boolean {
         if (event.actionMasked != MotionEvent.ACTION_SCROLL || event.pointerCount <= 0) {
             return dispatch(event)
+        }
+        if (suppressScrollForBrowserDrag) {
+            return true
         }
 
         val rawH = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
