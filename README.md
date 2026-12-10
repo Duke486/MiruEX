@@ -4,7 +4,7 @@
 
 <h1>MiruEX</h1>
 
-<p><strong>Meta Quest 原生空间观影客户端 — 直接从 Emby 与 WebDAV 观看 VR 及 2D / 3D 影视</strong></p>
+<p><strong>Meta Quest 空间观影播放器 — 直接播放 Emby 和 WebDAV 里的 VR 与 2D / 3D 影视</strong></p>
 
 <p>
   <a href="https://github.com/Duke486/MiruEX/releases/latest"><img src="https://img.shields.io/github/v/release/Duke486/MiruEX?style=flat-square&color=2563EB&label=Release" alt="Latest Release" /></a>
@@ -22,17 +22,17 @@
 ## 核心特性
 
 - **直接从 Emby 观看 VR 与 2D / 3D**
-  完整接入 Emby 媒体库、继续观看、分季分集、合集、相似推荐与进度同步，支持在 Emby 片库内直接识别并播放 **VR180（SBS / TB）、VR360（单目 / 立体）、3D（SBS / TB）** 以及 2D 平面/微曲面影片，支持 10-bit PQ / HLG HDR 色调映射与 **VR180 近距自动对焦减压**。
-- **支持 302 STRM、多服务器切换与首页秒开**
-  兼容 Emby 302 反代与 WebDAV / OpenList / AList / CloudDrive2 `.strm` 直链，支持单服务器自定义 `User-Agent`、跨域自动剥离鉴权头与 403/410 直链过期自动续播；内置轻量级首页快照缓存，冷启动秒开海报墙并可在多个 Emby / WebDAV 服务器间快速切换。
-- **WebDAV 海报墙与混合刮削**
-  支持将指定目录或整个 WebDAV 挂载为媒体库，同时提供不扫描、不刮削的「固定捷径」便于快速浏览播放。优先使用本地 `.nfo` 与封面，缺失项通过 TMDB 补齐并持久化缓存，疑难命名支持配置自定义 AI 接口辅助匹配或手动指定 TMDB ID。
-- **沉浸观影与裸手/手柄双模式操控**
-  支持自动适配竖屏与超宽屏原比例、一键切换 **MR 透视 / 影院氛围光 / 纯黑暗场**；支持自由调节主界面空间距离与尺寸、手柄侧扳机拖动屏幕（支持躺姿观影）、播放时自动隐藏手柄及手柄抗漂移过滤；全面适配 **Quest 3 裸手追踪**，支持拇指搓食指微手势快进退/调音量/暂停以及空白处捏合拖拽虚拟摇杆。
-- **原生 libass 特效字幕、位图字幕与多格式音频**
-  集成原生 `libass` 渲染管线，支持内封与外挂 `.ass` / `.ssa` / `.srt` / `.vtt` 文本字幕（含定位、特效样式与双语显示），以及内封 **PGS / VobSub / DVB** 与外挂蓝光 **`.sup`** 位图字幕，可自定义字幕缩放、距眼深度与高度；集成 Jellyfin FFmpeg 音频解码，支持 AC3 / EAC3 / DTS / TrueHD / FLAC。
-- **便捷配置与本地隐私保护**
-  内置局域网网页导入，可通过手机或电脑浏览器输入服务器地址与密钥；支持配置火山引擎豆包流式语音进行中文搜索。所有服务器凭据与密钥仅加密保存于头显本地，支持为指定媒体源独立设置 4 位 PIN 隐私锁，绝不上传任何数据。
+  接入 Emby 媒体库，支持继续观看、分季选集、合集、相似推荐和观看进度同步。库里的 VR180、VR360、3D 左右或上下格式，以及普通 2D 平面和微曲面影片都能自动识别并直接播放，无需下载或切换软件。同时支持 HDR 画面自动映射，以及 VR180 近距自动对焦，缓解近景观看时的眼部疲劳。
+- **兼容网盘直链，打开秒进海报墙**
+  支持 Emby 302 跳转，也兼容 OpenList、AList、CloudDrive2 等 WebDAV 与 `.strm` 直链，可按服务器单独设置 User-Agent。播放中如果直链过期，会自动重新获取并接着播；首页有本地快照，再次打开应用无需等待即可秒进海报墙，也支持多服务器随时切换。
+- **WebDAV 自动整理海报墙**
+  可以把指定目录或整个 WebDAV 整理成带封面的媒体库，不想扫描的目录也能加为固定捷径直接浏览。整理时优先使用本地 NFO 和海报，缺失信息通过 TMDB 自动补齐；遇到冷门或命名杂乱的影片，还能选配自定义 AI 接口辅助匹配，或手动填入 TMDB ID 修正。
+- **手柄与裸手都能顺手操控**
+  自动适配竖屏和超宽屏比例，观影时可一键切换 MR 透视、影院氛围光和纯黑暗场。主界面距离和尺寸可自由调整，按住手柄侧扳机即可拖动屏幕位置，躺着看也没问题；还支持播放时隐藏手柄和独立设置手柄防漂移。Quest 3 裸手追踪同样可用：拇指在食指侧面滑动就能快进退、调音量或暂停，在空白处捏住拖拽也能直接控制进度和音量。
+- **特效字幕、蓝光位图字幕与全格式音频**
+  支持内封和外挂 ASS、SSA、SRT、VTT 字幕，完整还原定位、特效样式和双语排版；同时支持内封 PGS、VobSub、DVB 和外挂 `.sup` 蓝光位图字幕，字幕大小、远近和高度都能实时微调。内置多格式音频解码，直接支持 AC3、EAC3、DTS、TrueHD 和 FLAC。
+- **用手机网页就能配好，数据只留本地**
+  不想在头显里打字，可以在局域网内用手机或电脑浏览器把服务器地址和密钥直接传到头显，也支持配置火山引擎豆包语音进行中文搜片。所有账号与密钥都加密存在头显本地，不上传任何数据，还可以给指定媒体源单独加上 4 位隐私密码锁。
 
 ---
 
@@ -40,14 +40,14 @@
 
 <p align="center">
   <img src="docs/posters/02-curved-cinema-ass-subtitles.jpg" alt="微曲面影院与 ASS 字幕" width="100%" />
-  <sub>微曲面影院模式、氛围光背景、ASS 定位双语字幕与悬浮播控栏</sub>
+  <sub>微曲面影院、氛围光背景、ASS 双语定位字幕与悬浮播控栏</sub>
 </p>
 
 <br />
 
 <p align="center">
-  <img src="docs/posters/06-spatial-hand-controls.jpg" alt="主界面空间布局、裸手微手势与手柄抗漂移设置" width="100%" />
-  <sub>主界面空间布局、播放时自动隐藏手柄、Quest 3 手追微手势与左右手柄独立抗漂移设置</sub>
+  <img src="docs/posters/06-spatial-hand-controls.jpg" alt="主界面空间布局、裸手微手势与手柄防漂移设置" width="100%" />
+  <sub>主界面空间布局、播放时隐藏手柄、Quest 3 裸手微手势与手柄防漂移设置</sub>
 </p>
 
 <br />
@@ -55,22 +55,22 @@
 <table>
   <tr>
     <td align="center" width="50%">
-      <img src="docs/posters/04-movie-detail.jpg" alt="电影详情与媒体规格" width="100%" />
-      <sub>电影详情页、续播进度条与影片规格信息</sub>
+      <img src="docs/posters/04-movie-detail.jpg" alt="电影详情与影片规格" width="100%" />
+      <sub>电影详情、续播进度与影片规格</sub>
     </td>
     <td align="center" width="50%">
       <img src="docs/posters/05-series-episodes.jpg" alt="剧集分季选集三视图" width="100%" />
-      <sub>剧集分季选集（剧照网格 / 详情列表 / 选集矩阵三视图）</sub>
+      <sub>剧集分季选集，支持剧照网格、详情列表与选集矩阵三种视图</sub>
     </td>
   </tr>
   <tr>
     <td align="center" width="50%">
-      <img src="docs/posters/07-privacy-pin-lock.jpg" alt="独立媒体源 4 位 PIN 隐私锁" width="100%" />
-      <sub>独立媒体源 4 位 PIN 隐私锁与毛玻璃模糊遮罩</sub>
+      <img src="docs/posters/07-privacy-pin-lock.jpg" alt="独立媒体源 4 位隐私密码锁" width="100%" />
+      <sub>独立媒体源 4 位隐私密码锁</sub>
     </td>
     <td align="center" width="50%">
       <img src="docs/posters/03-scraper-and-multi-source-settings.jpg" alt="多源切换与刮削设置" width="100%" />
-      <sub>多服务器管理、WebDAV 扫库控制与 TMDB / AI 混合刮削</sub>
+      <sub>多服务器切换、WebDAV 扫库控制与 TMDB / AI 刮削设置</sub>
     </td>
   </tr>
 </table>
@@ -79,14 +79,14 @@
 
 ## 安装与使用
 
-系统要求：**Meta Quest 3 / 3S / Pro / 2**，**Horizon OS v69** 及以上。
+适用于 **Meta Quest 3 / 3S / Pro / 2**，需要 **Horizon OS v69** 及以上版本。
 
-1. 前往 [Releases](https://github.com/Duke486/MiruEX/releases/latest) 下载正式签名的 `MiruEX-v*.apk`（可配合同名 `.sha256` 校验完整性）。
+1. 前往 [Releases](https://github.com/Duke486/MiruEX/releases/latest) 下载正式签名的 `MiruEX-v*.apk`，可搭配同名 `.sha256` 文件校验完整性。
 2. 通过 SideQuest、Meta Quest Developer Hub 或 ADB 安装到头显：
    ```powershell
    adb install -r MiruEX-v1.1.0-quest-release.apk
    ```
-3. 在 Quest 应用库右上角切换至 **未知来源** 打开 **MiruEX**，进入左侧 **设置 → 局域网网页导入**，在同一 Wi-Fi 下通过手机或电脑浏览器填写 Emby / WebDAV 及可选密钥即可开始使用。
+3. 在 Quest 应用库右上角切换到 **未知来源** 打开 **MiruEX**，进入左侧 **设置 → 局域网网页导入**，在同一 Wi-Fi 下用手机或电脑浏览器填好 Emby 或 WebDAV 信息就能开始看片。
 
 ---
 
@@ -95,18 +95,18 @@
 
 <br />
 
-环境要求：JDK 17、Android SDK（`compileSdk = 35`）。
+需要 JDK 17 与 Android SDK，其中 `compileSdk = 35`。
 
-**公开构建（零个人密钥注入）：**
+**公开构建，不注入任何个人密钥：**
 
 ```powershell
 # 运行单元测试并编译 Debug APK
 .\gradlew.bat :app:testDebugUnitTest :app:assembleDebug
 
-# 首次本地生成 Release 签名证书（输出至 git 忽略的 signing/ 与 keystore.properties）
+# 首次在本地生成签名证书，输出目录已被 git 忽略
 .\scripts\generate-keystore.ps1
 
-# 执行安全审计、全量测试并产出签名 Release APK 与 SHA-256（位于 dist/）
+# 执行安全检查、全量测试并生成签名 Release APK 与校验文件，输出位于 dist/
 .\scripts\build-release.ps1 -Version "1.1.0" -VersionCode 2
 ```
 
@@ -116,9 +116,9 @@ Linux / macOS：
 ./scripts/build-release.sh 1.1.0 2
 ```
 
-**自用设备注入本地密钥（不追踪 Git）：**
+**自用设备注入本地密钥：**
 
-复制 `local.secrets.properties.example` 为 `local.secrets.properties`（已被 `.gitignore` 忽略），填入个人密钥后执行：
+将 `local.secrets.properties.example` 复制为未被 Git 追踪的 `local.secrets.properties`，填入个人密钥后执行：
 
 ```powershell
 .\scripts\build-personal.ps1 -BuildType debug -Install -Launch
@@ -130,5 +130,5 @@ Linux / macOS：
 
 ## 声明与开源协议
 
-- MiruEX 仅作为本地与自建媒体服务器的播放器客户端，不包含任何影视内容或数据源。宣传截图中的影视画面、海报与字幕仅用于界面演示，版权归各自权利方所有；如有侵权请通过 [Issues](https://github.com/Duke486/MiruEX/issues) 联系移除。
-- 基于 Meta Spatial SDK、AndroidX Media3、Jellyfin Media3 FFmpeg Decoder、Jetpack Compose、OkHttp 与 Coil 构建，采用 [GNU GPL v3](LICENSE) 协议开源。
+- MiruEX 仅为本地与自建媒体服务器的播放器客户端，不提供任何影视内容或数据源。宣传截图中的画面、海报与字幕仅用于效果展示，版权归各自权利方所有；如有侵权请通过 [Issues](https://github.com/Duke486/MiruEX/issues) 联系移除。
+- 本项目基于 Meta Spatial SDK、AndroidX Media3、Jellyfin Media3 FFmpeg Decoder、Jetpack Compose、OkHttp 与 Coil 构建，采用 [GNU GPL v3](LICENSE) 协议开源。
