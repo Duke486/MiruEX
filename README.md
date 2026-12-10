@@ -132,3 +132,7 @@ Linux / macOS：
 
 - MiruEX 仅为本地与自建媒体服务器的播放器客户端，不提供任何影视内容或数据源。宣传截图中的画面、海报与字幕仅用于效果展示，版权归各自权利方所有；如有侵权请通过 [Issues](https://github.com/Duke486/MiruEX/issues) 联系移除。
 - 本项目基于 Meta Spatial SDK、AndroidX Media3、Jellyfin Media3 FFmpeg Decoder、Jetpack Compose、OkHttp 与 Coil 构建，采用 [GNU GPL v3](LICENSE) 协议开源。
+
+---
+
+感谢 [LINUX DO](https://linux.do) 社区的交流与支持。
