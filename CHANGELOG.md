@@ -2,6 +2,34 @@
 
 本文件记录 MiruEX 的所有正式公开发布版本。
 
+## [v1.1.1] - 2026-12-10
+
+聚焦 **空间生命周期与播放稳定性**、**安全与隐私锁加固** 及 **Quest 3 90Hz 渲染与大库性能优化** 的全面稳定性维护版本。
+
+### 稳定性与 Bug 修复
+- **空间引擎与 OpenXR 生命周期加固**
+  - 新增 `MainActivity.onSpatialShutdown()` 幂等清理，修复退出应用时底层 OpenXR / Scene 提前释放导致的原生资源竞争；优化 `onSessionStateChanged()` 会话切换与退出暂停逻辑，杜绝退出或摘下头显后后台继续放音拉流。
+  - 强化 `VideoAmbientSurfaceTee` 对 `eglSwapBuffers` / `eglQuerySurface` 失败的自动直出回退，修复切集复用 Tee 时的跨线程状态重置竞态与 `releaseBlocking()` 优先入队清理。
+  - 修复退出影院氛围模式回到透视模式后手柄与虚拟手模型未恢复默认环境光导致变暗的问题；修复 `ControllerDriftFilter` 模拟摇杆路径绕过入场防漂移校验的问题，防抖计时全面切换为单调时钟。
+- **播放器与 `libass` 字幕引擎稳定性**
+  - 修复多 ASS 轨切集时的原生 `AssTrack` 句柄泄漏与 `AssRender` 误释放导致后续字幕失活的问题，并将 `libass` 清理下沉至独立串行后台线程避免主线程抢锁卡顿；修复 `SpatialLibassSubtitleView` 快速卸载重附着时的并发竞态。
+  - 收窄外挂字幕自动降级条件，不再因普通视频超时/解码异常误删有效外挂字幕；补齐外挂字幕 `dav://`/`davs://` 与特殊字符 URL 规范化。
+  - 修复拖动进度/停止播放取消请求时误驱逐 302 直连缓存的问题；强化跨源重定向同源校验（补齐协议 `scheme` 校验，防止 HTTPS → HTTP 降级泄露鉴权头）。
+- **WebDAV / Emby / 刮削与状态并发修复**
+  - 修复 `WebDavClient` Digest `stale=true` 潜在死循环与含 Emoji/增补字符路径的百分号解码损坏；修复整盘 `"/"` 刷新跳过子目录的问题。
+  - 修复 `InfuseFilenameParser` 文件名正则回溯风险（ReDoS）与连字符片名（如 `Spider-Man`）被截断的问题；修复 `AiMetadataFallbackClient` 非法地址配置导致整批刮削中断的问题。
+  - 为 `EmbyApiClient` 开启 `coerceInputValues = true` 兼容显式 `null` 字段，并在起播与字幕解析中同步适配根路径反代与 URL 参数编码。
+  - 修复 `PlayerHudPanel` 拖动进度条期间切换状态导致进度永久冻结的问题；修复 `antiDriftScrollGuard` 悬停重启协程、`CinemaViewModel` 并发起播/切集/跨线程 Repo 池竞态与 `CancellationException` 误吞问题。
+- **安全、隐私锁与语音搜索加固**
+  - 加固 `LanConfigServer`：移除通配 CORS 并增加跨站请求与一次性会话 Token 校验、捕获浏览器空闲预连接超时防炸服、保存配置时严格保留 `isLocked` 隐私锁状态并采用原子写入。
+  - 补齐 `CinemaViewModel` 各设置/扫库/删服入口的隐私锁门禁；强化 `EncryptedConfigStore` 在 Keystore 瞬时异常下防止覆写清空原有配置；补盲 `LogRedactor` JSON/Token 凭据脱敏并在 Release 禁用 Logcat 调试打印。
+  - 修复豆包语音搜索 `AudioRecord` 跨线程并发释放竞态、Fallback 旧 WebSocket 误杀新会话及 GZIP 解压上限防护。
+
+### Quest 3 90Hz 性能与内存优化
+- **多面板重组降压**：裁剪空间同步层与 5 块空间面板的高频时钟、语音波形与 VR 立体遥测订阅，大幅降低隐藏面板与播控栏空转重绘；优化非 `libass` 文本字幕为单遍自定义布局并收窄离屏合成层范围。
+- **VR180 对焦与 ASS 字幕算法加速**：`StereoDisparityAnalyzer` 引入零分配 2D 积分图（Summed-Area Tables）大幅压缩 GL 线程块匹配计算量，取消拖动对焦强度滑块时的同步 `glReadPixels` 停顿；`EnhancedAssSubtitleParser` 升级为 $O(N \log N)$ 扫描线切片。
+- **大库 I/O 与内存治理**：将 WebDAV 播放进度拆分为独立轻量化侧车文件，消除播放心跳重写全库大 JSON 快照的开销；扫库切换为 $O(1)$ 资产索引并移出互斥锁外落盘，为会话缓存增加 LRU 上限保护。
+
 ## [v1.1.0] - 2026-12-10
 
 面向 Meta Quest 3 / 3S / Pro / 2（Horizon OS v69+）的重大功能更新，聚焦 **原生字幕与画质引擎**、**VR180 近距自动对焦**、**Quest 3 裸手追踪交互** 与 **冷启动速度优化**。
