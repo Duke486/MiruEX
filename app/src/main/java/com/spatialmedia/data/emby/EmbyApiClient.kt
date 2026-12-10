@@ -7,6 +7,7 @@ import com.spatialmedia.domain.ServerAddressHelper
 import com.spatialmedia.domain.ServerConfig
 import com.spatialmedia.domain.SortDirection
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.encodeToString
@@ -19,6 +20,8 @@ import okhttp3.OkHttpClient
 import okhttp3.Protocol
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.ResponseBody
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 import java.net.ConnectException
 import java.net.NoRouteToHostException
@@ -746,11 +749,16 @@ class EmbyApiClient(
             val request = requestFactory(candidateUrl, forceClose)
             val client = if (forceHttp1) http1FallbackClient else resilientClient
             val startNs = System.nanoTime()
+            val call = client.newCall(request)
+            val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+                if (cause != null) {
+                    call.cancel()
+                }
+            }
             try {
-                client.newCall(request).execute().use { response ->
+                call.execute().use { response ->
                     val latencyMs = (System.nanoTime() - startNs) / 1_000_000L
                     val statusCode = response.code
-                    val responseBody = response.body?.string().orEmpty()
 
                     val safeOrigin = "${request.url.scheme}://${request.url.host}:${request.url.port}"
                     logger.log(
@@ -765,7 +773,12 @@ class EmbyApiClient(
                             message = "Emby request failed ($endpointCategory) with HTTP $statusCode"
                         )
                     }
-                    return@withContext responseBody
+                    return@withContext readBoundedUtf8(
+                        body = response.body,
+                        maxBytes = MAX_JSON_RESPONSE_BYTES,
+                        endpointCategory = endpointCategory,
+                        statusCode = statusCode
+                    )
                 }
             } catch (e: EmbyApiException) {
                 throw e
@@ -794,10 +807,48 @@ class EmbyApiClient(
                     e
                 )
                 throw e
+            } finally {
+                cancelHandle?.dispose()
             }
         }
         @Suppress("UNREACHABLE_CODE")
         error("Unreachable")
+    }
+
+    private fun readBoundedUtf8(
+        body: ResponseBody?,
+        maxBytes: Long,
+        endpointCategory: String,
+        statusCode: Int
+    ): String {
+        if (body == null) return ""
+        val declaredLength = body.contentLength()
+        if (declaredLength > maxBytes) {
+            throw EmbyApiException(
+                statusCode = statusCode,
+                endpointCategory = endpointCategory,
+                message = "Emby response exceeds safe limit ($declaredLength > $maxBytes bytes)"
+            )
+        }
+        val stream = body.byteStream()
+        val initialCap = if (declaredLength in 1L..65536L) declaredLength.toInt() else 8192
+        val output = ByteArrayOutputStream(initialCap)
+        val buffer = ByteArray(8192)
+        var total = 0L
+        while (true) {
+            val read = stream.read(buffer)
+            if (read == -1) break
+            total += read
+            if (total > maxBytes) {
+                throw EmbyApiException(
+                    statusCode = statusCode,
+                    endpointCategory = endpointCategory,
+                    message = "Emby response exceeds safe limit (>$maxBytes bytes)"
+                )
+            }
+            output.write(buffer, 0, read)
+        }
+        return output.toString(Charsets.UTF_8.name())
     }
 
     private fun isFailFastTransportError(io: IOException): Boolean {
@@ -919,6 +970,7 @@ class EmbyApiClient(
     companion object {
         private const val TAG = "EmbyApi"
         private const val MAX_TRANSIENT_SOCKET_RETRIES = 1
+        private const val MAX_JSON_RESPONSE_BYTES = 16L * 1024L * 1024L
         private val PATH_FALLBACK_ENDPOINTS = setOf(
             "auth",
             "views",

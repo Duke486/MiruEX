@@ -23,6 +23,16 @@ object ThumbstickScrollAxisFilter {
     @Volatile
     var suppressScrollForBrowserDrag: Boolean = false
 
+    private class SinglePointerScratch {
+        val axes = FloatArray(2)
+        val properties = arrayOf(MotionEvent.PointerProperties())
+        val coords = arrayOf(MotionEvent.PointerCoords())
+    }
+
+    private val singlePointerScratch = object : ThreadLocal<SinglePointerScratch>() {
+        override fun initialValue(): SinglePointerScratch = SinglePointerScratch()
+    }
+
     /**
      * 纯 Kotlin 轴向裁剪算法（支持 JVM 单元测试直测，零 Android 依赖）。
      *
@@ -43,9 +53,38 @@ object ThumbstickScrollAxisFilter {
         }
     }
 
+    private fun filterAxesInto(horizontal: Float, vertical: Float, outAxes: FloatArray) {
+        val h = if (horizontal.isFinite() && abs(horizontal) >= AXIS_NOISE_EPSILON) horizontal else 0f
+        val v = if (vertical.isFinite() && abs(vertical) >= AXIS_NOISE_EPSILON) vertical else 0f
+
+        when {
+            h == 0f && v == 0f -> {
+                outAxes[0] = 0f
+                outAxes[1] = 0f
+            }
+            h == 0f -> {
+                outAxes[0] = 0f
+                outAxes[1] = v
+            }
+            v == 0f -> {
+                outAxes[0] = h
+                outAxes[1] = 0f
+            }
+            abs(v) >= abs(h) * VERTICAL_PRIORITY_RATIO -> {
+                outAxes[0] = 0f
+                outAxes[1] = v
+            }
+            else -> {
+                outAxes[0] = h
+                outAxes[1] = 0f
+            }
+        }
+    }
+
     /**
      * 对 Android `ACTION_SCROLL` 事件应用轴向主锁并转发给 [dispatch]。
-     * 若原事件非 `ACTION_SCROLL` 或已为纯单轴事件，零分配直接透传；若过滤后双轴均为 0 则吞掉漂移噪声。
+     * 若原事件非 `ACTION_SCROLL` 或已为纯单轴事件，零分配直接透传；若过滤后双轴均为 0 则吞掉漂移噪声；
+     * 单指针斜向摇杆滚动复用线程局部 `PointerProperties`/`PointerCoords` 缓冲实现 90Hz 零堆分配。
      */
     fun dispatchFilteredScroll(
         event: MotionEvent,
@@ -60,13 +99,18 @@ object ThumbstickScrollAxisFilter {
 
         val rawH = event.getAxisValue(MotionEvent.AXIS_HSCROLL)
         val rawV = event.getAxisValue(MotionEvent.AXIS_VSCROLL)
-        val (driftCleanH, driftCleanV) = ControllerDriftFilter.filterPanelScroll(
+        val scratch = singlePointerScratch.get()!!
+        val axes = scratch.axes
+        ControllerDriftFilter.filterPanelScrollInto(
             deviceId = event.deviceId,
             rawH = rawH,
             rawV = rawV,
-            nowMs = ControllerDriftFilter.monotonicNowMs()
+            nowMs = ControllerDriftFilter.monotonicNowMs(),
+            outAxes = axes
         )
-        val (cleanH, cleanV) = filterAxes(driftCleanH, driftCleanV)
+        filterAxesInto(axes[0], axes[1], axes)
+        val cleanH = axes[0]
+        val cleanV = axes[1]
 
         if (cleanH == 0f && cleanV == 0f) {
             return true
@@ -76,15 +120,30 @@ object ThumbstickScrollAxisFilter {
         }
 
         val pointerCount = event.pointerCount
-        val properties = Array(pointerCount) { idx ->
-            MotionEvent.PointerProperties().also { event.getPointerProperties(idx, it) }
-        }
-        val coords = Array(pointerCount) { idx ->
-            MotionEvent.PointerCoords().also {
-                event.getPointerCoords(idx, it)
-                if (idx == 0) {
-                    it.setAxisValue(MotionEvent.AXIS_HSCROLL, cleanH)
-                    it.setAxisValue(MotionEvent.AXIS_VSCROLL, cleanV)
+        val properties: Array<MotionEvent.PointerProperties>
+        val coords: Array<MotionEvent.PointerCoords>
+        if (pointerCount == 1) {
+            properties = scratch.properties
+            coords = scratch.coords
+            val prop0 = properties[0]
+            prop0.clear()
+            event.getPointerProperties(0, prop0)
+            val coord0 = coords[0]
+            coord0.clear()
+            event.getPointerCoords(0, coord0)
+            coord0.setAxisValue(MotionEvent.AXIS_HSCROLL, cleanH)
+            coord0.setAxisValue(MotionEvent.AXIS_VSCROLL, cleanV)
+        } else {
+            properties = Array(pointerCount) { idx ->
+                MotionEvent.PointerProperties().also { event.getPointerProperties(idx, it) }
+            }
+            coords = Array(pointerCount) { idx ->
+                MotionEvent.PointerCoords().also {
+                    event.getPointerCoords(idx, it)
+                    if (idx == 0) {
+                        it.setAxisValue(MotionEvent.AXIS_HSCROLL, cleanH)
+                        it.setAxisValue(MotionEvent.AXIS_VSCROLL, cleanV)
+                    }
                 }
             }
         }

@@ -31,11 +31,14 @@ object ControllerDriftFilter {
     private const val NOMINAL_FULL_SCROLL_DELTA = 0.26f
 
     data class AnalogStickSample(
-        val x: Float,
-        val y: Float,
-        val magnitude: Float,
-        val timestampMs: Long
-    )
+        @Volatile var x: Float,
+        @Volatile var y: Float,
+        @Volatile var magnitude: Float,
+        @Volatile var timestampMs: Long
+    ) {
+        @Volatile
+        internal var active: Boolean = true
+    }
 
     private class PlaybackHandGuard {
         var lastRawMask: Int = 0
@@ -89,12 +92,33 @@ object ControllerDriftFilter {
         val sy = if (scrollY.isFinite()) scrollY.coerceIn(-1f, 1f) else 0f
         val mag = hypot(sx.toDouble(), sy.toDouble()).toFloat().coerceIn(0f, 1f)
         val deviceId = entityId.toInt()
-        latestAnalogSamples[deviceId] = AnalogStickSample(
-            x = sx,
-            y = sy,
-            magnitude = mag,
-            timestampMs = nowMs
-        )
+        val existingSample = latestAnalogSamples[deviceId]
+        if (existingSample != null) {
+            synchronized(existingSample) {
+                existingSample.x = sx
+                existingSample.y = sy
+                existingSample.magnitude = mag
+                existingSample.timestampMs = nowMs
+                existingSample.active = true
+            }
+        } else {
+            val created = AnalogStickSample(
+                x = sx,
+                y = sy,
+                magnitude = mag,
+                timestampMs = nowMs
+            )
+            val raced = latestAnalogSamples.putIfAbsent(deviceId, created)
+            if (raced != null) {
+                synchronized(raced) {
+                    raced.x = sx
+                    raced.y = sy
+                    raced.magnitude = mag
+                    raced.timestampMs = nowMs
+                    raced.active = true
+                }
+            }
+        }
         val isLeft = entityHandMap[deviceId]
         if (isLeft != null) {
             val dzPercent = deadzonePercentForHand(isLeft)
@@ -105,7 +129,10 @@ object ControllerDriftFilter {
     }
 
     fun clearAnalogScrollSample(entityId: Long) {
-        latestAnalogSamples.remove(entityId.toInt())
+        val sample = latestAnalogSamples[entityId.toInt()] ?: return
+        synchronized(sample) {
+            sample.active = false
+        }
     }
 
     /**
@@ -143,8 +170,25 @@ object ControllerDriftFilter {
         ttlMs: Long = PLAYBACK_ANALOG_TTL_MS
     ): AnalogStickSample? {
         val sample = latestAnalogSamples[entityId.toInt()] ?: return null
-        val age = nowMs - sample.timestampMs
-        return if (age in 0L..ttlMs) sample else null
+        val isFresh = synchronized(sample) {
+            sample.active && (nowMs - sample.timestampMs) in 0L..ttlMs
+        }
+        return if (isFresh) sample else null
+    }
+
+    private fun readFreshSampleMagnitude(
+        deviceId: Int,
+        nowMs: Long,
+        ttlMs: Long
+    ): Float {
+        val sample = latestAnalogSamples[deviceId] ?: return -1f
+        return synchronized(sample) {
+            if (sample.active && (nowMs - sample.timestampMs) in 0L..ttlMs) {
+                sample.magnitude
+            } else {
+                -1f
+            }
+        }
     }
 
     fun isHandAntiDriftActive(isLeftHand: Boolean): Boolean {
@@ -183,9 +227,9 @@ object ControllerDriftFilter {
         if (deadzonePercent >= 100) return 0f to 0f
 
         val deadzone = deadzonePercent / 100f
-        val sample = latestAnalogSamples[deviceId]
-        val mag = if (sample != null && (nowMs - sample.timestampMs) in 0L..ANALOG_SAMPLE_TTL_MS) {
-            sample.magnitude
+        val sampleMag = readFreshSampleMagnitude(deviceId, nowMs, ANALOG_SAMPLE_TTL_MS)
+        val mag = if (sampleMag >= 0f) {
+            sampleMag
         } else {
             val rawMag = hypot(rawH.toDouble(), rawV.toDouble()).toFloat()
             (rawMag / NOMINAL_FULL_SCROLL_DELTA).coerceIn(0f, 1f)
@@ -197,6 +241,61 @@ object ControllerDriftFilter {
         val remappedMag = ((mag - deadzone) / (1f - deadzone)).coerceIn(0f, 1f)
         val scale = (remappedMag / mag).coerceIn(0f, 1f)
         return (rawH * scale) to (rawV * scale)
+    }
+
+    /**
+     * 零分配版本：将按左右手隔离抗漂移过滤后的 `(h, v)` 写入调用方复用的 `outAxes`（长度 >= 2）。
+     */
+    internal fun filterPanelScrollInto(
+        deviceId: Int,
+        rawH: Float,
+        rawV: Float,
+        nowMs: Long = monotonicNowMs(),
+        outAxes: FloatArray
+    ) {
+        val cfg = config
+        if (!cfg.leftEnabled && !cfg.rightEnabled) {
+            outAxes[0] = rawH
+            outAxes[1] = rawV
+            return
+        }
+
+        val isLeft = entityHandMap[deviceId]
+        if (isLeft == null) {
+            outAxes[0] = rawH
+            outAxes[1] = rawV
+            return
+        }
+        val deadzonePercent = deadzonePercentForHand(isLeft)
+        if (deadzonePercent <= 0) {
+            outAxes[0] = rawH
+            outAxes[1] = rawV
+            return
+        }
+        if (deadzonePercent >= 100) {
+            outAxes[0] = 0f
+            outAxes[1] = 0f
+            return
+        }
+
+        val deadzone = deadzonePercent / 100f
+        val sampleMag = readFreshSampleMagnitude(deviceId, nowMs, ANALOG_SAMPLE_TTL_MS)
+        val mag = if (sampleMag >= 0f) {
+            sampleMag
+        } else {
+            val rawMag = hypot(rawH.toDouble(), rawV.toDouble()).toFloat()
+            (rawMag / NOMINAL_FULL_SCROLL_DELTA).coerceIn(0f, 1f)
+        }
+
+        if (mag <= deadzone) {
+            outAxes[0] = 0f
+            outAxes[1] = 0f
+            return
+        }
+        val remappedMag = ((mag - deadzone) / (1f - deadzone)).coerceIn(0f, 1f)
+        val scale = (remappedMag / mag).coerceIn(0f, 1f)
+        outAxes[0] = rawH * scale
+        outAxes[1] = rawV * scale
     }
 
     /**
@@ -226,9 +325,9 @@ object ControllerDriftFilter {
             if (deadzonePercent >= 100) {
                 continue
             }
-            val sample = latestAnalogSamples[entityId.toInt()]
-            val mag = if (sample != null && (nowMs - sample.timestampMs) in 0L..ANALOG_SAMPLE_TTL_MS) {
-                sample.magnitude
+            val sampleMag = readFreshSampleMagnitude(entityId.toInt(), nowMs, ANALOG_SAMPLE_TTL_MS)
+            val mag = if (sampleMag >= 0f) {
+                sampleMag
             } else {
                 val rawMag = hypot(deltaX.toDouble(), deltaY.toDouble()).toFloat()
                 (rawMag / NOMINAL_FULL_SCROLL_DELTA).coerceIn(0f, 1f)
@@ -301,13 +400,11 @@ object ControllerDriftFilter {
             }
 
             // 若有近期模拟摇杆幅值样本，直接用精确死区比值裁决
-            val sample = latestAnalogSamples[entityId.toInt()]
-            if (sample != null && (nowMs - sample.timestampMs) in 0L..ANALOG_SAMPLE_TTL_MS) {
-                if (sample.magnitude <= deadzonePercent / 100f) {
-                    guard.lastRawMask = 0
-                    guard.activeSinceMs = 0L
-                    return 0
-                }
+            val sampleMag = readFreshSampleMagnitude(entityId.toInt(), nowMs, ANALOG_SAMPLE_TTL_MS)
+            if (sampleMag >= 0f && sampleMag <= deadzonePercent / 100f) {
+                guard.lastRawMask = 0
+                guard.activeSinceMs = 0L
+                return 0
             }
 
             // 按屏蔽比例动态计算短抖动确认窗口（25ms .. 280ms），有效过滤瞬时微小漂移毛刺

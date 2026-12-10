@@ -3,6 +3,8 @@ package com.spatialmedia.data.scraper
 import com.spatialmedia.domain.DiagnosticLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -15,6 +17,9 @@ import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
+import okhttp3.ResponseBody
+import java.io.ByteArrayOutputStream
+import java.io.IOException
 import java.time.Clock
 import java.time.LocalDate
 
@@ -195,29 +200,63 @@ class AiMetadataFallbackClient(
             val estimatedCompletionTokens = batch.size * ESTIMATED_OUTPUT_TOKENS_PER_ITEM
             val estimatedTotalTokens = estimatedPromptTokens + estimatedCompletionTokens
 
-            val allowed = synchronized(budgetLock) {
+            val reservedDateKey: String? = synchronized(budgetLock) {
                 rolloverBudgetIfNeededLocked()
                 if (budgetState.isExhausted || budgetState.usedTokens + estimatedTotalTokens > budgetState.dailyLimitTokens) {
                     budgetState = budgetState.copy(skippedBatchCount = budgetState.skippedBatchCount + 1)
-                    false
+                    null
                 } else {
-                    true
+                    budgetState = budgetState.copy(
+                        usedTokens = budgetState.usedTokens + estimatedTotalTokens
+                    )
+                    budgetState.dateKey
                 }
             }
 
-            if (!allowed) {
+            if (reservedDateKey == null) {
                 logger?.log(TAG, "AI 每日 Token 预算已达上限，自动跳过本批次（共 ${batch.size} 项）")
                 break
             }
 
-            val batchResult = executeSingleBatch(
-                config = config,
-                userPrompt = userPrompt,
-                estimatedPromptTokens = estimatedPromptTokens
-            )
-            batchResult.forEach { suggestion ->
-                if (suggestion.id.isNotBlank() && suggestion.title.isNotBlank()) {
-                    aggregated[suggestion.id] = suggestion
+            var reconciled = false
+            try {
+                val (batchResult, actualTokens) = executeSingleBatch(
+                    config = config,
+                    userPrompt = userPrompt,
+                    estimatedPromptTokens = estimatedPromptTokens
+                )
+                if (actualTokens != null) {
+                    synchronized(budgetLock) {
+                        rolloverBudgetIfNeededLocked()
+                        budgetState = if (budgetState.dateKey == reservedDateKey) {
+                            budgetState.copy(
+                                usedTokens = (budgetState.usedTokens - estimatedTotalTokens + actualTokens).coerceAtLeast(0),
+                                requestCount = budgetState.requestCount + 1
+                            )
+                        } else {
+                            budgetState.copy(
+                                usedTokens = budgetState.usedTokens + actualTokens,
+                                requestCount = budgetState.requestCount + 1
+                            )
+                        }
+                        reconciled = true
+                    }
+                }
+                batchResult.forEach { suggestion ->
+                    if (suggestion.id.isNotBlank() && suggestion.title.isNotBlank()) {
+                        aggregated[suggestion.id] = suggestion
+                    }
+                }
+            } finally {
+                if (!reconciled) {
+                    synchronized(budgetLock) {
+                        rolloverBudgetIfNeededLocked()
+                        if (budgetState.dateKey == reservedDateKey) {
+                            budgetState = budgetState.copy(
+                                usedTokens = (budgetState.usedTokens - estimatedTotalTokens).coerceAtLeast(0)
+                            )
+                        }
+                    }
                 }
             }
         }
@@ -229,7 +268,7 @@ class AiMetadataFallbackClient(
         config: AiClientConfig,
         userPrompt: String,
         estimatedPromptTokens: Int
-    ): List<AiParsedSuggestion> {
+    ): Pair<List<AiParsedSuggestion>, Int?> {
         val endpointUrl = resolveCompletionsEndpoint(config.baseUrl)
         val payload = json.encodeToString(
             ChatCompletionsRequest(
@@ -243,29 +282,36 @@ class AiMetadataFallbackClient(
         )
 
         val responseText = withContext(Dispatchers.IO) {
+            val request = Request.Builder()
+                .url(endpointUrl)
+                .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                .header("Authorization", "Bearer ${config.apiKey.trim()}")
+                .header("Content-Type", "application/json")
+                .header("Accept", "application/json")
+                .build()
+            val call = okHttpClient.newCall(request)
+            val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+                if (cause != null) {
+                    call.cancel()
+                }
+            }
             try {
-                val request = Request.Builder()
-                    .url(endpointUrl)
-                    .post(payload.toRequestBody(JSON_MEDIA_TYPE))
-                    .header("Authorization", "Bearer ${config.apiKey.trim()}")
-                    .header("Content-Type", "application/json")
-                    .header("Accept", "application/json")
-                    .build()
-
-                okHttpClient.newCall(request).execute().use { response ->
-                    val body = response.body?.string().orEmpty()
+                call.execute().use { response ->
                     if (!response.isSuccessful) {
                         logger?.log(TAG, "AI 兜底接口返回非成功状态码 status=${response.code}，已自动降级")
                         return@withContext null
                     }
-                    body
+                    readBoundedUtf8(response.body, MAX_JSON_RESPONSE_BYTES)
                 }
             } catch (e: Exception) {
+                coroutineContext.ensureActive()
                 if (e is CancellationException) throw e
                 logger?.log(TAG, "AI 兜底网络请求失败，已自动降级", e)
                 null
+            } finally {
+                cancelHandle?.dispose()
             }
-        } ?: return emptyList()
+        } ?: return emptyList<AiParsedSuggestion>() to null
 
         return try {
             val parsedResponse = json.decodeFromString<ChatCompletionsResponse>(responseText)
@@ -273,20 +319,35 @@ class AiMetadataFallbackClient(
             val actualTokens = parsedResponse.usage?.totalTokens?.takeIf { it > 0 }
                 ?: (estimatedPromptTokens + estimateTokens(content))
 
-            synchronized(budgetLock) {
-                rolloverBudgetIfNeededLocked()
-                budgetState = budgetState.copy(
-                    usedTokens = budgetState.usedTokens + actualTokens,
-                    requestCount = budgetState.requestCount + 1
-                )
-            }
-
-            parseSuggestionsFromContent(content)
+            parseSuggestionsFromContent(content) to actualTokens
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             logger?.log(TAG, "AI 兜底响应 JSON 解析失败，已自动降级", e)
-            emptyList()
+            emptyList<AiParsedSuggestion>() to null
         }
+    }
+
+    private fun readBoundedUtf8(body: ResponseBody?, maxBytes: Long): String {
+        if (body == null) return ""
+        val declaredLength = body.contentLength()
+        if (declaredLength > maxBytes) {
+            throw IOException("AI 响应体积超出安全上限（$declaredLength > $maxBytes 字节）")
+        }
+        val stream = body.byteStream()
+        val initialCap = if (declaredLength in 1L..65536L) declaredLength.toInt() else 8192
+        val output = ByteArrayOutputStream(initialCap)
+        val buffer = ByteArray(8192)
+        var total = 0L
+        while (true) {
+            val read = stream.read(buffer)
+            if (read == -1) break
+            total += read
+            if (total > maxBytes) {
+                throw IOException("AI 响应体积超出安全上限（>$maxBytes 字节）")
+            }
+            output.write(buffer, 0, read)
+        }
+        return output.toString(Charsets.UTF_8.name())
     }
 
     /**
@@ -361,6 +422,7 @@ class AiMetadataFallbackClient(
         private const val REDACTED_MODEL_LABEL = "自定义模型"
         private const val MAX_MODEL_LABEL_LENGTH = 48
         private const val ESTIMATED_OUTPUT_TOKENS_PER_ITEM = 60
+        private const val MAX_JSON_RESPONSE_BYTES = 16L * 1024L * 1024L
         private val JSON_MEDIA_TYPE = "application/json; charset=utf-8".toMediaType()
 
         private val CODE_FENCE_REGEX = Regex(

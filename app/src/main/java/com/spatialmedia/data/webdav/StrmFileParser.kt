@@ -14,7 +14,9 @@ data class ParsedStrmTarget(
     val primaryUrl: String,
     val fallbackUrls: List<String> = emptyList(),
     val inlineHeaders: Map<String, String> = emptyMap(),
-    val userAgentOverride: String? = null
+    val userAgentOverride: String? = null,
+    val fallbackHeadersByUrl: Map<String, Map<String, String>> = emptyMap(),
+    val fallbackUserAgentByUrl: Map<String, String> = emptyMap()
 )
 
 /**
@@ -56,10 +58,32 @@ object StrmFileParser {
         if (resolvedEntries.isEmpty()) return null
 
         val first = resolvedEntries.first()
-        val fallbacks = resolvedEntries.drop(1)
-            .map { it.first }
-            .filter { it != first.first }
-            .distinct()
+        val seenUrls = LinkedHashSet<String>().apply { add(first.first) }
+        val fallbacks = mutableListOf<String>()
+        val fallbackHeadersByUrl = LinkedHashMap<String, Map<String, String>>()
+        val fallbackUserAgentByUrl = LinkedHashMap<String, String>()
+
+        for ((fbUrl, fbRawHeaders) in resolvedEntries.drop(1)) {
+            if (!seenUrls.add(fbUrl)) continue
+            fallbacks += fbUrl
+            if (fbRawHeaders.isNotEmpty()) {
+                val fbHeaders = LinkedHashMap<String, String>()
+                var fbUa: String? = null
+                for ((key, value) in fbRawHeaders) {
+                    if (key.equals("User-Agent", ignoreCase = true)) {
+                        fbUa = value
+                    } else {
+                        fbHeaders[key] = value
+                    }
+                }
+                if (fbHeaders.isNotEmpty()) {
+                    fallbackHeadersByUrl[fbUrl] = fbHeaders
+                }
+                if (!fbUa.isNullOrBlank()) {
+                    fallbackUserAgentByUrl[fbUrl] = fbUa
+                }
+            }
+        }
 
         val mergedHeaders = LinkedHashMap<String, String>()
         var uaOverride: String? = null
@@ -75,7 +99,9 @@ object StrmFileParser {
             primaryUrl = first.first,
             fallbackUrls = fallbacks,
             inlineHeaders = mergedHeaders,
-            userAgentOverride = uaOverride
+            userAgentOverride = uaOverride,
+            fallbackHeadersByUrl = fallbackHeadersByUrl,
+            fallbackUserAgentByUrl = fallbackUserAgentByUrl
         )
     }
 
@@ -142,14 +168,17 @@ object StrmFileParser {
 
     internal fun resolveRelativeWebDavPath(relativeOrAbsolutePath: String, strmPath: String): String {
         val cleaned = relativeOrAbsolutePath.replace('\\', '/')
-        val combined = if (cleaned.startsWith("/")) {
-            cleaned
-        } else {
-            val parent = WebDavResource(path = WebDavPathUtils.normalizePath(strmPath), isDirectory = false).parentPath
-            if (parent == "/") "/$cleaned" else "$parent/$cleaned"
-        }
         val stack = ArrayDeque<String>()
-        for (segment in combined.split('/')) {
+        if (!cleaned.startsWith("/")) {
+            val parent = WebDavResource(path = WebDavPathUtils.normalizePath(strmPath), isDirectory = false).parentPath
+            for (segment in parent.split('/')) {
+                if (segment.isNotEmpty()) {
+                    stack.addLast(segment)
+                }
+            }
+        }
+        for (rawSegment in cleaned.split('/')) {
+            val segment = WebDavClient.percentDecode(rawSegment)
             when {
                 segment.isEmpty() || segment == "." -> continue
                 segment == ".." -> if (stack.isNotEmpty()) stack.removeLast()

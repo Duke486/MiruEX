@@ -2,6 +2,8 @@ package com.spatialmedia.data.scraper
 
 import com.spatialmedia.data.security.RedactingDiagnosticLogger
 import com.spatialmedia.domain.MediaType
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.test.runTest
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.Dispatcher
@@ -1033,5 +1035,99 @@ class HybridScraperEngineTest {
         )
         assertFalse(quotaBatch.results.getValue("q-1").aiInvolved)
         assertEquals("未能匹配（保留文件名）", quotaBatch.results.getValue("q-1").aiDetail)
+    }
+
+    @Test
+    fun `TmdbApiClient retries 429 honoring capped Retry-After and skips en-US fallback when top match is complete`() = runTest {
+        val recordedDelays = mutableListOf<Long>()
+        val client = TmdbApiClient(
+            okHttpClient = okHttpClient,
+            apiKey = "test-tmdb-key-123",
+            baseUrl = tmdbServer.url("/3").toString().trimEnd('/'),
+            logger = logger,
+            delayFn = { ms -> recordedDelays += ms }
+        )
+
+        tmdbServer.enqueue(MockResponse().setResponseCode(429).addHeader("Retry-After", "10"))
+        tmdbServer.enqueue(MockResponse().setResponseCode(429))
+        tmdbServer.enqueue(
+            MockResponse().setResponseCode(200).setBody(
+                """
+                {
+                  "page": 1,
+                  "total_results": 2,
+                  "results": [
+                    {
+                      "id": 27205,
+                      "title": "盗梦空间",
+                      "original_title": "Inception",
+                      "overview": "完整的中文简介",
+                      "release_date": "2010-07-15",
+                      "vote_average": 8.4,
+                      "popularity": 150.0,
+                      "poster_path": "/inception.jpg"
+                    },
+                    {
+                      "id": 99999,
+                      "title": "冷门条目",
+                      "original_title": "Obscure Entry",
+                      "overview": "",
+                      "release_date": "2010-01-01",
+                      "popularity": 1.0
+                    }
+                  ]
+                }
+                """.trimIndent()
+            )
+        )
+
+        val results = client.searchMovie("Inception", year = 2010)
+        assertEquals(2, results.size)
+        assertEquals("盗梦空间", results.first().title)
+        assertEquals(listOf(3000L, 1000L), recordedDelays)
+        // 2 次 429 + 1 次成功，且首条已有完整标题与简介，不得触发冗余 en-US 回退请求
+        assertEquals(3, tmdbServer.requestCount)
+    }
+
+    @Test
+    fun `AiMetadataFallbackClient prevents concurrent token budget TOCTOU overrun via atomic reservation`() = runTest {
+        val handledRequests = AtomicInteger(0)
+        aiServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                handledRequests.incrementAndGet()
+                Thread.sleep(120)
+                return MockResponse().setResponseCode(200).setBody(
+                    """
+                    {
+                      "choices": [
+                        {
+                          "message": {
+                            "role": "assistant",
+                            "content": "[{\"id\":\"c-1\",\"title\":\"盗梦空间\",\"year\":2010,\"media_type\":\"movie\",\"confidence\":0.95}]"
+                          }
+                        }
+                      ],
+                      "usage": { "total_tokens": 350 }
+                    }
+                    """.trimIndent()
+                )
+            }
+        }
+
+        // 预算仅足够 1 批估算（约 550 tokens），不足以并发放行 2 批
+        val aiClient = createAiClient(dailyTokenLimit = 800)
+        val input = listOf(AiFallbackInput(id = "c-1", relativePath = "Unsorted/mystery_01.mkv"))
+
+        val results = listOf(
+            async { aiClient.inferMetadataBatch(input) },
+            async { aiClient.inferMetadataBatch(input) }
+        ).awaitAll()
+
+        assertEquals(1, handledRequests.get())
+        assertEquals(1, results.count { it.isNotEmpty() })
+        val budget = aiClient.getTokenBudgetState()
+        assertEquals(350, budget.usedTokens)
+        assertEquals(1, budget.requestCount)
+        assertEquals(1, budget.skippedBatchCount)
     }
 }

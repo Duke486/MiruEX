@@ -73,14 +73,15 @@ try {
     }
 
     $normalizedRelPath = $KeystorePath -replace '\\', '/'
-    @(
+    $propsContent = (@(
         "# 本机 Release 签名配置（已加入 .gitignore，严禁提交到 Git！）"
         "# 请务必离线妥善备份 signing/ 与本文件，否则后续发版无法覆盖升级。"
         "storeFile=$normalizedRelPath"
         "storePassword=$storePassword"
         "keyAlias=$KeyAlias"
         "keyPassword=$keyPassword"
-    ) | Set-Content -Encoding UTF8 $keystorePropsPath
+    ) -join "`n") + "`n"
+    [System.IO.File]::WriteAllText($keystorePropsPath, $propsContent, [System.Text.UTF8Encoding]::new($false))
 
     Write-Host "[Keystore] Generated successfully!" -ForegroundColor Green
     Write-Host "  - Keystore : $normalizedRelPath (git-ignored)"

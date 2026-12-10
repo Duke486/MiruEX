@@ -44,7 +44,9 @@ object VideoProjectionDetector {
     private val VR180_TB_DIRECT = Regex(
         pattern = """$LEFT(?:VR[\s._\-]?)?(?:180(?:x180)?|180[\s._\-]180x180|F180|180F)[\s._\-]?(?:TB|OU|TAB|3DV)$RIGHT""" +
             """|$LEFT(?:TB|OU|TAB|3DV)[\s._\-]?(?:180(?:x180)?|VR180)$RIGHT""" +
-            """|(?:180\s*[°度]?\s*(?:上下|TB|OU)|上下\s*180\s*[°度]?)""",
+            """|(?<!\d)180\s*[°度]?\s*(?:TB|OU)$RIGHT""" +
+            """|(?<!\d)180\s*[°度]?\s*上下(?=$|[\s._\-\]\)/\\】）?&]|3D|分屏|立体|格式|双目|半宽|全高|半高)""" +
+            """|上下\s*180(?:\s*[°度]|(?=$|[\s._\-\]\)/\\】）?&]))""",
         option = RegexOption.IGNORE_CASE
     )
 
@@ -59,7 +61,8 @@ object VideoProjectionDetector {
     private val VR180_SBS_EXPLICIT = Regex(
         pattern = """$LEFT(?:180[\s._\-]180x180[\s._\-]3DH|180x180(?:[\s._\-]?(?:SBS|LR|3DH|DH))?|(?:VR[\s._\-]?)?180[\s._\-]?(?:SBS|LR|3DH|DH))$RIGHT""" +
             """|$LEFT(?:SBS|LR|3DH|DH)[\s._\-]?(?:180(?:x180)?|F180|VR180)$RIGHT""" +
-            """|(?:180\s*[°度]?\s*(?:左右|SBS|LR)|左右\s*180\s*[°度]?)""",
+            """|(?<!\d)180\s*[°度]?\s*(?:SBS|LR)$RIGHT""" +
+            """|(?<!\d)180\s*[°度]?\s*左右|左右\s*180(?:\s*[°度]|(?=$|[\s._\-\]\)/\\】）?&]))""",
         option = RegexOption.IGNORE_CASE
     )
 
@@ -102,7 +105,9 @@ object VideoProjectionDetector {
 
     // Bounded stereo modifiers used alongside VR180/VR360/VR tags
     private val STEREO_TB_MODIFIER = Regex(
-        pattern = """(?:^|[\s._\-\[\(/\\]|180|360)(?:TB|OU|TAB|HTAB|FTAB|3DV|TOP[\s._\-]?BOTTOM|OVER[\s._\-]?UNDER)$RIGHT|上下""",
+        pattern = """(?:^|[\s._\-\[\(/\\]|180|360)(?:TB|OU|TAB|HTAB|FTAB|3DV|TOP[\s._\-]?BOTTOM|OVER[\s._\-]?UNDER)$RIGHT""" +
+            """|上下(?:3D|分屏|立体|格式|双目|半宽|全高|半高)""" +
+            """|(?:^|[\s._\-\[\(/\\【（]|(?:180|360)\s*[°度]?|3D|VR)上下(?=$|[\s._\-\]\)/\\】）?&])""",
         option = RegexOption.IGNORE_CASE
     )
     private val STEREO_SBS_MODIFIER = Regex(

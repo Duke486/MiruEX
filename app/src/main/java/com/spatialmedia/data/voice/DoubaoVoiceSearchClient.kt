@@ -23,6 +23,7 @@ import okhttp3.Response
 import okhttp3.WebSocket
 import okhttp3.WebSocketListener
 import okio.ByteString
+import okio.ByteString.Companion.toByteString
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
@@ -199,8 +200,8 @@ class DoubaoVoiceSearchClient(
                         isLast = true,
                         useGzip = false
                     )
-                    val initSent = webSocket.send(ByteString.of(*initFrame))
-                    val audioSent = initSent && webSocket.send(ByteString.of(*emptyFinalAudio))
+                    val initSent = webSocket.send(initFrame.toByteString())
+                    val audioSent = initSent && webSocket.send(emptyFinalAudio.toByteString())
                     if (!audioSent) {
                         resultDeferred.complete(
                             Result.failure(IllegalStateException("发送语音探测请求失败，连接已中断"))
@@ -437,7 +438,7 @@ class DoubaoVoiceSearchClient(
                                 useGzip = true,
                                 endWindowSizeMs = 800
                             )
-                            val sent = ws.send(ByteString.of(*fullReq))
+                            val sent = ws.send(fullReq.toByteString())
                             if (!sent) {
                                 failSession("发送语音识别初始化请求失败")
                                 return
@@ -577,7 +578,7 @@ class DoubaoVoiceSearchClient(
                                 isLast = false,
                                 useGzip = true
                             )
-                            val ok = ws.send(ByteString.of(*frame))
+                            val ok = ws.send(frame.toByteString())
                             if (!ok) break
                         } else if (read < 0) {
                             logger.log(TAG, "AudioRecord.read returned error code=$read")
@@ -659,7 +660,7 @@ class DoubaoVoiceSearchClient(
                         isLast = true,
                         useGzip = false
                     )
-                    ws.send(ByteString.of(*lastFrame))
+                    ws.send(lastFrame.toByteString())
                 }
 
                 // 等待服务端返回最终结果，最长 1.8 秒后直接采用当前最新增量转写

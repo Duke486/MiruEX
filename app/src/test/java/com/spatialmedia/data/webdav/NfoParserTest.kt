@@ -128,4 +128,38 @@ class NfoParserTest {
         assertNull(NfoParser.parse("   \n\t  "))
         assertNull(NfoParser.parse("plain text without any nfo tags"))
     }
+
+    @Test
+    fun `preserves bare ampersands inside CDATA and decodes supplementary Unicode entities`() {
+        val cdataDomXml = """
+            <movie>
+              <title><![CDATA[Tom & Jerry]]></title>
+              <originaltitle>Fast & Furious</originaltitle>
+              <plot><![CDATA[Classic Rivalry: Cat & Mouse <original>]]></plot>
+              <year>2021</year>
+            </movie>
+        """.trimIndent()
+
+        val domMeta = NfoParser.parse(cdataDomXml)
+        assertNotNull(domMeta)
+        domMeta!!
+        assertEquals("Tom & Jerry", domMeta.title)
+        assertEquals("Fast & Furious", domMeta.originalTitle)
+        assertEquals("Classic Rivalry: Cat & Mouse <original>", domMeta.plot)
+
+        // Force fallback regex parser via malformed unclosed tag while verifying CDATA + >0xFFFF entities
+        val fallbackXml = """
+            <movie>
+              <title><![CDATA[Tom & Jerry]]></title>
+              <plot>Space &#128640; &amp; Cinema &#x1F3AC; invalid &#999999999; <broken></plot>
+              <year>2021</year>
+            </movie>
+        """.trimIndent()
+
+        val fallbackMeta = NfoParser.parse(fallbackXml)
+        assertNotNull(fallbackMeta)
+        fallbackMeta!!
+        assertEquals("Tom & Jerry", fallbackMeta.title)
+        assertEquals("Space 🚀 & Cinema 🎬 invalid &#999999999; <broken>", fallbackMeta.plot)
+    }
 }

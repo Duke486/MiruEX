@@ -1,7 +1,7 @@
 ﻿[CmdletBinding()]
 param(
-    [string]$Version = "1.0.0",
-    [int]$VersionCode = 1,
+    [string]$Version = "1.1.1",
+    [int]$VersionCode = 3,
     [switch]$SkipTests,
     [switch]$AllowUnsigned
 )
@@ -11,6 +11,18 @@ $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Push-Location $repoRoot
 
 try {
+    # Sync default version from app/build.gradle.kts when not explicitly overridden
+    $appGradleFile = Join-Path $repoRoot "app\build.gradle.kts"
+    if (Test-Path $appGradleFile) {
+        $gradleText = Get-Content -Raw -Encoding UTF8 $appGradleFile
+        if (-not $PSBoundParameters.ContainsKey("Version") -and $gradleText -match 'resolvedVersionName[^\r\n]*\?:\s*"([^"]+)"') {
+            $Version = $Matches[1]
+        }
+        if (-not $PSBoundParameters.ContainsKey("VersionCode") -and $gradleText -match 'resolvedVersionCode[^\r\n]*\?:\s*(\d+)') {
+            $VersionCode = [int]$Matches[1]
+        }
+    }
+
     Write-Host "============================================================" -ForegroundColor Cyan
     Write-Host " MiruEX Public Production Release Builder (v$Version)" -ForegroundColor Cyan
     Write-Host "============================================================" -ForegroundColor Cyan
@@ -76,19 +88,58 @@ try {
         throw "生成的 APK 为未签名包（app-release-unsigned.apk），请检查 keystore.properties 配置！"
     }
 
-    # 6. Scan compiled APK bytes against local.secrets.properties values (if present)
+    # 6. Scan compiled APK raw bytes AND uncompressed ZIP entries against local.secrets.properties values (if present)
     $secretsFile = Join-Path $repoRoot "local.secrets.properties"
     if (Test-Path $secretsFile) {
-        $apkBytes = [System.IO.File]::ReadAllBytes($sourceApk)
-        $apkAscii = [System.Text.Encoding]::ASCII.GetString($apkBytes)
+        $secretValues = New-Object System.Collections.Generic.List[string]
         foreach ($line in Get-Content $secretsFile) {
             if ($line -match '^\s*[^#][^=]*=(.+)$') {
                 $val = $Matches[1].Trim()
                 if ($val.Length -ge 8 -and $val -notmatch '^volc\.') {
-                    if ($apkAscii.Contains($val)) {
-                        throw "严重安全告警：在编译后的 Release APK 二进制中发现了本地个人密钥！已阻断发布。"
+                    $secretValues.Add($val)
+                }
+            }
+        }
+
+        if ($secretValues.Count -gt 0) {
+            $apkBytes = [System.IO.File]::ReadAllBytes($sourceApk)
+            $apkAscii = [System.Text.Encoding]::ASCII.GetString($apkBytes)
+            foreach ($val in $secretValues) {
+                if ($apkAscii.Contains($val)) {
+                    throw "严重安全告警：在编译后的 Release APK 原始二进制中发现了本地个人密钥！已阻断发布。"
+                }
+            }
+
+            Add-Type -AssemblyName System.IO.Compression.FileSystem
+            $zip = [System.IO.Compression.ZipFile]::OpenRead($sourceApk)
+            try {
+                foreach ($entry in $zip.Entries) {
+                    $entryName = $entry.FullName -replace '\\', '/'
+                    if ($entryName.EndsWith("/") -or $entry.Length -le 0) { continue }
+                    if ($entryName -notmatch '^(classes\d*\.dex|resources\.arsc|AndroidManifest\.xml|assets/.+)$') { continue }
+
+                    $stream = $entry.Open()
+                    $ms = New-Object System.IO.MemoryStream
+                    try {
+                        $stream.CopyTo($ms)
+                        $entryBytes = $ms.ToArray()
+                    }
+                    finally {
+                        $ms.Dispose()
+                        $stream.Dispose()
+                    }
+
+                    $entryUtf8 = [System.Text.Encoding]::UTF8.GetString($entryBytes)
+                    $entryUtf16 = [System.Text.Encoding]::Unicode.GetString($entryBytes)
+                    foreach ($val in $secretValues) {
+                        if ($entryUtf8.Contains($val) -or $entryUtf16.Contains($val)) {
+                            throw "严重安全告警：在编译后的 Release APK 解压条目 ($entryName) 中发现了本地个人密钥！已阻断发布。"
+                        }
                     }
                 }
+            }
+            finally {
+                $zip.Dispose()
             }
         }
     }

@@ -14,6 +14,8 @@ import com.spatialmedia.domain.SourceType
 import com.spatialmedia.domain.StereoLayout
 import com.spatialmedia.domain.VideoProjection
 import com.spatialmedia.player.VideoProjectionDetector
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.test.runTest
 import okhttp3.Credentials
 import okhttp3.OkHttpClient
@@ -1412,6 +1414,158 @@ class WebDavRepositoryTest {
         val cw = repo2.getContinueWatching().getOrThrow()
         assertEquals(1, cw.size)
         assertEquals(210_000L, cw.first().positionMs)
+    }
+
+    @Test
+    fun `orphan GC prunes deleted subdirectories and dropped favorites while negative NFO cache avoids repeated 404 fetches`() = runTest {
+        fakeDirs["/"] = "\"root-gc\"" to listOf(
+            FakeEntry("电影", isDirectory = true, etag = "\"m-v1\""),
+            FakeEntry("旧库", isDirectory = true, etag = "\"old-v1\"")
+        )
+        fakeDirs["/电影"] = "\"m-v1\"" to listOf(
+            FakeEntry("KeepMovie (2023)", isDirectory = true, etag = "\"keep-v1\""),
+            FakeEntry("DeletedMovie (2022)", isDirectory = true, etag = "\"del-v1\"")
+        )
+        fakeDirs["/电影/KeepMovie (2023)"] = "\"keep-v1\"" to listOf(
+            FakeEntry("KeepMovie.2023.mkv", isDirectory = false, size = 4_000_000L, etag = "\"kf1\""),
+            // 故意不注册 fakeFiles 模拟 404 损坏同名 NFO，验证会话负缓存
+            FakeEntry("KeepMovie.2023.nfo", isDirectory = false, size = 128L, etag = "\"broken-nfo\"")
+        )
+        fakeDirs["/电影/DeletedMovie (2022)"] = "\"del-v1\"" to listOf(
+            FakeEntry("DeletedMovie.2022.mkv", isDirectory = false, size = 4_000_000L, etag = "\"df1\""),
+            FakeEntry("movie.nfo", isDirectory = false, size = 200L, etag = "\"del-nfo\"")
+        )
+        fakeFiles["/电影/DeletedMovie (2022)/movie.nfo"] = "<movie><title>待删影片</title><year>2022</year></movie>"
+
+        fakeDirs["/旧库"] = "\"old-v1\"" to listOf(
+            FakeEntry("OldFilm.2020.mkv", isDirectory = false, size = 3_000_000L, etag = "\"of1\""),
+            FakeEntry("OldFilm.2020.nfo", isDirectory = false, size = 200L, etag = "\"of-nfo\"")
+        )
+        fakeFiles["/旧库/OldFilm.2020.nfo"] = "<movie><title>旧库影片</title><year>2020</year></movie>"
+
+        val cache = InMemoryWebDavCatalogCache()
+        val favConfig = serverConfig().copy(favoriteDirs = listOf("/电影", "/旧库"))
+        val repo = WebDavRepository(
+            initialServer = favConfig,
+            okHttpClient = okHttpClient,
+            logger = logger,
+            catalogCache = cache,
+            formatDetector = VideoProjectionDetector::detect,
+            strictFavoriteLibraries = true,
+            progressEmitThrottleMs = 0L
+        )
+
+        val initial = repo.indexLibraryProgressive(WebDavRepository.AGGREGATED_LIBRARY_ID).getOrThrow()
+        assertEquals(3, initial.size)
+        assertEquals(1, getCounts["/电影/KeepMovie (2023)/KeepMovie.2023.nfo"]?.get())
+
+        // 验证同会话 NFO 负缓存：再次经过 KeepMovie (2023) 时不重复 GET 已 404 的同名 NFO
+        repo.indexLibraryProgressive(libraryId = "/电影/KeepMovie (2023)", forceRefresh = false).getOrThrow()
+        assertEquals(
+            "同会话内已失败的 404 NFO 应命中负缓存，不重复发起 GET",
+            1,
+            getCounts["/电影/KeepMovie (2023)/KeepMovie.2023.nfo"]?.get()
+        )
+
+        // 1. 取消收藏 /旧库 -> 应保守清理 /旧库 的目录快照与 NFO 缓存，同时保留 /电影
+        repo.updateFavoriteDirs(listOf("/电影"))
+        val afterDropSnap = cache.load(favConfig.id)!!
+        assertFalse("/旧库" in afterDropSnap.directories)
+        assertFalse("/旧库/OldFilm.2020.nfo" in afterDropSnap.nfoByPath)
+        assertTrue("/电影" in afterDropSnap.directories)
+
+        // 2. 服务端删除 /电影/DeletedMovie (2022)，并重新触发增量扫描
+        fakeDirs["/电影"] = "\"m-v2\"" to listOf(
+            FakeEntry("KeepMovie (2023)", isDirectory = true, etag = "\"keep-v1\"")
+        )
+        fakeDirs.remove("/电影/DeletedMovie (2022)")
+        fakeFiles.remove("/电影/DeletedMovie (2022)/movie.nfo")
+
+        // 通过 refreshLibrary 触发重扫 -> 应清理已删除子目录与 NFO，同时清除负缓存以重试损坏 NFO
+        repo.refreshLibrary("/电影").getOrThrow()
+        val afterDeleteSnap = cache.load(favConfig.id)!!
+        assertFalse("/电影/DeletedMovie (2022)" in afterDeleteSnap.directories)
+        assertFalse("/电影/DeletedMovie (2022)/movie.nfo" in afterDeleteSnap.nfoByPath)
+        assertTrue("/电影/KeepMovie (2023)" in afterDeleteSnap.directories)
+        assertEquals(2, getCounts["/电影/KeepMovie (2023)/KeepMovie.2023.nfo"]?.get())
+    }
+
+    @Test
+    fun `concurrent ensureSeasonEpisodesMetadataLoaded deduplicates in-flight TMDB season request`() = runTest {
+        fakeDirs["/"] = "\"root-dedup\"" to listOf(
+            FakeEntry("剧集", isDirectory = true, etag = "\"tv-dedup\"")
+        )
+        fakeDirs["/剧集"] = "\"tv-dedup\"" to listOf(
+            FakeEntry("三体 (2023)", isDirectory = true, etag = "\"s-3b\"")
+        )
+        fakeDirs["/剧集/三体 (2023)"] = "\"s-3b\"" to listOf(
+            FakeEntry("tvshow.nfo", isDirectory = false, size = 200L, etag = "\"n-3b\""),
+            FakeEntry("Season 01", isDirectory = true, etag = "\"s1-3b\"")
+        )
+        fakeFiles["/剧集/三体 (2023)/tvshow.nfo"] = "<tvshow><title>三体</title><tmdbid>108545</tmdbid></tvshow>"
+        fakeDirs["/剧集/三体 (2023)/Season 01"] = "\"s1-3b\"" to listOf(
+            FakeEntry("ThreeBody.S01E01.mkv", isDirectory = false, size = 5000L, etag = "\"e1\"")
+        )
+
+        val seasonCalls = AtomicInteger(0)
+        val tmdbServer = MockWebServer()
+        tmdbServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                val path = request.requestUrl?.encodedPath.orEmpty()
+                if (path.endsWith("/tv/108545/season/1")) {
+                    seasonCalls.incrementAndGet()
+                    Thread.sleep(100)
+                    return MockResponse().setResponseCode(200).setBody(
+                        """
+                        {
+                          "id": 9001,
+                          "name": "第 1 季",
+                          "season_number": 1,
+                          "episodes": [
+                            {
+                              "id": 9101,
+                              "name": "科学边界",
+                              "overview": "第一集简介",
+                              "season_number": 1,
+                              "episode_number": 1,
+                              "still_path": "/still1.jpg"
+                            }
+                          ]
+                        }
+                        """.trimIndent()
+                    )
+                }
+                return MockResponse().setResponseCode(404)
+            }
+        }
+        tmdbServer.start()
+
+        try {
+            val tmdbClient = TmdbApiClient(
+                okHttpClient = okHttpClient,
+                apiKey = "test-key",
+                baseUrl = tmdbServer.url("/3").toString().trimEnd('/'),
+                logger = logger
+            )
+            val engine = HybridScraperEngine(tmdbClient = tmdbClient, logger = logger)
+            val repo = WebDavRepository(
+                initialServer = serverConfig(),
+                okHttpClient = okHttpClient,
+                logger = logger
+            )
+            val series = repo.getItems("/剧集").getOrThrow().items.single()
+
+            val outcomes = listOf(
+                async { repo.ensureSeasonEpisodesMetadataLoaded(series.id, 1, engine) },
+                async { repo.ensureSeasonEpisodesMetadataLoaded(series.id, 1, engine) },
+                async { repo.ensureSeasonEpisodesMetadataLoaded(series.id, 1, engine) }
+            ).awaitAll()
+
+            assertTrue(outcomes.all { it })
+            assertEquals("并发加载同一分季应合并为 1 次 TMDB 请求", 1, seasonCalls.get())
+        } finally {
+            tmdbServer.shutdown()
+        }
     }
 
     private fun buildMultistatusXml(

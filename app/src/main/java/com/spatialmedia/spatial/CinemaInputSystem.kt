@@ -77,6 +77,7 @@ class CinemaInputSystem(
     private val controllerQuery = Query.where { has(Controller.id) }
     private val localControllers = ArrayList<Entity>(4)
     private val handCache = HashMap<Long, Boolean>(4)
+    private val yawPitchScratch = FloatArray(2)
 
     private val thumbstickController = ThumbstickPlaybackController()
     private val handPinchDragController = HandPinchDragController()
@@ -184,7 +185,9 @@ class CinemaInputSystem(
                 val pose = dragEntity!!.tryGetComponent<Transform>()?.transform
                 if (pose != null) {
                     val aim = pose.forward()
-                    val (currAimYaw, currAimPitch) = directionToYawPitchDeg(aim.x, aim.y, aim.z)
+                    directionToYawPitchDeg(aim.x, aim.y, aim.z, yawPitchScratch)
+                    val currAimYaw = yawPitchScratch[0]
+                    val currAimPitch = yawPitchScratch[1]
                     val deltaYaw = normalizeDeltaAngleDeg(currAimYaw - dragStartAimYawDeg)
                     val deltaPitch = currAimPitch - dragStartAimPitchDeg
 
@@ -301,7 +304,9 @@ class CinemaInputSystem(
                 val pose = entity.tryGetComponent<Transform>()?.transform
                 if (pose != null) {
                     val aim = pose.forward()
-                    val (aimYaw, aimPitch) = directionToYawPitchDeg(aim.x, aim.y, aim.z)
+                    directionToYawPitchDeg(aim.x, aim.y, aim.z, yawPitchScratch)
+                    val aimYaw = yawPitchScratch[0]
+                    val aimPitch = yawPitchScratch[1]
                     val (targetYaw, targetPitch) = if (playing) {
                         getCurrentScreenOrbit()
                     } else {
@@ -375,7 +380,7 @@ class CinemaInputSystem(
                 }
 
                 val hoveringHorizontalDrawer = hoveringDrawer && isPointerHoveringHorizontalDrawer(pointerId)
-                // 悬停横向队列抽屉时让出左右摇杆；悬停任意可滚动抽屉时让出上下摇杆（且上下滚动抽屉时一并屏蔽同手斜偏左右）
+                // 悬停含横向滑块/分段标签的抽屉时让出左右摇杆；悬停任意可滚动抽屉时让出上下摇杆（且上下滚动抽屉时一并屏蔽同手斜偏左右）
                 val effectiveH = when {
                     hoveringHorizontalDrawer -> 0
                     hoveringDrawer && handV != 0 -> 0
@@ -400,7 +405,6 @@ class CinemaInputSystem(
 
         // 6. 播放态连续输入状态机：手追模式驱动捏合虚拟摇杆，手柄模式驱动 4XVR 模拟摇杆
         if (playing) {
-            val (posMs, durMs) = getPlaybackClock()
             if (handModeActive) {
                 if (trackedPinchPointerId != null && trackedHandEntity == null) {
                     // 捏合中手势丢失追踪或触发系统手势（isActive 变为 false）：立即安全重置防微进度浮层卡死
@@ -415,11 +419,36 @@ class CinemaInputSystem(
                     }
                     if (selectedEntity != null && selectedCtrl != null) {
                         val isPinching = selectedCtrl.isDown(HAND_INDEX_PINCH_BITS)
-                        val aim = selectedEntity.tryGetComponent<Transform>()?.transform?.forward()
-                        val (aimYawDeg, aimPitchDeg) = if (aim != null) {
-                            directionToYawPitchDeg(aim.x, aim.y, aim.z)
+                        val aimYawDeg: Float
+                        val aimPitchDeg: Float
+                        // 仅在捏合态查询手部 Transform 与偏航/俯仰角，空闲手追 90Hz 零查询零分配
+                        if (isPinching) {
+                            val aim = selectedEntity.tryGetComponent<Transform>()?.transform?.forward()
+                            if (aim != null) {
+                                directionToYawPitchDeg(aim.x, aim.y, aim.z, yawPitchScratch)
+                                aimYawDeg = yawPitchScratch[0]
+                                aimPitchDeg = yawPitchScratch[1]
+                            } else {
+                                aimYawDeg = Float.NaN
+                                aimPitchDeg = Float.NaN
+                            }
                         } else {
-                            Float.NaN to Float.NaN
+                            aimYawDeg = Float.NaN
+                            aimPitchDeg = Float.NaN
+                        }
+                        // 仅在已激活捏合且可能需要进度时钟时查询 getPlaybackClock()，避免 90Hz Pair<Long, Long> 装箱
+                        val needsClock = isPinching &&
+                            handPinchDragController.isPinchActive &&
+                            handPinchDragController.currentAxisLock != HandPinchDragController.AxisLock.VERTICAL_VOLUME
+                        val posMs: Long
+                        val durMs: Long
+                        if (needsClock) {
+                            val clock = getPlaybackClock()
+                            posMs = clock.first
+                            durMs = clock.second
+                        } else {
+                            posMs = 0L
+                            durMs = 0L
                         }
                         val action = handPinchDragController.tick(
                             isPinching = isPinching,
@@ -442,9 +471,23 @@ class CinemaInputSystem(
                     }
                 }
             } else {
+                val activeHorizDir = if (anyControllerHasActiveStick) combinedHorizDir else 0
+                val activeVertDir = if (anyControllerHasActiveStick) combinedVertDir else 0
+                val needsClock = activeHorizDir != 0 ||
+                    thumbstickController.currentAxisLock == ThumbstickPlaybackController.AxisLock.HORIZONTAL_SEEK
+                val posMs: Long
+                val durMs: Long
+                if (needsClock) {
+                    val clock = getPlaybackClock()
+                    posMs = clock.first
+                    durMs = clock.second
+                } else {
+                    posMs = 0L
+                    durMs = 0L
+                }
                 val action = thumbstickController.tick(
-                    horizDir = if (anyControllerHasActiveStick) combinedHorizDir else 0,
-                    vertDir = if (anyControllerHasActiveStick) combinedVertDir else 0,
+                    horizDir = activeHorizDir,
+                    vertDir = activeVertDir,
                     nowMs = now,
                     currentPositionMs = posMs,
                     durationMs = durMs,
@@ -593,15 +636,23 @@ class CinemaInputSystem(
         return mask
     }
 
-    private fun directionToYawPitchDeg(x: Float, y: Float, z: Float): Pair<Float, Float> {
+    private fun directionToYawPitchDeg(
+        x: Float,
+        y: Float,
+        z: Float,
+        outYawPitch: FloatArray
+    ) {
         val len = kotlin.math.sqrt((x * x + y * y + z * z).toDouble()).toFloat()
-        if (len < 1e-4f) return 0f to 0f
+        if (len < 1e-4f) {
+            outYawPitch[0] = 0f
+            outYawPitch[1] = 0f
+            return
+        }
         val nx = x / len
         val ny = (y / len).coerceIn(-0.995f, 0.995f)
         val nz = z / len
-        val yawDeg = Math.toDegrees(atan2(nx.toDouble(), nz.toDouble())).toFloat()
-        val pitchDeg = Math.toDegrees(asin(ny.toDouble())).toFloat()
-        return yawDeg to pitchDeg
+        outYawPitch[0] = Math.toDegrees(atan2(nx.toDouble(), nz.toDouble())).toFloat()
+        outYawPitch[1] = Math.toDegrees(asin(ny.toDouble())).toFloat()
     }
 
     private fun normalizeDeltaAngleDeg(delta: Float): Float {

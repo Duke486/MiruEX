@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-1.0.0}"
-VERSION_CODE="${2:-1}"
+VERSION="${1:-1.1.1}"
+VERSION_CODE="${2:-3}"
 SKIP_TESTS="${SKIP_TESTS:-false}"
 ALLOW_UNSIGNED="${ALLOW_UNSIGNED:-false}"
 
@@ -13,6 +13,36 @@ cd "${REPO_ROOT}"
 echo "============================================================"
 echo " MiruEX Public Production Release Builder (v${VERSION})"
 echo "============================================================"
+
+# Lightweight pre-build Zero-Leak secret audit
+if command -v git >/dev/null 2>&1 && git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  AUDIT_FAILED=0
+  FORBIDDEN_FILES="$(git ls-files --cached --others --exclude-standard | grep -v '^\.env\.example$' | grep -E '^(local\.properties|local\.secrets\.properties|keystore\.properties|signing/|\.env($|\.))|\.(secrets\.properties|jks|keystore|p12|pfx|pem|key|apk|aab)$' || true)"
+  if [[ -n "${FORBIDDEN_FILES}" ]]; then
+    echo "[ERROR] Forbidden secret or signing file exposed to Git:" >&2
+    echo "${FORBIDDEN_FILES}" >&2
+    AUDIT_FAILED=1
+  fi
+
+  SECRET_HITS="$(git grep -n -I -E '(ghp_|gho_|github_pat_)[A-Za-z0-9_]{20,}|AKIA[0-9A-Z]{16}|-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----|sk-[A-Za-z0-9_-]{20,}' -- ':!scripts/audit-secrets.ps1' ':!scripts/build-release.sh' ':!app/src/test/**' || true)"
+  if [[ -n "${SECRET_HITS}" ]]; then
+    echo "[ERROR] Potential leaked credential detected in repository:" >&2
+    echo "${SECRET_HITS}" >&2
+    AUDIT_FAILED=1
+  fi
+
+  URL_CRED_HITS="$(git grep -n -I -E 'https?://[^/[:space:]:@]+:[^/[:space:]@]+@' -- ':!scripts/audit-secrets.ps1' ':!scripts/build-release.sh' ':!app/src/test/**' || true)"
+  if [[ -n "${URL_CRED_HITS}" ]]; then
+    echo "[ERROR] URL embedded credentials detected in repository:" >&2
+    echo "${URL_CRED_HITS}" >&2
+    AUDIT_FAILED=1
+  fi
+
+  if [[ "${AUDIT_FAILED}" -ne 0 ]]; then
+    echo "[ERROR] Pre-build secret audit failed. Aborting public release build." >&2
+    exit 1
+  fi
+fi
 
 TASKS=(":app:verifyPublicBuildClean")
 if [[ "${SKIP_TESTS}" != "true" ]]; then

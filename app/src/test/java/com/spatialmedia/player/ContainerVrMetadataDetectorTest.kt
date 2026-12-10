@@ -166,6 +166,91 @@ class ContainerVrMetadataDetectorTest {
         assertEquals(vr180Tb, result!!.format)
     }
 
+    @Test
+    fun `XMP GSpherical Spherical=false does not false-positive when unrelated tag is true`() {
+        val result = ContainerVrMetadataDetector.detect(
+            stereoMode = ContainerVrMetadataDetector.STEREO_MODE_NO_VALUE,
+            projectionData = null,
+            metadataHints = listOf(
+                "<GSpherical:Spherical>false</GSpherical:Spherical>",
+                "<GSpherical:Stitched>true</GSpherical:Stitched>"
+            ),
+            width = 3840,
+            height = 2160
+        )
+        assertNull(result)
+    }
+
+    @Test
+    fun `XMP GSpherical element and attribute true forms detect spherical video`() {
+        val xmlElementResult = ContainerVrMetadataDetector.detect(
+            stereoMode = ContainerVrMetadataDetector.STEREO_MODE_NO_VALUE,
+            projectionData = null,
+            metadataHints = listOf("<GSpherical:Spherical> true </GSpherical:Spherical>"),
+            width = 3840,
+            height = 1920
+        )
+        assertNotNull(xmlElementResult)
+        assertEquals(vr360Mono, xmlElementResult!!.format)
+
+        val xmlAttrResult = ContainerVrMetadataDetector.detect(
+            stereoMode = ContainerVrMetadataDetector.STEREO_MODE_NO_VALUE,
+            projectionData = null,
+            metadataHints = listOf("GSpherical:Spherical=\"true\" GSpherical:StereoMode=\"top-bottom\""),
+            width = 4096,
+            height = 4096
+        )
+        assertNotNull(xmlAttrResult)
+        assertEquals(vr360Tb, xmlAttrResult!!.format)
+    }
+
+    @Test
+    fun `parses 64-bit largesize ISO boxes for proj and equi and safely rejects malformed largesize`() {
+        val payload = buildRawEquiPayload(boundsLeftFrac = 0.25, boundsRightFrac = 0.25)
+        val largeEquiSize = 16L + payload.size
+        val largeEquiBox = ByteBuffer.allocate(largeEquiSize.toInt())
+            .order(ByteOrder.BIG_ENDIAN)
+            .putInt(1) // largesize marker
+            .put("equi".toByteArray(Charsets.US_ASCII))
+            .putLong(largeEquiSize)
+            .put(payload)
+            .array()
+        val largeProjSize = 16L + largeEquiBox.size
+        val largeProjBox = ByteBuffer.allocate(largeProjSize.toInt())
+            .order(ByteOrder.BIG_ENDIAN)
+            .putInt(1) // largesize marker
+            .put("proj".toByteArray(Charsets.US_ASCII))
+            .putLong(largeProjSize)
+            .put(largeEquiBox)
+            .array()
+
+        val result = ContainerVrMetadataDetector.detect(
+            stereoMode = ContainerVrMetadataDetector.STEREO_MODE_LEFT_RIGHT,
+            projectionData = largeProjBox,
+            width = 5760,
+            height = 2880
+        )
+        assertNotNull(result)
+        assertEquals(vr180Sbs, result!!.format)
+        assertTrue(result.isAuthoritativeContainer)
+
+        // Truncated largesize header (< 16 bytes) must fail cleanly without throwing
+        val truncatedLargeBox = ByteBuffer.allocate(12)
+            .order(ByteOrder.BIG_ENDIAN)
+            .putInt(1)
+            .put("proj".toByteArray(Charsets.US_ASCII))
+            .putInt(0)
+            .array()
+        assertNull(
+            ContainerVrMetadataDetector.detect(
+                stereoMode = ContainerVrMetadataDetector.STEREO_MODE_NO_VALUE,
+                projectionData = truncatedLargeBox,
+                width = 1920,
+                height = 1080
+            )
+        )
+    }
+
     private fun buildRawEquiPayload(boundsLeftFrac: Double, boundsRightFrac: Double): ByteArray {
         val scale = 4_294_967_296.0
         val left = (boundsLeftFrac * scale).toLong().toInt()

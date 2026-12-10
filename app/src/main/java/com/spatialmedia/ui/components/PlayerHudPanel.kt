@@ -86,6 +86,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -1077,7 +1078,7 @@ private fun TrackSelectionRow(
 ) {
     val hoverState = rememberSpatialHoverState()
     val shape = RoundedCornerShape(13.dp)
-    val bgColor by animateColorAsState(
+    val bgColorState = animateColorAsState(
         targetValue = when {
             selected -> SpatialPalette.PrimaryButtonBg
             hoverState.isPressed -> SpatialPalette.SecondaryButtonPressedBg
@@ -1103,7 +1104,7 @@ private fun TrackSelectionRow(
                 pressedScale = 0.985f
             )
             .clip(shape)
-            .background(bgColor)
+            .drawBehind { drawRect(bgColorState.value) }
             .border(
                 width = if (selected || hoverState.isHovered) 1.dp else 0.7.dp,
                 brush = if (selected || hoverState.isHovered) SpatialPalette.FocusRimBrush else SpatialPalette.GlassRimBrush,
@@ -1912,7 +1913,7 @@ private fun VrDebugOverlayTogglePill(
 ) {
     val hoverState = rememberSpatialHoverState()
     val shape = SpatialPalette.PillShape
-    val bgColor by animateColorAsState(
+    val bgColorState = animateColorAsState(
         targetValue = when {
             enabled -> SpatialPalette.PrimaryButtonBg
             hoverState.isPressed -> SpatialPalette.SecondaryButtonPressedBg
@@ -1934,7 +1935,7 @@ private fun VrDebugOverlayTogglePill(
                 pressedScale = 0.965f
             )
             .clip(shape)
-            .background(bgColor)
+            .drawBehind { drawRect(bgColorState.value) }
             .border(
                 width = if (enabled || hoverState.isHovered) 1.1.dp else 0.85.dp,
                 brush = if (enabled || hoverState.isHovered) SpatialPalette.FocusRimBrush else SpatialPalette.GlassRimBrush,
@@ -1979,7 +1980,7 @@ private fun VrAutofocusTogglePill(
 ) {
     val hoverState = rememberSpatialHoverState()
     val shape = SpatialPalette.PillShape
-    val bgColor by animateColorAsState(
+    val bgColorState = animateColorAsState(
         targetValue = when {
             enabled -> SpatialPalette.PrimaryButtonBg
             hoverState.isPressed -> SpatialPalette.SecondaryButtonPressedBg
@@ -2001,7 +2002,7 @@ private fun VrAutofocusTogglePill(
                 pressedScale = 0.965f
             )
             .clip(shape)
-            .background(bgColor)
+            .drawBehind { drawRect(bgColorState.value) }
             .border(
                 width = if (enabled || hoverState.isHovered) 1.dp else 0.8.dp,
                 brush = if (enabled || hoverState.isHovered) SpatialPalette.FocusRimBrush else SpatialPalette.GlassRimBrush,
@@ -2045,7 +2046,7 @@ private fun VrCompactOptionTile(
     val hovered = hoverState.isHovered && enabled
     val pressed = hoverState.isPressed && enabled
     val shape = RoundedCornerShape(10.dp)
-    val bgColor by animateColorAsState(
+    val bgColorState = animateColorAsState(
         targetValue = when {
             selected && enabled -> SpatialPalette.PrimaryButtonBg
             selected && !enabled -> SpatialPalette.PrimaryButtonBg.copy(alpha = 0.30f)
@@ -2073,7 +2074,7 @@ private fun VrCompactOptionTile(
                 pressedScale = 0.975f
             )
             .clip(shape)
-            .background(bgColor)
+            .drawBehind { drawRect(bgColorState.value) }
             .border(
                 width = if ((selected || hovered) && enabled) 1.dp else 0.75.dp,
                 brush = if ((selected || hovered) && enabled) SpatialPalette.FocusRimBrush else SpatialPalette.GlassRimBrush,
@@ -2161,7 +2162,7 @@ private fun VrHoldToComparePill(
     val latestOnCompare by rememberUpdatedState(onCompareChange)
     val hovered = hoverState.isHovered && enabled
     val shape = SpatialPalette.PillShape
-    val bgColor by animateColorAsState(
+    val bgColorState = animateColorAsState(
         targetValue = when {
             isComparing -> SpatialPalette.WarningAmber
             !enabled -> Color(0x10FFFFFF)
@@ -2187,7 +2188,7 @@ private fun VrHoldToComparePill(
                 pressedScale = 0.965f
             )
             .clip(shape)
-            .background(bgColor)
+            .drawBehind { drawRect(bgColorState.value) }
             .border(
                 width = if (isComparing || hovered) 1.15.dp else 0.85.dp,
                 brush = if (isComparing || hovered) SpatialPalette.FocusRimBrush else SpatialPalette.GlassRimBrush,
@@ -2452,7 +2453,7 @@ private fun SpatialSegmentedTabs(
         tabs.forEachIndexed { index, label ->
             val selected = index == selectedIndex
             val hoverState = rememberSpatialHoverState()
-            val bgColor by animateColorAsState(
+            val bgColorState = animateColorAsState(
                 targetValue = when {
                     selected -> SpatialPalette.PrimaryButtonBg
                     hoverState.isPressed -> SpatialPalette.SecondaryButtonPressedBg
@@ -2466,7 +2467,10 @@ private fun SpatialSegmentedTabs(
                 modifier = Modifier
                     .height(30.dp)
                     .clip(SpatialPalette.PillShape)
-                    .background(bgColor)
+                    .drawBehind {
+                        val color = bgColorState.value
+                        if (color.alpha > 0f) drawRect(color)
+                    }
                     .hoverable(hoverState.interactionSource)
                     .clickable(
                         interactionSource = hoverState.interactionSource,
@@ -2534,7 +2538,7 @@ private fun EqualWidthOptionTile(
     val hovered = hoverState.isHovered && enabled
     val pressed = hoverState.isPressed && enabled
     val shape = RoundedCornerShape(12.dp)
-    val bgColor by animateColorAsState(
+    val bgColorState = animateColorAsState(
         targetValue = when {
             selected && enabled -> SpatialPalette.PrimaryButtonBg
             selected && !enabled -> SpatialPalette.PrimaryButtonBg.copy(alpha = 0.35f)
@@ -2562,7 +2566,7 @@ private fun EqualWidthOptionTile(
                 pressedScale = 0.975f
             )
             .clip(shape)
-            .background(bgColor)
+            .drawBehind { drawRect(bgColorState.value) }
             .border(
                 width = if ((selected || hovered) && enabled) 1.dp else 0.75.dp,
                 brush = if ((selected || hovered) && enabled) SpatialPalette.FocusRimBrush else SpatialPalette.GlassRimBrush,
@@ -2598,7 +2602,7 @@ private fun EnvironmentVisualCard(
 ) {
     val hoverState = rememberSpatialHoverState()
     val shape = RoundedCornerShape(14.dp)
-    val bgColor by animateColorAsState(
+    val bgColorState = animateColorAsState(
         targetValue = when {
             selected -> SpatialPalette.PrimaryButtonBg
             hoverState.isPressed -> SpatialPalette.SecondaryButtonPressedBg
@@ -2626,7 +2630,7 @@ private fun EnvironmentVisualCard(
                 pressedScale = 0.975f
             )
             .clip(shape)
-            .background(bgColor)
+            .drawBehind { drawRect(bgColorState.value) }
             .border(
                 width = if (selected || hoverState.isHovered) 1.15.dp else 0.8.dp,
                 brush = if (selected || hoverState.isHovered) SpatialPalette.FocusRimBrush else SpatialPalette.GlassRimBrush,
@@ -2768,7 +2772,7 @@ private fun QueueGridItemCard(
 ) {
     val hoverState = rememberSpatialHoverState()
     val shape = RoundedCornerShape(14.dp)
-    val bgColor by animateColorAsState(
+    val bgColorState = animateColorAsState(
         targetValue = when {
             selected -> SpatialPalette.PrimaryButtonBg
             hoverState.isPressed -> SpatialPalette.SecondaryButtonPressedBg
@@ -2792,7 +2796,7 @@ private fun QueueGridItemCard(
                 pressedScale = 0.985f
             )
             .clip(shape)
-            .background(bgColor)
+            .drawBehind { drawRect(bgColorState.value) }
             .border(
                 width = if (selected || hoverState.isHovered) 1.dp else 0.75.dp,
                 brush = if (selected || hoverState.isHovered) SpatialPalette.FocusRimBrush else SpatialPalette.GlassRimBrush,
@@ -3191,7 +3195,7 @@ private fun HudEnvironmentCyclePill(
 ) {
     val hoverState = rememberSpatialHoverState()
     val shape = SpatialPalette.PillShape
-    val bgColor by animateColorAsState(
+    val bgColorState = animateColorAsState(
         targetValue = when {
             hoverState.isPressed -> SpatialPalette.SecondaryButtonPressedBg
             hoverState.isHovered -> SpatialPalette.SecondaryButtonHoverBg
@@ -3211,7 +3215,7 @@ private fun HudEnvironmentCyclePill(
                 pressedScale = 0.965f
             )
             .clip(shape)
-            .background(bgColor)
+            .drawBehind { drawRect(bgColorState.value) }
             .border(
                 width = if (hoverState.isHovered) 1.2.dp else 0.85.dp,
                 brush = if (hoverState.isHovered) SpatialPalette.FocusRimBrush else SpatialPalette.GlassRimBrush,
@@ -3281,7 +3285,7 @@ private fun PlayPausePrimaryCircleButton(
     onClick: () -> Unit
 ) {
     val hoverState = rememberSpatialHoverState()
-    val bgColor by animateColorAsState(
+    val bgColorState = animateColorAsState(
         targetValue = when {
             hoverState.isPressed -> SpatialPalette.PrimaryButtonPressedBg
             hoverState.isHovered -> SpatialPalette.PrimaryButtonHoverBg
@@ -3301,7 +3305,7 @@ private fun PlayPausePrimaryCircleButton(
                 pressedScale = 0.94f
             )
             .clip(CircleShape)
-            .background(bgColor)
+            .drawBehind { drawRect(bgColorState.value) }
             .hoverable(hoverState.interactionSource)
             .clickable(
                 interactionSource = hoverState.interactionSource,
@@ -3331,7 +3335,7 @@ private fun HudBackPillButton(
     val hovered = hoverState.isHovered
     val pressed = hoverState.isPressed
     val shape = SpatialPalette.PillShape
-    val bgColor by animateColorAsState(
+    val bgColorState = animateColorAsState(
         targetValue = when {
             pressed -> SpatialPalette.SecondaryButtonPressedBg
             hovered -> SpatialPalette.PrimaryButtonBg
@@ -3357,7 +3361,7 @@ private fun HudBackPillButton(
                 pressedScale = 0.95f
             )
             .clip(shape)
-            .background(bgColor)
+            .drawBehind { drawRect(bgColorState.value) }
             .border(
                 width = if (hovered) 2.dp else 1.35.dp,
                 brush = SpatialPalette.FocusRimBrush,
@@ -3407,7 +3411,7 @@ private fun HudSkipTrackCapsuleButton(
     val hovered = enabled && hoverState.isHovered
     val pressed = enabled && hoverState.isPressed
     val shape = SpatialPalette.PillShape
-    val bgColor by animateColorAsState(
+    val bgColorState = animateColorAsState(
         targetValue = when {
             !enabled -> Color(0x52182030)
             pressed -> SpatialPalette.SecondaryButtonPressedBg
@@ -3434,7 +3438,7 @@ private fun HudSkipTrackCapsuleButton(
                 pressedScale = 0.95f
             )
             .clip(shape)
-            .background(bgColor)
+            .drawBehind { drawRect(bgColorState.value) }
             .border(
                 width = when {
                     hovered -> 2.dp
@@ -3775,7 +3779,7 @@ private fun HudPillAction(
     val hovered = hoverState.isHovered && enabled
     val pressed = hoverState.isPressed && enabled
     val shape = SpatialPalette.PillShape
-    val bgColor by animateColorAsState(
+    val bgColorState = animateColorAsState(
         targetValue = when {
             active -> SpatialPalette.PrimaryButtonBg
             !enabled -> Color(0x10FFFFFF)
@@ -3818,7 +3822,7 @@ private fun HudPillAction(
                 pressedScale = 0.965f
             )
             .clip(shape)
-            .background(bgColor)
+            .drawBehind { drawRect(bgColorState.value) }
             .border(
                 width = if (active || hovered) 1.15.dp else 0.85.dp,
                 brush = if (active || hovered) SpatialPalette.FocusRimBrush else SpatialPalette.GlassRimBrush,

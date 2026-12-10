@@ -3,6 +3,9 @@ package com.spatialmedia.data.scraper
 import com.spatialmedia.domain.DiagnosticLogger
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
 import kotlinx.serialization.Serializable
@@ -11,6 +14,8 @@ import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrl
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.ResponseBody
+import java.io.ByteArrayOutputStream
 import java.io.IOException
 
 class TmdbApiException(
@@ -144,20 +149,23 @@ class TmdbApiClient(
     private val apiKeyProvider: () -> String,
     baseUrl: String = DEFAULT_BASE_URL,
     imageBaseUrl: String = DEFAULT_IMAGE_BASE_URL,
-    private val logger: DiagnosticLogger? = null
+    private val logger: DiagnosticLogger? = null,
+    private val delayFn: suspend (Long) -> Unit = { delay(it) }
 ) {
     constructor(
         okHttpClient: OkHttpClient,
         apiKey: String,
         baseUrl: String = DEFAULT_BASE_URL,
         imageBaseUrl: String = DEFAULT_IMAGE_BASE_URL,
-        logger: DiagnosticLogger? = null
+        logger: DiagnosticLogger? = null,
+        delayFn: suspend (Long) -> Unit = { delay(it) }
     ) : this(
         okHttpClient = okHttpClient,
         apiKeyProvider = { apiKey },
         baseUrl = baseUrl,
         imageBaseUrl = imageBaseUrl,
-        logger = logger
+        logger = logger,
+        delayFn = delayFn
     )
 
     private val normalizedBaseUrl: String = baseUrl.trim().trimEnd('/')
@@ -219,7 +227,8 @@ class TmdbApiClient(
                 .getOrDefault(emptyList())
         }
 
-        val needsOverviewBackfill = primary.take(5).any { it.overview.isBlank() }
+        val topMatch = primary.first()
+        val needsOverviewBackfill = topMatch.title.isBlank() || topMatch.overview.isBlank()
         if (!needsOverviewBackfill) return primary
 
         val fallbackById = runCatching { executeSearchMovie(trimmedQuery, year, FALLBACK_LANGUAGE) }
@@ -263,7 +272,8 @@ class TmdbApiClient(
                 .getOrDefault(emptyList())
         }
 
-        val needsOverviewBackfill = primary.take(5).any { it.overview.isBlank() }
+        val topMatch = primary.first()
+        val needsOverviewBackfill = topMatch.name.isBlank() || topMatch.overview.isBlank()
         if (!needsOverviewBackfill) return primary
 
         val fallbackById = runCatching { executeSearchTv(trimmedQuery, year, FALLBACK_LANGUAGE) }
@@ -473,33 +483,68 @@ class TmdbApiClient(
             requestBuilder.header("Authorization", "Bearer $apiKey")
         }
 
-        val bodyText = withContext(Dispatchers.IO) {
-            try {
-                okHttpClient.newCall(requestBuilder.build()).execute().use { response ->
-                    val responseBody = response.body?.string().orEmpty()
-                    if (!response.isSuccessful) {
-                        logger?.log(
-                            TAG,
-                            "TMDB 请求失败 endpoint=$endpointLabel status=${response.code}"
-                        )
-                        throw TmdbApiException(
-                            statusCode = response.code,
-                            endpoint = endpointLabel,
-                            message = "TMDB 接口请求失败（HTTP ${response.code}）"
+        val request = requestBuilder.build()
+        var retryAttempt = 0
+        var bodyText = ""
+        while (true) {
+            var retryDelayMs: Long? = null
+            val responseBody = withContext(Dispatchers.IO) {
+                val call = okHttpClient.newCall(request)
+                val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
+                    if (cause != null) {
+                        call.cancel()
+                    }
+                }
+                try {
+                    call.execute().use { response ->
+                        if (response.code == 429 && retryAttempt < MAX_RATE_LIMIT_RETRIES) {
+                            retryDelayMs = computeRateLimitDelayMs(
+                                attempt = retryAttempt,
+                                retryAfterHeader = response.header("Retry-After")
+                            )
+                            return@use null
+                        }
+                        if (!response.isSuccessful) {
+                            logger?.log(
+                                TAG,
+                                "TMDB 请求失败 endpoint=$endpointLabel status=${response.code}"
+                            )
+                            throw TmdbApiException(
+                                statusCode = response.code,
+                                endpoint = endpointLabel,
+                                message = "TMDB 接口请求失败（HTTP ${response.code}）"
+                            )
+                        }
+                        readBoundedUtf8(
+                            body = response.body,
+                            maxBytes = MAX_JSON_RESPONSE_BYTES,
+                            endpointLabel = endpointLabel,
+                            statusCode = response.code
                         )
                     }
-                    responseBody
+                } catch (e: TmdbApiException) {
+                    throw e
+                } catch (e: IOException) {
+                    coroutineContext.ensureActive()
+                    logger?.log(TAG, "TMDB 网络异常 endpoint=$endpointLabel", e)
+                    throw TmdbApiException(
+                        statusCode = 0,
+                        endpoint = endpointLabel,
+                        message = "TMDB 网络连接失败：${e.message ?: "未知错误"}"
+                    )
+                } finally {
+                    cancelHandle?.dispose()
                 }
-            } catch (e: TmdbApiException) {
-                throw e
-            } catch (e: IOException) {
-                logger?.log(TAG, "TMDB 网络异常 endpoint=$endpointLabel", e)
-                throw TmdbApiException(
-                    statusCode = 0,
-                    endpoint = endpointLabel,
-                    message = "TMDB 网络连接失败：${e.message ?: "未知错误"}"
-                )
             }
+            val waitMs = retryDelayMs
+            if (waitMs != null) {
+                retryAttempt++
+                logger?.log(TAG, "TMDB 触发限流(429) endpoint=$endpointLabel，第 $retryAttempt 次退避重试（${waitMs}ms）")
+                delayFn(waitMs)
+                continue
+            }
+            bodyText = responseBody.orEmpty()
+            break
         }
 
         return try {
@@ -514,8 +559,57 @@ class TmdbApiClient(
         }
     }
 
+    private fun computeRateLimitDelayMs(attempt: Int, retryAfterHeader: String?): Long {
+        val retryAfterSeconds = retryAfterHeader?.trim()?.toLongOrNull()
+        if (retryAfterSeconds != null && retryAfterSeconds >= 0L) {
+            return (retryAfterSeconds * 1000L).coerceAtMost(MAX_RATE_LIMIT_DELAY_MS)
+        }
+        val shift = attempt.coerceIn(0, 4)
+        return (BASE_RATE_LIMIT_DELAY_MS * (1L shl shift)).coerceAtMost(MAX_RATE_LIMIT_DELAY_MS)
+    }
+
+    private fun readBoundedUtf8(
+        body: ResponseBody?,
+        maxBytes: Long,
+        endpointLabel: String,
+        statusCode: Int
+    ): String {
+        if (body == null) return ""
+        val declaredLength = body.contentLength()
+        if (declaredLength > maxBytes) {
+            throw TmdbApiException(
+                statusCode = statusCode,
+                endpoint = endpointLabel,
+                message = "TMDB 响应体积超出安全上限（$declaredLength > $maxBytes 字节）"
+            )
+        }
+        val stream = body.byteStream()
+        val initialCap = if (declaredLength in 1L..65536L) declaredLength.toInt() else 8192
+        val output = ByteArrayOutputStream(initialCap)
+        val buffer = ByteArray(8192)
+        var total = 0L
+        while (true) {
+            val read = stream.read(buffer)
+            if (read == -1) break
+            total += read
+            if (total > maxBytes) {
+                throw TmdbApiException(
+                    statusCode = statusCode,
+                    endpoint = endpointLabel,
+                    message = "TMDB 响应体积超出安全上限（>$maxBytes 字节）"
+                )
+            }
+            output.write(buffer, 0, read)
+        }
+        return output.toString(Charsets.UTF_8.name())
+    }
+
     companion object {
         private const val TAG = "TmdbApiClient"
+        private const val MAX_RATE_LIMIT_RETRIES = 2
+        private const val BASE_RATE_LIMIT_DELAY_MS = 500L
+        private const val MAX_RATE_LIMIT_DELAY_MS = 3_000L
+        private const val MAX_JSON_RESPONSE_BYTES = 16L * 1024L * 1024L
         const val DEFAULT_BASE_URL = "https://api.themoviedb.org/3"
         const val DEFAULT_IMAGE_BASE_URL = "https://image.tmdb.org/t/p"
         const val DEFAULT_LANGUAGE = "zh-CN"

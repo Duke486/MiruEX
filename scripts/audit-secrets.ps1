@@ -1,7 +1,5 @@
 [CmdletBinding()]
-param(
-    [switch]$FailOnWarning
-)
+param()
 
 $ErrorActionPreference = "Stop"
 $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
@@ -56,10 +54,13 @@ try {
     # 3. Scan text files exposed to Git
     $binaryExts = @('.jar', '.jpg', '.jpeg', '.png', '.webp', '.gif', '.mp4', '.so', '.bin', '.apk', '.jks', '.keystore', '.ico')
     $staticPatterns = @(
-        @{ Name = "GitHub Token"; Regex = '(ghp_|gho_|github_pat_)[A-Za-z0-9_]{20,}' },
-        @{ Name = "AWS Access Key"; Regex = 'AKIA[0-9A-Z]{16}' },
-        @{ Name = "Private Key Block"; Regex = '-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----' },
-        @{ Name = "Windows Local User Path"; Regex = '[A-Za-z]:\\Users\\[^\\\s]+' }
+        @{ Name = "GitHub Token"; Regex = '(ghp_|gho_|github_pat_)[A-Za-z0-9_]{20,}'; SkipInTests = $false },
+        @{ Name = "AWS Access Key"; Regex = 'AKIA[0-9A-Z]{16}'; SkipInTests = $false },
+        @{ Name = "Private Key Block"; Regex = '-----BEGIN (RSA |EC |OPENSSH )?PRIVATE KEY-----'; SkipInTests = $false },
+        @{ Name = "Windows Local User Path"; Regex = '[A-Za-z]:\\Users\\[^\\\s]+'; SkipInTests = $false },
+        @{ Name = "OpenAI-style API Key"; Regex = 'sk-[A-Za-z0-9_-]{20,}'; SkipInTests = $true },
+        @{ Name = "URL Embedded Credentials"; Regex = 'https?://[^/\s:@]+:[^/\s@]+@'; SkipInTests = $true },
+        @{ Name = "Literal API Key"; Regex = '(?i)\bapi_key\s*=\s*["'']?(?!(?:\$\{?|<|\.\.\.|\*+|REDACTED|YOUR_|CHANGE_ME|EXAMPLE|PLACEHOLDER|DUMMY|TEST|MOCK|xxx|null|true|false))[A-Za-z0-9._-]{8,}'; SkipInTests = $true }
     )
 
     foreach ($relPath in $candidateFiles) {
@@ -67,7 +68,8 @@ try {
         if (-not (Test-Path $fullPath -PathType Leaf)) { continue }
         $ext = [System.IO.Path]::GetExtension($fullPath).ToLowerInvariant()
         if ($binaryExts -contains $ext) { continue }
-        if ($relPath -replace '\\', '/' -eq 'scripts/audit-secrets.ps1') { continue }
+        $normRelPath = $relPath -replace '\\', '/'
+        if ($normRelPath -eq 'scripts/audit-secrets.ps1') { continue }
 
         $content = Get-Content -Raw -Encoding UTF8 $fullPath -ErrorAction SilentlyContinue
         if ([string]::IsNullOrEmpty($content)) { continue }
@@ -78,7 +80,9 @@ try {
             }
         }
 
+        $isTestFixture = $normRelPath -match '^app/src/test/'
         foreach ($rule in $staticPatterns) {
+            if ($rule.SkipInTests -and $isTestFixture) { continue }
             if ($content -match $rule.Regex) {
                 $violations.Add("$($rule.Name) detected in $relPath")
             }

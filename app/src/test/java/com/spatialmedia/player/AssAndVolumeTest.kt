@@ -320,6 +320,53 @@ class AssAndVolumeTest {
         assertEquals("恢复可见文本", events.single().cue.plainText)
     }
 
+    @Test
+    fun `AssSubtitleDocumentParser resets primary color outline color and font size on empty override tags`() {
+        val script = """
+            [Script Info]
+            PlayResX: 1920
+            PlayResY: 1080
+
+            [V4+ Styles]
+            Format: Name, Fontname, Fontsize, PrimaryColour, SecondaryColour, OutlineColour, BackColour, Bold, Italic, Underline, StrikeOut, ScaleX, ScaleY, Spacing, Angle, BorderStyle, Outline, Shadow, Alignment, MarginL, MarginR, MarginV, Encoding
+            Style: Default,Arial,58,&H00FFFFFF,&H000000FF,&H00112233,&H80000000,0,0,0,0,100,100,0,0,1,2,1,2,20,20,20,1
+
+            [Events]
+            Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+            Dialogue: 0,0:00:01.00,0:00:04.00,Default,,0,0,0,,默认{\c&H0000FF&\3c&HFF0000&\fs84}红大{\c\3c\fs}归位{\1c&H00FF00&}绿{\1c}回白
+        """.trimIndent()
+
+        val events = AssSubtitleDocumentParser().parseText(script)
+        assertEquals(1, events.size)
+        val spans = events.single().cue.spans
+        assertEquals(5, spans.size)
+
+        val baseSpan = spans[0]
+        assertEquals("默认", baseSpan.text)
+        assertEquals(0xFFFFFFFF.toInt(), baseSpan.primaryColorArgb)
+        assertEquals(0xFF332211.toInt(), baseSpan.outlineColorArgb)
+
+        val styledSpan = spans[1]
+        assertEquals("红大", styledSpan.text)
+        assertEquals(0xFFFF0000.toInt(), styledSpan.primaryColorArgb)
+        assertEquals(0xFF0000FF.toInt(), styledSpan.outlineColorArgb)
+        assertTrue(styledSpan.fontScale > baseSpan.fontScale)
+
+        val resetSpan = spans[2]
+        assertEquals("归位", resetSpan.text)
+        assertEquals(baseSpan.primaryColorArgb, resetSpan.primaryColorArgb)
+        assertEquals(baseSpan.outlineColorArgb, resetSpan.outlineColorArgb)
+        assertEquals(baseSpan.fontScale, resetSpan.fontScale, 1e-4f)
+
+        val greenSpan = spans[3]
+        assertEquals("绿", greenSpan.text)
+        assertEquals(0xFF00FF00.toInt(), greenSpan.primaryColorArgb)
+
+        val resetPrimarySpan = spans[4]
+        assertEquals("回白", resetPrimarySpan.text)
+        assertEquals(baseSpan.primaryColorArgb, resetPrimarySpan.primaryColorArgb)
+    }
+
     @OptIn(UnstableApi::class)
     @Test
     fun `EnhancedAssSubtitleParser sweep-line slices overlapping cues in layer order and supports OutputOptions and reset`() {

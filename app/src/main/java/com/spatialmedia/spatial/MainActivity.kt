@@ -112,8 +112,8 @@ import kotlin.math.sqrt
  *   用户长按右手柄 Meta 键即可由 Horizon OS 原生重置整个空间视角。
  * - 主浏览器面板使用 ActivityPanelRegistration（BrowserPanelActivity），确保点击搜索框与
  *   服务器输入框时可原生唤起 Meta Quest 系统虚拟输入法（IME）。
- * - 主屏位于 Vision Pro 级宏阔微曲面视距 2.05m（2.06m × 1.16m，曲率半径 2.45m，960 dp/m，
- *   逻辑视口 1978dp × 1114dp / 3560×2005px），左翼导航栏（0.34m × 1.16m）同弧紧贴。
+ * - 主屏位于 Vision Pro 级宏阔微曲面默认视距 1.85m（2.12m × 1.50m，曲率半径 2.15m，700 dp/m，
+ *   逻辑视口 1484dp × 1050dp / 2271×1607px），左翼导航栏（0.40m × 1.50m）同弧紧贴。
  */
 class MainActivity : AppSystemActivity() {
 
@@ -424,7 +424,7 @@ class MainActivity : AppSystemActivity() {
                 }
             ),
 
-            // 3. 底部紧凑主控栏（1.14m × 0.245m @ 800 dp/m -> 912dp × 196dp，兼容手柄与手追大控件 + 4XVR 微进度浮囊；zIndex = 2）
+            // 3. 底部紧凑主控栏（1.22m × 0.275m @ 800 dp/m -> 976dp × 220dp，兼容手柄与手追大控件 + 4XVR 微进度浮囊；zIndex = 2）
             ComposeViewPanelRegistration(
                 R.id.panel_player_hud,
                 { _, context ->
@@ -836,11 +836,14 @@ class MainActivity : AppSystemActivity() {
                     nextEpisodeCountdownSec = ui.nextEpisodeCountdownSec
                 ) && hoveredDrawerPointers.contains(pointerId)
             },
+            // 仅对含横向滑块/分段标签的抽屉（TRACKS 字幕样式滑块、DISPLAY 画面与色彩滑块）让出左右摇杆；
+            // EPISODES 为纯竖向双列 LazyVerticalGrid（无横向滚动与滑块），竖向滚动期间仍由 isPointerHoveringDrawer 屏蔽斜偏左右
             isPointerHoveringHorizontalDrawer = { pointerId ->
                 val ui = viewModel.uiState.value
                 ui.playerHudVisible &&
                     !ui.playerHudLocked &&
-                    ui.playerHudDrawer != PlayerHudDrawer.NONE &&
+                    (ui.playerHudDrawer == PlayerHudDrawer.TRACKS ||
+                        ui.playerHudDrawer == PlayerHudDrawer.DISPLAY) &&
                     hoveredDrawerPointers.contains(pointerId)
             },
             isAnyPointerHoveringHudOrDrawer = {
@@ -1955,10 +1958,10 @@ class MainActivity : AppSystemActivity() {
         )
     }
 
-    private fun sphericalDirection(yawDeg: Float, pitchDeg: Float): Vector3 {
-        val (x, y, z) = SpatialOverlayPolicy.sphericalDirection(yawDeg, pitchDeg)
-        return Vector3(x, y, z)
-    }
+    private fun sphericalDirection(yawDeg: Float, pitchDeg: Float): Vector3 =
+        SpatialOverlayPolicy.withSphericalDirection(yawDeg, pitchDeg) { x, y, z ->
+            Vector3(x, y, z)
+        }
 
     private fun computeHudPose(
         yawDeg: Float = 0f,
@@ -2353,7 +2356,6 @@ class MainActivity : AppSystemActivity() {
         private const val REQUEST_CODE_RECORD_AUDIO = 7101
         private const val GAZE_SYNC_INTERVAL_NS = 66_000_000L
         private const val PAUSED_TEE_WAKEUP_DELAY_MS = 160L
-        private val WORLD_FORWARD = Vector3(0f, 0f, 1f)
         private const val AMBIENT_SAMPLE_SIZE_PX = 32
 
         // 均衡视野与高挑竖向空间的环绕微曲面主视口：
@@ -2365,8 +2367,7 @@ class MainActivity : AppSystemActivity() {
         private const val HUD_DP_PER_METER = 800f
         private const val SUBTITLES_DP_PER_METER = 800f
 
-        // 宏阔高挑微曲面：视距 1.85m，曲率半径 2.15m
-        private const val BROWSER_SURFACE_DISTANCE_M = 1.85f
+        // 宏阔高挑微曲面：默认视距 1.85m（由 CinemaUiState.browserDistanceMeters 驱动），曲率半径 2.15m
         private const val BROWSER_CYLINDER_RADIUS_M = 2.15f
         private const val BROWSER_WIDTH_M = 2.12f
         private const val BROWSER_HEIGHT_M = 1.50f
@@ -2764,11 +2765,15 @@ internal object SpatialOverlayPolicy {
             (playerHudVisible && !playerHudLocked && playerHudDrawer != PlayerHudDrawer.NONE)
         )
 
-    fun sphericalDirection(yawDeg: Float, pitchDeg: Float): Triple<Float, Float, Float> {
+    inline fun <R> withSphericalDirection(
+        yawDeg: Float,
+        pitchDeg: Float,
+        block: (x: Float, y: Float, z: Float) -> R
+    ): R {
         val yawRad = Math.toRadians(yawDeg.toDouble())
         val pitchRad = Math.toRadians(pitchDeg.toDouble())
         val cosPitch = cos(pitchRad)
-        return Triple(
+        return block(
             (sin(yawRad) * cosPitch).toFloat(),
             sin(pitchRad).toFloat(),
             (cos(yawRad) * cosPitch).toFloat()
@@ -2793,19 +2798,20 @@ internal object SpatialOverlayPolicy {
             MIN_EFFECTIVE_SUBTITLE_PITCH_DEG,
             MAX_EFFECTIVE_SUBTITLE_PITCH_DEG
         )
-        val (dx, dy, dz) = sphericalDirection(screenYawDeg, effectivePitchDeg)
-        return SubtitleSphericalPlacement(
-            clampedDistanceMeters = clampedDistance,
-            clampedVerticalOffsetDeg = clampedVerticalOffset,
-            effectivePitchDeg = effectivePitchDeg,
-            dirX = dx,
-            dirY = dy,
-            dirZ = dz,
-            posX = dx * clampedDistance,
-            posY = dy * clampedDistance,
-            posZ = dz * clampedDistance,
-            uniformScale = 1f
-        )
+        return withSphericalDirection(screenYawDeg, effectivePitchDeg) { dx, dy, dz ->
+            SubtitleSphericalPlacement(
+                clampedDistanceMeters = clampedDistance,
+                clampedVerticalOffsetDeg = clampedVerticalOffset,
+                effectivePitchDeg = effectivePitchDeg,
+                dirX = dx,
+                dirY = dy,
+                dirZ = dz,
+                posX = dx * clampedDistance,
+                posY = dy * clampedDistance,
+                posZ = dz * clampedDistance,
+                uniformScale = 1f
+            )
+        }
     }
 
     /**
@@ -2850,19 +2856,20 @@ internal object SpatialOverlayPolicy {
                 MIN_EFFECTIVE_SUBTITLE_PITCH_DEG,
                 MAX_EFFECTIVE_SUBTITLE_PITCH_DEG
             )
-            val (dx, dy, dz) = sphericalDirection(screenYawDeg, effectivePitchDeg)
-            return SubtitleSphericalPlacement(
-                clampedDistanceMeters = safeDist,
-                clampedVerticalOffsetDeg = clampedVerticalOffset,
-                effectivePitchDeg = effectivePitchDeg,
-                dirX = dx,
-                dirY = dy,
-                dirZ = dz,
-                posX = dx * safeDist,
-                posY = dy * safeDist,
-                posZ = dz * safeDist,
-                uniformScale = clampedSubScale
-            )
+            return withSphericalDirection(screenYawDeg, effectivePitchDeg) { dx, dy, dz ->
+                SubtitleSphericalPlacement(
+                    clampedDistanceMeters = safeDist,
+                    clampedVerticalOffsetDeg = clampedVerticalOffset,
+                    effectivePitchDeg = effectivePitchDeg,
+                    dirX = dx,
+                    dirY = dy,
+                    dirZ = dz,
+                    posX = dx * safeDist,
+                    posY = dy * safeDist,
+                    posZ = dz * safeDist,
+                    uniformScale = clampedSubScale
+                )
+            }
         }
 
         val clampedScreenDist = screenDistanceMeters.coerceIn(
@@ -2900,47 +2907,47 @@ internal object SpatialOverlayPolicy {
             MIN_EFFECTIVE_SUBTITLE_PITCH_DEG,
             MAX_EFFECTIVE_SUBTITLE_PITCH_DEG
         )
-        val (dx, dy, dz) = sphericalDirection(screenYawDeg, effectivePitchDeg)
-
-        if (isCurved) {
-            // 同心视角等比曲面半径：R_s = (R_v * screenScale) * (effectiveSubDist / screenDist)
-            // 由于 Entity 同时挂载 uniform 3D Scale(s, s, s)，CylinderShapeOptions 传入基半径 r0 = R_s / s；
-            // Cylinder 实体原点置于 dir * (effectiveSubDist - r0 * s)，保证实际曲面中心严格落在 effectiveSubDist 处且与视频弧面处处同心贴合！
-            val worldVideoRadius = (videoCylinderRadiusMeters * clampedScreenScale).coerceAtLeast(0.5f)
-            val desiredWorldSubRadius = worldVideoRadius * projRatio
-            val minSafeBaseRadius = (baseSubtitleWidthMeters / Math.PI.toFloat()) + 0.08f
-            val baseCylinderRadius = (desiredWorldSubRadius / uniformScale).coerceAtLeast(minSafeBaseRadius)
-            val actualWorldSubRadius = baseCylinderRadius * uniformScale
-            val cylinderCenterOffset = effectiveSubDist - actualWorldSubRadius
-            return SubtitleSphericalPlacement(
-                clampedDistanceMeters = effectiveSubDist,
-                clampedVerticalOffsetDeg = clampedVerticalOffset,
-                effectivePitchDeg = effectivePitchDeg,
-                dirX = dx,
-                dirY = dy,
-                dirZ = dz,
-                posX = dx * cylinderCenterOffset,
-                posY = dy * cylinderCenterOffset,
-                posZ = dz * cylinderCenterOffset,
-                uniformScale = uniformScale,
-                isCurved = true,
-                baseCylinderRadiusMeters = baseCylinderRadius
-            )
+        return withSphericalDirection(screenYawDeg, effectivePitchDeg) { dx, dy, dz ->
+            if (isCurved) {
+                // 同心视角等比曲面半径：R_s = (R_v * screenScale) * (effectiveSubDist / screenDist)
+                // 由于 Entity 同时挂载 uniform 3D Scale(s, s, s)，CylinderShapeOptions 传入基半径 r0 = R_s / s；
+                // Cylinder 实体原点置于 dir * (effectiveSubDist - r0 * s)，保证实际曲面中心严格落在 effectiveSubDist 处且与视频弧面处处同心贴合！
+                val worldVideoRadius = (videoCylinderRadiusMeters * clampedScreenScale).coerceAtLeast(0.5f)
+                val desiredWorldSubRadius = worldVideoRadius * projRatio
+                val minSafeBaseRadius = (baseSubtitleWidthMeters / Math.PI.toFloat()) + 0.08f
+                val baseCylinderRadius = (desiredWorldSubRadius / uniformScale).coerceAtLeast(minSafeBaseRadius)
+                val actualWorldSubRadius = baseCylinderRadius * uniformScale
+                val cylinderCenterOffset = effectiveSubDist - actualWorldSubRadius
+                SubtitleSphericalPlacement(
+                    clampedDistanceMeters = effectiveSubDist,
+                    clampedVerticalOffsetDeg = clampedVerticalOffset,
+                    effectivePitchDeg = effectivePitchDeg,
+                    dirX = dx,
+                    dirY = dy,
+                    dirZ = dz,
+                    posX = dx * cylinderCenterOffset,
+                    posY = dy * cylinderCenterOffset,
+                    posZ = dz * cylinderCenterOffset,
+                    uniformScale = uniformScale,
+                    isCurved = true,
+                    baseCylinderRadiusMeters = baseCylinderRadius
+                )
+            } else {
+                SubtitleSphericalPlacement(
+                    clampedDistanceMeters = effectiveSubDist,
+                    clampedVerticalOffsetDeg = clampedVerticalOffset,
+                    effectivePitchDeg = effectivePitchDeg,
+                    dirX = dx,
+                    dirY = dy,
+                    dirZ = dz,
+                    posX = dx * effectiveSubDist,
+                    posY = dy * effectiveSubDist,
+                    posZ = dz * effectiveSubDist,
+                    uniformScale = uniformScale,
+                    isCurved = false,
+                    baseCylinderRadiusMeters = 0f
+                )
+            }
         }
-
-        return SubtitleSphericalPlacement(
-            clampedDistanceMeters = effectiveSubDist,
-            clampedVerticalOffsetDeg = clampedVerticalOffset,
-            effectivePitchDeg = effectivePitchDeg,
-            dirX = dx,
-            dirY = dy,
-            dirZ = dz,
-            posX = dx * effectiveSubDist,
-            posY = dy * effectiveSubDist,
-            posZ = dz * effectiveSubDist,
-            uniformScale = uniformScale,
-            isCurved = false,
-            baseCylinderRadiusMeters = 0f
-        )
     }
 }

@@ -349,12 +349,13 @@ object AmbientColorExtractor {
 
         if (totalPixels == 0 || sumW <= 1e-4f) return null
         val avgEnergy = energySum / totalPixels
-        val raw = AmbientRgb(
+        return gradeAmbilightColor(
             r = (sumR / sumW).coerceIn(0f, 1f),
             g = (sumG / sumW).coerceIn(0f, 1f),
-            b = (sumB / sumW).coerceIn(0f, 1f)
+            b = (sumB / sumW).coerceIn(0f, 1f),
+            regionEnergy = avgEnergy,
+            isLiveVideo = isLiveVideo
         )
-        return gradeAmbilightColor(raw, avgEnergy, isLiveVideo)
     }
 
     /**
@@ -366,9 +367,23 @@ object AmbientColorExtractor {
         raw: AmbientRgb,
         regionEnergy: Float,
         isLiveVideo: Boolean
+    ): AmbientRgb = gradeAmbilightColor(
+        r = raw.r,
+        g = raw.g,
+        b = raw.b,
+        regionEnergy = regionEnergy,
+        isLiveVideo = isLiveVideo
+    )
+
+    private fun gradeAmbilightColor(
+        r: Float,
+        g: Float,
+        b: Float,
+        regionEnergy: Float,
+        isLiveVideo: Boolean
     ): AmbientRgb {
-        val maxC = max(raw.r, max(raw.g, raw.b))
-        val minC = min(raw.r, min(raw.g, raw.b))
+        val maxC = max(r, max(g, b))
+        val minC = min(r, min(g, b))
         val delta = maxC - minC
 
         if (regionEnergy < 0.035f || maxC < 0.04f) {
@@ -384,9 +399,9 @@ object AmbientColorExtractor {
         }
 
         val hueDeg = when {
-            maxC == raw.r -> 60f * (((raw.g - raw.b) / delta) % 6f)
-            maxC == raw.g -> 60f * (((raw.b - raw.r) / delta) + 2f)
-            else -> 60f * (((raw.r - raw.g) / delta) + 4f)
+            maxC == r -> 60f * (((g - b) / delta) % 6f)
+            maxC == g -> 60f * (((b - r) / delta) + 2f)
+            else -> 60f * (((r - g) / delta) + 4f)
         }.let { if (it < 0f) it + 360f else it }
 
         // 高纯度去发白（饱和度 0.76–0.96），同时将整体明度压低至深沉克制的暗场区间（最高 0.68）
@@ -398,24 +413,35 @@ object AmbientColorExtractor {
         return hsvToRgb(hueDeg, gradedSat, gradedVal)
     }
 
+    private val hsvScratchLocal = object : ThreadLocal<FloatArray>() {
+        override fun initialValue(): FloatArray = FloatArray(3)
+    }
+
     private fun hsvToRgb(hDeg: Float, s: Float, v: Float): AmbientRgb {
+        val rgb = hsvScratchLocal.get()!!
+        hsvToRgbInto(hDeg, s, v, rgb)
+        return AmbientRgb(r = rgb[0], g = rgb[1], b = rgb[2])
+    }
+
+    private fun hsvToRgbInto(hDeg: Float, s: Float, v: Float, outRgb: FloatArray) {
         val c = v * s
         val hSector = (hDeg / 60f) % 6f
         val x = c * (1f - abs((hSector % 2f) - 1f))
         val m = v - c
-        val (r1, g1, b1) = when {
-            hSector < 1f -> Triple(c, x, 0f)
-            hSector < 2f -> Triple(x, c, 0f)
-            hSector < 3f -> Triple(0f, c, x)
-            hSector < 4f -> Triple(0f, x, c)
-            hSector < 5f -> Triple(x, 0f, c)
-            else -> Triple(c, 0f, x)
+        val r1: Float
+        val g1: Float
+        val b1: Float
+        when {
+            hSector < 1f -> { r1 = c; g1 = x; b1 = 0f }
+            hSector < 2f -> { r1 = x; g1 = c; b1 = 0f }
+            hSector < 3f -> { r1 = 0f; g1 = c; b1 = x }
+            hSector < 4f -> { r1 = 0f; g1 = x; b1 = c }
+            hSector < 5f -> { r1 = x; g1 = 0f; b1 = c }
+            else -> { r1 = c; g1 = 0f; b1 = x }
         }
-        return AmbientRgb(
-            r = (r1 + m).coerceIn(0f, 1f),
-            g = (g1 + m).coerceIn(0f, 1f),
-            b = (b1 + m).coerceIn(0f, 1f)
-        )
+        outRgb[0] = (r1 + m).coerceIn(0f, 1f)
+        outRgb[1] = (g1 + m).coerceIn(0f, 1f)
+        outRgb[2] = (b1 + m).coerceIn(0f, 1f)
     }
 
     private const val LETTERBOX_LUMA_THRESHOLD = 0.048f
@@ -542,15 +568,62 @@ object AmbientGlowTextureSynthesizer {
         renderIntoRgbaBuffer(palette, isVideoMode, outRgba, defaultLut64)
     }
 
+    /**
+     * 热路径零分配：直接从 24 浮点扁平数组（8 区 × RGB）写入 Direct RGBA `ByteBuffer`，
+     * 避免渲染线程 `tickSmoothTransition()` 分配中间 `AmbientGlowPalette` / `AmbientRgb`。
+     */
+    internal fun renderIntoRgbaBuffer(
+        rgb24: FloatArray,
+        isVideoMode: Boolean,
+        outRgba: ByteBuffer
+    ) {
+        val centerR = (rgb24[3] + rgb24[18] + rgb24[9] + rgb24[12]) * 0.25f
+        val centerG = (rgb24[4] + rgb24[19] + rgb24[10] + rgb24[13]) * 0.25f
+        val centerB = (rgb24[5] + rgb24[20] + rgb24[11] + rgb24[14]) * 0.25f
+
+        val scratch = gridScratchLocal.get()!!
+        val gR = scratch.gR
+        gR[0] = rgb24[0]
+        gR[1] = rgb24[3]
+        gR[2] = rgb24[6]
+        gR[3] = rgb24[9]
+        gR[4] = centerR
+        gR[5] = rgb24[12]
+        gR[6] = rgb24[15]
+        gR[7] = rgb24[18]
+        gR[8] = rgb24[21]
+
+        val gG = scratch.gG
+        gG[0] = rgb24[1]
+        gG[1] = rgb24[4]
+        gG[2] = rgb24[7]
+        gG[3] = rgb24[10]
+        gG[4] = centerG
+        gG[5] = rgb24[13]
+        gG[6] = rgb24[16]
+        gG[7] = rgb24[19]
+        gG[8] = rgb24[22]
+
+        val gB = scratch.gB
+        gB[0] = rgb24[2]
+        gB[1] = rgb24[5]
+        gB[2] = rgb24[8]
+        gB[3] = rgb24[11]
+        gB[4] = centerB
+        gB[5] = rgb24[14]
+        gB[6] = rgb24[17]
+        gB[7] = rgb24[20]
+        gB[8] = rgb24[23]
+
+        renderScratchGridIntoRgbaBuffer(scratch, isVideoMode, outRgba, defaultLut64)
+    }
+
     private fun renderIntoRgbaBuffer(
         palette: AmbientGlowPalette,
         isVideoMode: Boolean,
         outRgba: ByteBuffer,
         lut: PrecomputedLut
     ) {
-        // 对齐 YouTube 暗调克制辉光：低明度高色纯度柔和包裹银幕，绝不发亮抢戏
-        val gain = if (isVideoMode) 0.44f else 0.48f
-
         // 构造 3×3 方向色网格（中心格仅被银幕挖孔遮挡，取四边平滑均值以保过渡连续；复用线程局部缓冲零分配）
         val centerR = (palette.topCenter.r + palette.bottomCenter.r + palette.midLeft.r + palette.midRight.r) * 0.25f
         val centerG = (palette.topCenter.g + palette.bottomCenter.g + palette.midLeft.g + palette.midRight.g) * 0.25f
@@ -589,6 +662,21 @@ object AmbientGlowTextureSynthesizer {
         gB[6] = palette.bottomLeft.b
         gB[7] = palette.bottomCenter.b
         gB[8] = palette.bottomRight.b
+
+        renderScratchGridIntoRgbaBuffer(scratch, isVideoMode, outRgba, lut)
+    }
+
+    private fun renderScratchGridIntoRgbaBuffer(
+        scratch: GridScratch,
+        isVideoMode: Boolean,
+        outRgba: ByteBuffer,
+        lut: PrecomputedLut
+    ) {
+        // 对齐 YouTube 暗调克制辉光：低明度高色纯度柔和包裹银幕，绝不发亮抢戏
+        val gain = if (isVideoMode) 0.44f else 0.48f
+        val gR = scratch.gR
+        val gG = scratch.gG
+        val gB = scratch.gB
 
         outRgba.clear()
         val count = lut.count
@@ -699,7 +787,7 @@ internal object DimmedPassthroughLutPolicy {
  * 2. [EnvironmentMode.MR_DIMMED_PASSTHROUGH]：原生硬件暗化透视（`enablePassthrough(true)` + `setPassthroughLUT(Lut(16))`）；
  * 3. [EnvironmentMode.VR_AMBIENT]：双层 100% 不透明（`AlphaMode.OPAQUE` + `SortOrder.OPAQUE` + `DepthWrite.ENABLE`）
  *    36m 纯黑球幕 + `4.6×` 广域 8 区实时氛围辉光背景板：
- *    - 播片时接收 `VideoAmbientSurfaceTee` 的 15Hz 实时视频边缘色彩，在后台线程以 ~60µs 零分配合成 16 KB RGBA 缓冲；
+ *    - 播片时接收 `VideoAmbientSurfaceTee` 的 4Hz 实时视频边缘色彩，在后台线程以 ~60µs 零分配合成 16 KB RGBA 缓冲；
  *    - 渲染线程仅通过 SDK 原生 `SceneTexture.update(directByteBuffer, 64, 64, 256)` 原地更新单张持久纹理：
  *      零 Bitmap 分配、零材质 UBO 竞态、零半透明排序、零矩形闪烁、90Hz 满帧流畅！
  */
@@ -720,12 +808,82 @@ class SpatialEnvironment3DManager(
     @Volatile
     private var currentScreenFrame: AmbientScreenFrame = AmbientScreenFrame()
 
+    private class MutableAmbientPalette(initial: AmbientGlowPalette) {
+        val rgb = FloatArray(24)
+
+        init {
+            setFrom(initial)
+        }
+
+        fun setFrom(palette: AmbientGlowPalette) {
+            writeRgb(0, palette.topLeft)
+            writeRgb(3, palette.topCenter)
+            writeRgb(6, palette.topRight)
+            writeRgb(9, palette.midLeft)
+            writeRgb(12, palette.midRight)
+            writeRgb(15, palette.bottomLeft)
+            writeRgb(18, palette.bottomCenter)
+            writeRgb(21, palette.bottomRight)
+        }
+
+        fun copyFrom(other: MutableAmbientPalette) {
+            System.arraycopy(other.rgb, 0, rgb, 0, 24)
+        }
+
+        fun maxDelta(other: MutableAmbientPalette): Float {
+            var d = 0f
+            val otherRgb = other.rgb
+            for (i in 0 until 24) {
+                val diff = abs(rgb[i] - otherRgb[i])
+                if (diff > d) d = diff
+            }
+            return d
+        }
+
+        fun lerpInPlaceTo(target: MutableAmbientPalette, t: Float) {
+            val k = t.coerceIn(0f, 1f)
+            val targetRgb = target.rgb
+            for (i in 0 until 24) {
+                val cur = rgb[i]
+                rgb[i] = cur + (targetRgb[i] - cur) * k
+            }
+        }
+
+        fun lerpInPlaceTo(target: AmbientGlowPalette, t: Float) {
+            val k = t.coerceIn(0f, 1f)
+            lerpRgb(0, target.topLeft, k)
+            lerpRgb(3, target.topCenter, k)
+            lerpRgb(6, target.topRight, k)
+            lerpRgb(9, target.midLeft, k)
+            lerpRgb(12, target.midRight, k)
+            lerpRgb(15, target.bottomLeft, k)
+            lerpRgb(18, target.bottomCenter, k)
+            lerpRgb(21, target.bottomRight, k)
+        }
+
+        private fun writeRgb(offset: Int, c: AmbientRgb) {
+            rgb[offset] = c.r
+            rgb[offset + 1] = c.g
+            rgb[offset + 2] = c.b
+        }
+
+        private fun lerpRgb(offset: Int, target: AmbientRgb, k: Float) {
+            val r = rgb[offset]
+            val g = rgb[offset + 1]
+            val b = rgb[offset + 2]
+            rgb[offset] = r + (target.r - r) * k
+            rgb[offset + 1] = g + (target.g - g) * k
+            rgb[offset + 2] = b + (target.b - b) * k
+        }
+    }
+
     // 线程安全状态：后台 4Hz 采样仅轻量更新 targetPalette，渲染线程按 YouTube 风格 1.45s 指数长缓动丝滑插值，
-    // 收敛后自动进入零更新休眠（0 CPU / 0 GPU 上传）
+    // 收敛后自动进入零更新休眠（0 CPU / 0 GPU 上传），热路径全程复用 24 浮点数组零堆分配
     private val stateLock = Any()
     private val uploadBuffer: ByteBuffer = ByteBuffer.allocateDirect(AmbientGlowTextureSynthesizer.TEXTURE_BYTE_COUNT)
-    private var targetPalette: AmbientGlowPalette = AmbientGlowPalette.DEFAULT_CINEMA
-    private var displayPalette: AmbientGlowPalette = AmbientGlowPalette.DEFAULT_CINEMA
+    private val targetPalette = MutableAmbientPalette(AmbientGlowPalette.DEFAULT_CINEMA)
+    private val displayPalette = MutableAmbientPalette(AmbientGlowPalette.DEFAULT_CINEMA)
+    private val frameScratchPalette = MutableAmbientPalette(AmbientGlowPalette.DEFAULT_CINEMA)
     private var posterPalette: AmbientGlowPalette = AmbientGlowPalette.DEFAULT_CINEMA
     private var hasLiveVideoFeed: Boolean = false
     @Volatile
@@ -794,7 +952,7 @@ class SpatialEnvironment3DManager(
                     rig.applyScreenFrame(currentScreenFrame)
                     synchronized(stateLock) {
                         if (!hasLiveVideoFeed) {
-                            targetPalette = posterPalette
+                            targetPalette.setFrom(posterPalette)
                         }
                         needsTransition = true
                     }
@@ -816,7 +974,7 @@ class SpatialEnvironment3DManager(
         if (videoModeChanged && !frame.isVideoMode) {
             synchronized(stateLock) {
                 hasLiveVideoFeed = false
-                targetPalette = posterPalette
+                targetPalette.setFrom(posterPalette)
                 needsTransition = true
             }
         } else if (videoModeChanged) {
@@ -839,7 +997,7 @@ class SpatialEnvironment3DManager(
         synchronized(stateLock) {
             posterPalette = palette
             if (!hasLiveVideoFeed || !currentScreenFrame.isVideoMode) {
-                targetPalette = palette
+                targetPalette.setFrom(palette)
                 needsTransition = true
             }
         }
@@ -851,7 +1009,7 @@ class SpatialEnvironment3DManager(
     fun clearLiveVideoFeed() {
         synchronized(stateLock) {
             hasLiveVideoFeed = false
-            targetPalette = posterPalette
+            targetPalette.setFrom(posterPalette)
             needsTransition = true
         }
     }
@@ -874,13 +1032,13 @@ class SpatialEnvironment3DManager(
             bottomUp = true
         )
         synchronized(stateLock) {
-            targetPalette = if (!hasLiveVideoFeed) {
+            if (!hasLiveVideoFeed) {
                 hasLiveVideoFeed = true
                 // 首次接入视频时从当前画面柔和起步，避免突变闪一下
-                targetPalette.lerpTo(sampled, 0.55f)
+                targetPalette.lerpInPlaceTo(sampled, 0.55f)
             } else {
                 // YouTube 氛围风格抗剧变：单次 250ms 采样仅温柔牵引 40%，过滤快剪闪屏
-                targetPalette.lerpTo(sampled, LIVE_TARGET_DAMPING)
+                targetPalette.lerpInPlaceTo(sampled, LIVE_TARGET_DAMPING)
             }
             if (displayPalette.maxDelta(targetPalette) > CONVERGENCE_EPSILON) {
                 needsTransition = true
@@ -909,26 +1067,25 @@ class SpatialEnvironment3DManager(
         }
         lastUploadNs = nowNs
 
-        val framePalette: AmbientGlowPalette
         synchronized(stateLock) {
             val delta = displayPalette.maxDelta(targetPalette)
             if (delta <= CONVERGENCE_EPSILON) {
-                displayPalette = targetPalette
+                displayPalette.copyFrom(targetPalette)
                 needsTransition = false
                 if (!forceImmediate) return false
             } else {
                 val step = (1f - exp(-dtSec / CROSSFADE_TAU_SEC)).coerceIn(0.01f, 0.20f)
-                displayPalette = displayPalette.lerpTo(targetPalette, step)
+                displayPalette.lerpInPlaceTo(targetPalette, step)
                 if (displayPalette.maxDelta(targetPalette) <= CONVERGENCE_EPSILON) {
-                    displayPalette = targetPalette
+                    displayPalette.copyFrom(targetPalette)
                     needsTransition = false
                 }
             }
-            framePalette = displayPalette
+            frameScratchPalette.copyFrom(displayPalette)
         }
 
         AmbientGlowTextureSynthesizer.renderIntoRgbaBuffer(
-            palette = framePalette,
+            rgb24 = frameScratchPalette.rgb,
             isVideoMode = currentScreenFrame.isVideoMode,
             outRgba = uploadBuffer
         )
@@ -1002,9 +1159,12 @@ class SpatialEnvironment3DManager(
             null
         )
         val initBuf = ByteBuffer.allocateDirect(AmbientGlowTextureSynthesizer.TEXTURE_BYTE_COUNT)
-        val initialPalette = synchronized(stateLock) { displayPalette }
+        val initRgb = FloatArray(24)
+        synchronized(stateLock) {
+            System.arraycopy(displayPalette.rgb, 0, initRgb, 0, 24)
+        }
         AmbientGlowTextureSynthesizer.renderIntoRgbaBuffer(
-            palette = initialPalette,
+            rgb24 = initRgb,
             isVideoMode = currentScreenFrame.isVideoMode,
             outRgba = initBuf
         )

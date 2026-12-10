@@ -76,9 +76,9 @@ object PlaybackVolumeMapper {
 /**
  * 90Hz 手柄摇杆上下缓慢精细调音节拍器（纯 Kotlin 无 Android 依赖，便于 JVM 单测验证）：
  * - 刚拨动摇杆瞬间：立即微调 ±1%（支持轻点单步微调）；
- * - 保持按住前 220ms：防连跳停顿；
- * - 220ms–950ms：缓慢精细步进（每 75ms 变化 1%，约 13%/s）；
- * - 持续按住超过 950ms：平滑匀速步进（每 42ms 变化 1%，约 24%/s，从 0% 到 100% 约 4 秒）。
+ * - 保持按住前 130ms：防连跳停顿；
+ * - 130ms–750ms：缓慢精细步进（每 60ms 变化 1%，约 17%/s）；
+ * - 持续按住超过 750ms：平滑匀速步进（每 36ms 变化 1%，约 28%/s，从 0% 到 100% 约 3.6 秒）。
  */
 class ThumbstickVolumeRepeater(
     private val initialRepeatDelayMs: Long = DEFAULT_INITIAL_REPEAT_DELAY_MS,

@@ -190,4 +190,39 @@ class VideoProjectionDetectorTest {
             assertEquals("Expected 3D TB for: $sample", flat3DTb, VideoProjectionDetector.detect(sample))
         }
     }
+
+    @Test
+    fun `180 followed by words starting with ou or lr do not false-positive as VR180`() {
+        assertEquals(default2D, VideoProjectionDetector.detect("180 Outlaw.mp4"))
+        assertEquals(default2D, VideoProjectionDetector.detect("180 LRU Cache Explained.mkv"))
+        assertEquals(default2D, VideoProjectionDetector.detect("Highway 180 Outback Tour.mp4"))
+    }
+
+    @Test
+    fun `everyday Chinese words containing shangxia do not false-positive as top-bottom while explicit stereo tags match`() {
+        // Everyday phrases must NOT flip VR180 SBS / VR360 Mono / soft-VR 2D into TOP_BOTTOM
+        assertEquals(vr180Sbs, VideoProjectionDetector.detect("VR180_上下班日常.mp4"))
+        assertEquals(vr180Sbs, VideoProjectionDetector.detect("VR180_上下车体验.mp4"))
+        assertEquals(vr180Sbs, VideoProjectionDetector.detect("VR180_上下文分析.mp4"))
+        assertEquals(vr180Sbs, VideoProjectionDetector.detect("VR180_上下游风景.mp4"))
+        assertEquals(vr360Mono, VideoProjectionDetector.detect("VR360_上下班通勤.mp4"))
+
+        val softMatch = VideoProjectionDetector.detectDetailed("/VR/上下班通勤.mp4")
+        assertEquals(default2D, softMatch.format)
+        assertEquals(false, softMatch.explicitMatch)
+        assertEquals(true, softMatch.hasSoftVrHint)
+
+        // Explicit standalone and compound Chinese TB cues must still detect TOP_BOTTOM
+        val explicitTbSamples = listOf(
+            "VR180_上下.mp4",
+            "VR180_上下3D.mp4",
+            "VR180_上下分屏.mp4",
+            "VR180_上下立体.mp4",
+            "VR180_上下格式.mp4",
+            "风景180度上下.mp4"
+        )
+        for (sample in explicitTbSamples) {
+            assertEquals("Expected VR180 TB for: $sample", vr180Tb, VideoProjectionDetector.detect(sample))
+        }
+    }
 }

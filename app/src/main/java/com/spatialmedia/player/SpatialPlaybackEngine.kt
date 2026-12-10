@@ -848,6 +848,17 @@ class SpatialPlaybackEngine(
                             } else {
                                 Format.NO_VALUE
                             }
+                            val codecName = codecInfo?.name?.takeIf { it.isNotBlank() }
+                            val decoderNameNow = codecName ?: activeVideoDecoderName
+                            val isDolbyHwNow = if (codecName != null) {
+                                VideoColorDetector.isDolbyVisionHardwareDecoder(codecName)
+                            } else {
+                                activeVideoDecoderIsDolbyHardware
+                            }
+                            if (codecName != null) {
+                                activeVideoDecoderName = codecName
+                                activeVideoDecoderIsDolbyHardware = isDolbyHwNow
+                            }
                             val bitHint = format.colorInfo?.lumaBitdepth?.takeIf { it > 0 } ?: 8
                             val isDvHint = format.sampleMimeType.equals(MimeTypes.VIDEO_DOLBY_VISION, ignoreCase = true)
                             val detected = VideoColorDetector.fromMediaFormatValues(
@@ -857,16 +868,16 @@ class SpatialPlaybackEngine(
                                 bitDepthHint = bitHint,
                                 isDvHint = isDvHint
                             )
-                            val effectiveDetected = if (detected != null && activeVideoDecoderIsDolbyHardware) {
+                            val effectiveDetected = if (detected != null && isDolbyHwNow) {
                                 VideoColorDetector.withHardwareToneMapped(detected, true)
                             } else {
                                 detected
                             }
                             logger.log(
                                 TAG,
-                                "Codec output format: decoder=${activeVideoDecoderName.ifBlank { "unknown" }}, " +
+                                "Codec output format: decoder=${decoderNameNow.ifBlank { "unknown" }}, " +
                                     "mime=${format.sampleMimeType}, transfer=$transfer, standard=$standard, range=$range, " +
-                                    "hwToneMapped=${effectiveDetected?.isHardwareToneMapped ?: activeVideoDecoderIsDolbyHardware}"
+                                    "hwToneMapped=${effectiveDetected?.isHardwareToneMapped ?: isDolbyHwNow}"
                             )
                             if (effectiveDetected != null) {
                                 scope.launch {
@@ -1004,6 +1015,7 @@ class SpatialPlaybackEngine(
     private var bufferingMonitorJob: Job? = null
     private var recoveryJob: Job? = null
     private var audioRouteKickJob: Job? = null
+    private var pendingMixerKickRestore: PlaybackVolumeMapping? = null
     private var hasTriggeredStereoKickForSession: Boolean = false
     @Volatile
     private var activeVideoDecoderName: String = ""
@@ -1487,6 +1499,7 @@ class SpatialPlaybackEngine(
         recoveryJob = null
         audioRouteKickJob?.cancel()
         audioRouteKickJob = null
+        restorePendingMixerKickIfNeeded()
         hasTriggeredStereoKickForSession = false
         activeVideoDecoderName = ""
         activeVideoDecoderIsDolbyHardware = false
@@ -1589,6 +1602,7 @@ class SpatialPlaybackEngine(
     fun setVolumePercent(percent: Int): Int {
         val clamped = percent.coerceIn(0, 100)
         if (isReleased) return clamped
+        pendingMixerKickRestore = null
         audioRouteKickJob?.cancel()
         audioRouteKickJob = null
         hasTriggeredStereoKickForSession = true
@@ -1612,6 +1626,19 @@ class SpatialPlaybackEngine(
         return mapping.clampedPercent
     }
 
+    private fun restorePendingMixerKickIfNeeded(applyExoVolume: Boolean = true) {
+        val pending = pendingMixerKickRestore ?: return
+        pendingMixerKickRestore = null
+        runCatching {
+            audioManager?.setStreamVolume(AudioManager.STREAM_MUSIC, pending.systemStep, 0)
+        }
+        if (applyExoVolume) {
+            runCatching {
+                exoPlayer.volume = pending.playerGain
+            }
+        }
+    }
+
     /**
      * 静默执行一次「等响度补偿」的 1 档系统媒体流音量触发 + 回位（`flags = 0`，不弹系统音量条、无听感跳变）：
      * 专治 Meta Quest 3 Horizon OS 起播 AudioTrack 初期落入异常单声道、必须手动动一下音量才恢复立体声的底层路由问题。
@@ -1620,6 +1647,7 @@ class SpatialPlaybackEngine(
         if (isReleased) return
         val expectedGen = playbackGeneration.get()
         audioRouteKickJob?.cancel()
+        restorePendingMixerKickIfNeeded()
         audioRouteKickJob = scope.launch {
             delay(QUEST_AUDIO_KICK_INITIAL_DELAY_MS)
             if (isReleased || playbackGeneration.get() != expectedGen || !_state.value.isActive) return@launch
@@ -1638,16 +1666,27 @@ class SpatialPlaybackEngine(
             val compensatedGain = (targetMapping.playerGain * (baseStep.toFloat() / kickStep.toFloat()))
                 .coerceIn(0.02f, 1.0f)
 
+            pendingMixerKickRestore = targetMapping
             runCatching {
                 exoPlayer.volume = compensatedGain
                 am.setStreamVolume(AudioManager.STREAM_MUSIC, kickStep, 0)
             }
-            delay(QUEST_AUDIO_KICK_HOLD_MS)
-            if (isReleased || playbackGeneration.get() != expectedGen || !_state.value.isActive) return@launch
-            runCatching {
-                am.setStreamVolume(AudioManager.STREAM_MUSIC, targetMapping.systemStep, 0)
-                exoPlayer.volume = targetMapping.playerGain
+            try {
+                delay(QUEST_AUDIO_KICK_HOLD_MS)
+            } finally {
+                if (pendingMixerKickRestore === targetMapping) {
+                    pendingMixerKickRestore = null
+                    runCatching {
+                        am.setStreamVolume(AudioManager.STREAM_MUSIC, targetMapping.systemStep, 0)
+                    }
+                    if (!isReleased) {
+                        runCatching {
+                            exoPlayer.volume = targetMapping.playerGain
+                        }
+                    }
+                }
             }
+            if (isReleased || playbackGeneration.get() != expectedGen || !_state.value.isActive) return@launch
             logger.log(TAG, "Applied Quest stereo mixer route refresh ($reason, step=$baseStep->$kickStep->$baseStep)")
         }
     }
@@ -1797,6 +1836,7 @@ class SpatialPlaybackEngine(
         recoveryJob = null
         audioRouteKickJob?.cancel()
         audioRouteKickJob = null
+        restorePendingMixerKickIfNeeded()
         hasTriggeredStereoKickForSession = false
         activeVideoDecoderName = ""
         activeVideoDecoderIsDolbyHardware = false
@@ -1932,12 +1972,13 @@ class SpatialPlaybackEngine(
     fun release() {
         if (isReleased) return
         isReleased = true
-        restoreSystemVolumeAfterPlayback()
         playbackGeneration.incrementAndGet()
         recoveryJob?.cancel()
         recoveryJob = null
         audioRouteKickJob?.cancel()
         audioRouteKickJob = null
+        restorePendingMixerKickIfNeeded(applyExoVolume = false)
+        restoreSystemVolumeAfterPlayback()
         hasTriggeredStereoKickForSession = false
         activeVideoDecoderName = ""
         activeVideoDecoderIsDolbyHardware = false
@@ -2031,6 +2072,9 @@ class SpatialPlaybackEngine(
         statusOverride: String? = null
     ) {
         stopBufferingMonitor()
+        audioRouteKickJob?.cancel()
+        audioRouteKickJob = null
+        restorePendingMixerKickIfNeeded()
         val generation = playbackGeneration.incrementAndGet()
         totalVideoBytesTransferred.set(0L)
         windowVideoBytes.set(0L)
@@ -2510,9 +2554,6 @@ class SpatialPlaybackEngine(
             ?: return false
         return primaryAuth == candidateAuth
     }
-
-    private fun resolveVideoFormat(spec: PlaybackSpec): VideoFormatSpec =
-        resolveVideoFormatDetailed(spec).format
 
     private fun resolveVideoFormatDetailed(spec: PlaybackSpec): VideoProjectionMatch {
         val defaultSpec = VideoFormatSpec()

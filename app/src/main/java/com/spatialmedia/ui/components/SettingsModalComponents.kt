@@ -91,6 +91,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.vector.ImageVector
@@ -618,7 +619,7 @@ private fun PinDotsRow(
     ) {
         repeat(4) { index ->
             val filled = index < filledCount
-            val dotColor by animateColorAsState(
+            val dotColorState = animateColorAsState(
                 targetValue = when {
                     filled -> Color.White
                     isError -> SpatialPalette.DangerRose.copy(alpha = 0.35f)
@@ -636,7 +637,7 @@ private fun PinDotsRow(
                 modifier = Modifier
                     .size(16.dp)
                     .clip(CircleShape)
-                    .background(dotColor)
+                    .drawBehind { drawRect(dotColorState.value) }
                     .border(1.4.dp, borderColor, CircleShape)
             )
         }
@@ -713,7 +714,7 @@ private fun PinCircleKey(
     val hoverState = rememberSpatialHoverState()
     val hovered = hoverState.isHovered && enabled
     val pressed = hoverState.isPressed && enabled
-    val bgColor by animateColorAsState(
+    val bgColorState = animateColorAsState(
         targetValue = when {
             pressed -> SpatialPalette.PrimaryButtonBg
             hovered -> SpatialPalette.HoverGlass
@@ -739,7 +740,7 @@ private fun PinCircleKey(
                 pressedScale = 0.94f
             )
             .clip(CircleShape)
-            .background(bgColor)
+            .drawBehind { drawRect(bgColorState.value) }
             .border(
                 width = if (hovered) 1.3.dp else 0.9.dp,
                 brush = if (hovered) SpatialPalette.FocusRimBrush else SpatialPalette.GlassRimBrush,
@@ -1256,7 +1257,7 @@ private fun SettingsTabPill(
     onClick: () -> Unit
 ) {
     val hoverState = rememberSpatialHoverState()
-    val bgColor by animateColorAsState(
+    val bgColorState = animateColorAsState(
         targetValue = when {
             selected -> SpatialPalette.PrimaryButtonBg
             hoverState.isPressed -> SpatialPalette.PressedNavGlassBg
@@ -1282,7 +1283,10 @@ private fun SettingsTabPill(
                 pressedScale = 0.975f
             )
             .clip(SpatialPalette.PillShape)
-            .background(bgColor)
+            .drawBehind {
+                val color = bgColorState.value
+                if (color.alpha > 0f) drawRect(color)
+            }
             .hoverable(hoverState.interactionSource)
             .clickable(
                 interactionSource = hoverState.interactionSource,
@@ -2246,7 +2250,7 @@ private fun ServerLockTogglePill(
 ) {
     val hoverState = rememberSpatialHoverState()
     val shape = SpatialPalette.PillShape
-    val bgColor by animateColorAsState(
+    val bgColorState = animateColorAsState(
         targetValue = when {
             isLocked && hoverState.isHovered -> SpatialPalette.LockAccentAmber.copy(alpha = 0.26f)
             isLocked -> SpatialPalette.LockAccentAmber.copy(alpha = 0.16f)
@@ -2274,7 +2278,7 @@ private fun ServerLockTogglePill(
                 pressedScale = 0.965f
             )
             .clip(shape)
-            .background(bgColor)
+            .drawBehind { drawRect(bgColorState.value) }
             .border(0.85.dp, borderColor, shape)
             .hoverable(hoverState.interactionSource)
             .clickable(
@@ -2303,7 +2307,7 @@ private fun ServerLockTogglePill(
 }
 
 /**
- * 左右手柄独立抗漂移微位移屏蔽设置页（实时生效，无需重启）。
+ * 语音搜索设置页（火山引擎豆包流式 ASR 凭据配置与连通性测试）。
  */
 @Composable
 private fun VoiceSearchSettingsTab(
@@ -2586,6 +2590,9 @@ private fun VoiceSearchSettingsTab(
     }
 }
 
+/**
+ * 主界面空间布局、手追微手势与左右手柄独立抗漂移微位移屏蔽设置页（实时生效，无需重启）。
+ */
 @Composable
 private fun ControllerAntiDriftTab(
     config: ControllerAntiDriftConfig,
@@ -3064,7 +3071,7 @@ private fun AntiDriftSwitchPill(
 ) {
     val hoverState = rememberSpatialHoverState()
     val shape = SpatialPalette.PillShape
-    val bgColor by animateColorAsState(
+    val bgColorState = animateColorAsState(
         targetValue = when {
             enabled -> SpatialPalette.PrimaryButtonBg
             hoverState.isPressed -> SpatialPalette.SecondaryButtonPressedBg
@@ -3086,7 +3093,7 @@ private fun AntiDriftSwitchPill(
                 pressedScale = 0.965f
             )
             .clip(shape)
-            .background(bgColor)
+            .drawBehind { drawRect(bgColorState.value) }
             .border(
                 width = if (enabled || hoverState.isHovered) 1.2.dp else 0.85.dp,
                 brush = if (enabled || hoverState.isHovered) SpatialPalette.FocusRimBrush else SpatialPalette.GlassRimBrush,
@@ -3745,7 +3752,7 @@ private fun ScraperSettingsTab(
                                     color = SpatialPalette.TextMuted
                                 )
                                 Text(
-                                    text = "$usedTokens / $dailyLimit Tokens（${budget?.requestCount ?: 0} 批）",
+                                    text = "$usedTokens / $dailyLimit Token（${budget?.requestCount ?: 0} 批）",
                                     style = tabularNumberStyle(MaterialTheme.typography.labelSmall),
                                     color = SpatialPalette.TextSecondary
                                 )
@@ -4132,7 +4139,7 @@ private fun CompactToggleChip(
     modifier: Modifier = Modifier
 ) {
     val hoverState = rememberSpatialHoverState()
-    val bgColor by animateColorAsState(
+    val bgColorState = animateColorAsState(
         targetValue = when {
             selected -> SpatialPalette.PrimaryButtonBg
             hoverState.isPressed -> SpatialPalette.PressedNavGlassBg
@@ -4152,7 +4159,7 @@ private fun CompactToggleChip(
                 pressedScale = 0.97f
             )
             .clip(SpatialPalette.PillShape)
-            .background(bgColor)
+            .drawBehind { drawRect(bgColorState.value) }
             .hoverable(hoverState.interactionSource)
             .clickable(
                 interactionSource = hoverState.interactionSource,

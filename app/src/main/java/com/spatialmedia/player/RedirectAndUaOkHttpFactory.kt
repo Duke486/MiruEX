@@ -81,6 +81,19 @@ object RedirectAndUaOkHttpFactory {
     private val DIGEST_PARAM_REGEX = Regex("""([a-zA-Z0-9_-]+)=(?:"((?:[^"\\]|\\.)*)"|([^\s,]*))""")
     private val secureRandom = SecureRandom()
 
+    private fun monotonicNowMs(): Long = System.nanoTime() / 1_000_000L
+
+    internal fun resolveEffectiveUserAgent(
+        userAgent: String,
+        customHeaders: Map<String, String>
+    ): String = userAgent.ifBlank {
+        customHeaders.entries
+            .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
+            ?.value
+            ?.takeIf { it.isNotBlank() }
+            ?: ServerConfig.DEFAULT_USER_AGENT
+    }
+
     internal data class UrlCredentials(
         val username: String,
         val password: String
@@ -113,7 +126,7 @@ object RedirectAndUaOkHttpFactory {
     internal class CachingDns(
         private val delegate: Dns = Dns.SYSTEM,
         private val ttlMs: Long = DNS_CACHE_TTL_MS,
-        private val clockMs: () -> Long = System::currentTimeMillis
+        private val clockMs: () -> Long = ::monotonicNowMs
     ) : Dns {
 
         private val cache = ConcurrentHashMap<String, Pair<Long, List<InetAddress>>>()
@@ -181,13 +194,7 @@ object RedirectAndUaOkHttpFactory {
         baseClient: OkHttpClient = sharedBaseClient,
         loopbackRewriteHost: String? = null
     ): OkHttpClient {
-        val effectiveUserAgent = userAgent.ifBlank {
-            customHeaders.entries
-                .firstOrNull { it.key.equals("User-Agent", ignoreCase = true) }
-                ?.value
-                ?.takeIf { it.isNotBlank() }
-                ?: ServerConfig.DEFAULT_USER_AGENT
-        }
+        val effectiveUserAgent = resolveEffectiveUserAgent(userAgent, customHeaders)
         val safeLoopbackHost = sanitizeLoopbackRewriteHost(loopbackRewriteHost)
         val parsedOrigin = originUrl
             .takeIf { it.isNotBlank() }
@@ -237,10 +244,10 @@ object RedirectAndUaOkHttpFactory {
         baseClient: OkHttpClient = sharedBaseClient,
         loopbackRewriteHost: String? = null
     ): DataSource.Factory {
-        val effectiveUserAgent = userAgent.ifBlank { ServerConfig.DEFAULT_USER_AGENT }
+        val effectiveUserAgent = resolveEffectiveUserAgent(userAgent, customHeaders)
         val client = createClient(
             originUrl = originUrl,
-            userAgent = effectiveUserAgent,
+            userAgent = userAgent,
             customHeaders = customHeaders,
             auxiliaryOriginHeaders = auxiliaryOriginHeaders,
             logger = logger,
@@ -277,7 +284,8 @@ object RedirectAndUaOkHttpFactory {
         private val upstream: DataSource,
         bufferSizeBytes: Int = READ_AHEAD_BUFFER_BYTES
     ) : DataSource {
-        private val buffer = ByteArray(bufferSizeBytes.coerceAtLeast(32 * 1024))
+        private val effectiveBufferSize: Int = bufferSizeBytes.coerceAtLeast(32 * 1024)
+        private var buffer: ByteArray? = null
         private var bufPos: Int = 0
         private var bufLimit: Int = 0
         private var upstreamEof: Boolean = false
@@ -290,22 +298,27 @@ object RedirectAndUaOkHttpFactory {
             bufPos = 0
             bufLimit = 0
             upstreamEof = false
-            return upstream.open(dataSpec)
+            val bytesToRead = upstream.open(dataSpec)
+            if (buffer == null) {
+                buffer = ByteArray(effectiveBufferSize)
+            }
+            return bytesToRead
         }
 
         override fun read(target: ByteArray, offset: Int, length: Int): Int {
             if (length == 0) return 0
+            val activeBuffer = buffer ?: ByteArray(effectiveBufferSize).also { buffer = it }
             var available = bufLimit - bufPos
             if (available > 0) {
                 val toCopy = minOf(available, length)
-                System.arraycopy(buffer, bufPos, target, offset, toCopy)
+                System.arraycopy(activeBuffer, bufPos, target, offset, toCopy)
                 bufPos += toCopy
                 return toCopy
             }
             if (upstreamEof) return C.RESULT_END_OF_INPUT
 
             // 若单次请求本身已达到整块缓冲规模，直接读取目标数组减少一次拷贝
-            if (length >= buffer.size) {
+            if (length >= activeBuffer.size) {
                 val directRead = upstream.read(target, offset, length)
                 if (directRead == C.RESULT_END_OF_INPUT) {
                     upstreamEof = true
@@ -314,7 +327,7 @@ object RedirectAndUaOkHttpFactory {
             }
 
             // 以大块顺序排空底层 Socket / Okio 缓冲，大幅抬高高码率流吞吐
-            val filled = upstream.read(buffer, 0, buffer.size)
+            val filled = upstream.read(activeBuffer, 0, activeBuffer.size)
             if (filled == C.RESULT_END_OF_INPUT) {
                 upstreamEof = true
                 return C.RESULT_END_OF_INPUT
@@ -324,7 +337,7 @@ object RedirectAndUaOkHttpFactory {
             bufLimit = filled
             available = filled
             val toCopy = minOf(available, length)
-            System.arraycopy(buffer, 0, target, offset, toCopy)
+            System.arraycopy(activeBuffer, 0, target, offset, toCopy)
             bufPos = toCopy
             return toCopy
         }
@@ -337,6 +350,7 @@ object RedirectAndUaOkHttpFactory {
             bufPos = 0
             bufLimit = 0
             upstreamEof = false
+            buffer = null
             upstream.close()
         }
     }
@@ -635,8 +649,8 @@ object RedirectAndUaOkHttpFactory {
             if (isGet) {
                 val cached = resolvedRedirects[cacheKey]
                 if (cached != null) {
-                    val now = System.currentTimeMillis()
-                    if (now - cached.cachedAtMs > REDIRECT_CACHE_TTL_MS) {
+                    val now = monotonicNowMs()
+                    if (now - cached.cachedAtMs !in 0L..REDIRECT_CACHE_TTL_MS) {
                         resolvedRedirects.remove(cacheKey, cached)
                     } else {
                         val cachedResponse = tryExecuteCachedTarget(
@@ -839,7 +853,7 @@ object RedirectAndUaOkHttpFactory {
                     putResolvedRedirect(
                         key = initialCleanUrl.toString(),
                         target = currentUrl,
-                        nowMs = System.currentTimeMillis()
+                        nowMs = monotonicNowMs()
                     )
                 }
 
@@ -954,13 +968,13 @@ object RedirectAndUaOkHttpFactory {
             val iterator = resolvedRedirects.entries.iterator()
             while (iterator.hasNext()) {
                 val entry = iterator.next()
-                if (nowMs - entry.value.cachedAtMs > REDIRECT_CACHE_TTL_MS) {
+                if (nowMs - entry.value.cachedAtMs !in 0L..REDIRECT_CACHE_TTL_MS) {
                     iterator.remove()
                 }
             }
             while (resolvedRedirects.size > REDIRECT_CACHE_MAX_ENTRIES) {
                 val oldestKey = resolvedRedirects.entries
-                    .minByOrNull { it.value.cachedAtMs }
+                    .maxByOrNull { nowMs - it.value.cachedAtMs }
                     ?.key ?: break
                 resolvedRedirects.remove(oldestKey)
             }

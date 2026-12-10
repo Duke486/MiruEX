@@ -424,7 +424,7 @@ fun PosterWallPanel(
                             onDismissStatus = onDismissStatus
                         )
                     }
-                    showConnectionStateView && activeServer != null -> {
+                    showConnectionStateView -> {
                         ServerConnectionStateView(
                             server = activeServer,
                             isConnecting = state.serverConnectionStatus == ServerConnectionStatus.CONNECTING ||
@@ -3463,28 +3463,6 @@ private fun WebDavPinnedShortcutHomeCard(
                 tint = if (hovered) Color.White else SpatialPalette.TextSecondary,
                 modifier = Modifier.size(18.dp)
             )
-        }
-    }
-}
-
-@Composable
-private fun WebDavRecentlyAddedStrip(
-    items: List<MediaItem>,
-    onOpenItem: (MediaItem) -> Unit
-) {
-    Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-        SectionHeadingRow(title = "最近添加", countText = "${items.size} 部")
-        LazyRow(
-            horizontalArrangement = Arrangement.spacedBy(15.dp),
-            contentPadding = PaddingValues(top = 8.dp, bottom = 8.dp, start = 4.dp, end = 12.dp)
-        ) {
-            items(items, key = { "dav_recent_${it.id}" }) { item ->
-                CinemaPosterCard(
-                    item = item,
-                    onClick = { onOpenItem(item) },
-                    modifier = Modifier.width(156.dp)
-                )
-            }
         }
     }
 }

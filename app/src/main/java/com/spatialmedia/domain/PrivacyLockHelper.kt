@@ -22,7 +22,9 @@ object PrivacyLockHelper {
         return parts.size == 3 &&
             parts[0] == HASH_VERSION_PREFIX &&
             parts[1].length == 32 &&
-            parts[2].length == 64
+            parts[1].isHexString() &&
+            parts[2].length == 64 &&
+            parts[2].isHexString()
     }
 
     fun hashPin(pin: String): String {
@@ -86,6 +88,10 @@ object PrivacyLockHelper {
             append(HEX_CHARS[v ushr 4])
             append(HEX_CHARS[v and 0x0F])
         }
+    }
+
+    private fun String.isHexString(): Boolean = all { ch ->
+        ch in '0'..'9' || ch in 'a'..'f' || ch in 'A'..'F'
     }
 
     private fun constantTimeEquals(a: String, b: String): Boolean {

@@ -57,7 +57,7 @@ class ThumbstickPlaybackController(
     private var hasEmittedFirstPreview: Boolean = false
     private var lastPreviewEmitMs: Long = 0L
 
-    // 垂直调音 110ms 纯垂直确认窗口
+    // 垂直调音 45ms 纯垂直确认窗口
     private var pendingVertDir: Int = 0
     private var pendingVertStartMs: Long = 0L
 
@@ -187,7 +187,7 @@ class ThumbstickPlaybackController(
             return ThumbstickPlaybackAction.None
         }
 
-        // 纯垂直推入：检查正交冷却，并要求连续纯垂直按住 >= 110ms 后才锁定调音
+        // 纯垂直推入：检查正交冷却，并要求连续纯垂直按住 >= 45ms 后才锁定调音
         if (!allowVertical) {
             pendingVertDir = 0
             pendingVertStartMs = 0L

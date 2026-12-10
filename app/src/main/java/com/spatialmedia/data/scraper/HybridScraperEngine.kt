@@ -1163,7 +1163,7 @@ class HybridScraperEngine(
 
     private fun tokenize(text: String): Set<String> =
         text.lowercase(Locale.ROOT)
-            .split(Regex("""[\s._:/\-：·'"!?&,+]+"""))
+            .split(TOKENIZE_SPLIT_REGEX)
             .map { it.trim() }
             .filter { it.isNotEmpty() }
             .toSet()
@@ -1211,5 +1211,6 @@ class HybridScraperEngine(
         private const val DETAIL_AI_UNMATCHED = "AI 未能识别，未能匹配（保留文件名）"
         private const val DETAIL_UNMATCHED = "未能匹配（保留文件名）"
         private const val DETAIL_AI_QUOTA_EXHAUSTED = "今日 AI Token 配额已达上限，已跳过 AI 解析"
+        private val TOKENIZE_SPLIT_REGEX = Regex("""[\s._:/\-：·'"!?&,+]+""")
     }
 }

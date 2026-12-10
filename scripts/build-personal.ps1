@@ -2,8 +2,8 @@
 param(
     [ValidateSet("debug", "release")]
     [string]$BuildType = "debug",
-    [string]$Version = "1.0.0-personal",
-    [int]$VersionCode = 1,
+    [string]$Version = "1.1.1-personal",
+    [int]$VersionCode = 3,
     [switch]$Install,
     [switch]$Launch
 )
@@ -13,6 +13,18 @@ $repoRoot = (Resolve-Path (Join-Path $PSScriptRoot "..")).Path
 Push-Location $repoRoot
 
 try {
+    # Sync default version from app/build.gradle.kts when not explicitly overridden
+    $appGradleFile = Join-Path $repoRoot "app\build.gradle.kts"
+    if (Test-Path $appGradleFile) {
+        $gradleText = Get-Content -Raw -Encoding UTF8 $appGradleFile
+        if (-not $PSBoundParameters.ContainsKey("Version") -and $gradleText -match 'resolvedVersionName[^\r\n]*\?:\s*"([^"]+)"') {
+            $Version = "$($Matches[1])-personal"
+        }
+        if (-not $PSBoundParameters.ContainsKey("VersionCode") -and $gradleText -match 'resolvedVersionCode[^\r\n]*\?:\s*(\d+)') {
+            $VersionCode = [int]$Matches[1]
+        }
+    }
+
     $secretsPath = Join-Path $repoRoot "local.secrets.properties"
     if (-not (Test-Path $secretsPath)) {
         throw "未找到 local.secrets.properties！请先复制 local.secrets.properties.example 为 local.secrets.properties 并填入您的个人密钥。"

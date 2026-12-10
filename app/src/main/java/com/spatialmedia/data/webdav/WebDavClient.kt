@@ -752,18 +752,7 @@ class WebDavClient(
         }
 
         val doc = try {
-            val factory = DocumentBuilderFactory.newInstance().apply {
-                isNamespaceAware = true
-                isCoalescing = true
-                isIgnoringComments = true
-                runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
-                runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
-                runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
-                runCatching { setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false) }
-                runCatching { isXIncludeAware = false }
-                runCatching { isExpandEntityReferences = false }
-            }
-            factory.newDocumentBuilder().parse(InputSource(StringReader(trimmed)))
+            requireNotNull(DOCUMENT_BUILDER_FACTORY.get()).newDocumentBuilder().parse(InputSource(StringReader(trimmed)))
         } catch (e: Throwable) {
             throw WebDavException(
                 statusCode = 207,
@@ -830,7 +819,7 @@ class WebDavClient(
 
             if (decodedRelativePath == normalizedRequested) {
                 selfEntry = resource.copy(isDirectory = true)
-            } else if (seenChildPaths.add(decodedRelativePath)) {
+            } else if (isDescendantPath(decodedRelativePath, normalizedRequested) && seenChildPaths.add(decodedRelativePath)) {
                 children += resource
             }
         }
@@ -870,16 +859,17 @@ class WebDavClient(
         val rawPath = when {
             trimmed.startsWith("http://", ignoreCase = true) ||
                 trimmed.startsWith("https://", ignoreCase = true) -> {
-                val parsed = runCatching { trimmed.toHttpUrl() }.getOrNull()
-                if (parsed != null) {
-                    parsed.encodedPath
+                val schemeIdx = trimmed.indexOf("://")
+                val afterScheme = schemeIdx + 3
+                val slashIdx = trimmed.indexOf('/', afterScheme)
+                val queryIdx = trimmed.indexOf('?', afterScheme)
+                if (slashIdx >= 0 && (queryIdx < 0 || slashIdx < queryIdx)) {
+                    trimmed.substring(slashIdx).substringBefore('?')
                 } else {
-                    val schemeIdx = trimmed.indexOf("://")
-                    val slashIdx = trimmed.indexOf('/', schemeIdx + 3)
-                    if (slashIdx >= 0) trimmed.substring(slashIdx) else "/"
+                    "/"
                 }
             }
-            else -> trimmed.substringBefore('?').substringBefore('#')
+            else -> trimmed.substringBefore('?')
         }
 
         val rawSegments = rawPath.split('/').filter { it.isNotEmpty() }
@@ -888,7 +878,9 @@ class WebDavClient(
         val strippedSegments = if (
             basePrefixSegments.isNotEmpty() &&
             decodedSegments.size >= basePrefixSegments.size &&
-            decodedSegments.subList(0, basePrefixSegments.size) == basePrefixSegments
+            basePrefixSegments.indices.all { index ->
+                decodedSegments[index].equals(basePrefixSegments[index], ignoreCase = true)
+            }
         ) {
             decodedSegments.drop(basePrefixSegments.size)
         } else {
@@ -1006,6 +998,28 @@ class WebDavClient(
         """.trimIndent()
 
         private val HEX_DIGITS = "0123456789ABCDEF".toCharArray()
+
+        private val DOCUMENT_BUILDER_FACTORY: ThreadLocal<DocumentBuilderFactory> =
+            ThreadLocal.withInitial {
+                DocumentBuilderFactory.newInstance().apply {
+                    isNamespaceAware = true
+                    isCoalescing = true
+                    isIgnoringComments = true
+                    runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
+                    runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
+                    runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
+                    runCatching { setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false) }
+                    runCatching { isXIncludeAware = false }
+                    runCatching { isExpandEntityReferences = false }
+                }
+            }
+
+        private fun isDescendantPath(candidatePath: String, parentDirPath: String): Boolean {
+            if (parentDirPath == "/") {
+                return candidatePath.length > 1 && candidatePath.startsWith("/")
+            }
+            return candidatePath.startsWith("$parentDirPath/")
+        }
 
         /**
          * RFC 3986 percent-decoder that decodes `%XX` UTF-8 byte sequences while preserving

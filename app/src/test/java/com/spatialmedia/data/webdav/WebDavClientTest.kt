@@ -452,4 +452,69 @@ class WebDavClientTest {
             WebDavClient.percentDecode("/%E7%94%B5%E5%BD%B1/🌌%20%E6%98%9F%E9%99%85%20%5B4K%5D.mkv")
         )
     }
+
+    @Test
+    fun `preserves unescaped hash in hrefs, strips base prefix case-insensitively, and filters out-of-scope children`() = runTest {
+        val config = serverConfig(subPath = "/dav")
+        val client = WebDavClient(config, okHttpClient, logger)
+
+        assertEquals(
+            "/#recycle",
+            client.decodeHrefToRelativePath("/DAV/#recycle/", listOf("dav"))
+        )
+        assertEquals(
+            "/Movies/Ep #1.mkv",
+            client.decodeHrefToRelativePath("http://nas.local:5244/DAV/Movies/Ep #1.mkv?sig=1#frag", listOf("dav"))
+        )
+
+        val xml = """
+            <?xml version="1.0" encoding="utf-8"?>
+            <D:multistatus xmlns:D="DAV:">
+              <D:response>
+                <D:href>/DAV/Movies/</D:href>
+                <D:propstat>
+                  <D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>
+                  <D:status>HTTP/1.1 200 OK</D:status>
+                </D:propstat>
+              </D:response>
+              <D:response>
+                <D:href>/DAV/</D:href>
+                <D:propstat>
+                  <D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>
+                  <D:status>HTTP/1.1 200 OK</D:status>
+                </D:propstat>
+              </D:response>
+              <D:response>
+                <D:href>/DAV/Movies2/Sibling.mkv</D:href>
+                <D:propstat>
+                  <D:prop><D:resourcetype/></D:prop>
+                  <D:status>HTTP/1.1 200 OK</D:status>
+                </D:propstat>
+              </D:response>
+              <D:response>
+                <D:href>/DAV/Movies/#recycle/</D:href>
+                <D:propstat>
+                  <D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop>
+                  <D:status>HTTP/1.1 200 OK</D:status>
+                </D:propstat>
+              </D:response>
+              <D:response>
+                <D:href>/DAV/Movies/Ep #1.mkv</D:href>
+                <D:propstat>
+                  <D:prop><D:resourcetype/><D:getcontentlength>2048</D:getcontentlength></D:prop>
+                  <D:status>HTTP/1.1 200 OK</D:status>
+                </D:propstat>
+              </D:response>
+            </D:multistatus>
+        """.trimIndent()
+        mockServer.enqueue(MockResponse().setResponseCode(207).setBody(xml))
+
+        val result = client.propfind("/Movies")
+        assertNotNull(result.self)
+        assertEquals("/Movies", result.self?.path)
+        assertEquals(
+            setOf("/Movies/#recycle", "/Movies/Ep #1.mkv"),
+            result.children.map { it.path }.toSet()
+        )
+    }
 }

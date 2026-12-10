@@ -148,6 +148,9 @@ object InfuseFilenameParser {
     private val CJK_CHAR_REGEX = Regex("""[\u4E00-\u9FFF\u3400-\u4DBF\u3040-\u30FF\uAC00-\uD7AF]""")
     private val LATIN_WORD_REGEX = Regex("""[A-Za-z]{2,}""")
     private val ROMAN_NUMERAL_ONLY_REGEX = Regex("""^(?:I|II|III|IV|V|VI|VII|VIII|IX|X|OVA|OAD|SP|TV|UC|EX|DX|M\d{1,2})$""")
+    private val BILINGUAL_SLASH_REGEX = Regex("""\s+/\s+""")
+    private val MULTI_WHITESPACE_REGEX = Regex("""\s{2,}""")
+    private val BILINGUAL_SPLIT_REGEX = Regex("""\s+(?:/|\|)\s+""")
     private val RESOLUTION_NUMBERS = setOf(240, 360, 480, 576, 720, 1080, 2160, 4320, 264, 265)
 
     /**
@@ -159,7 +162,7 @@ object InfuseFilenameParser {
         // 先保护文件名中以空白包围的双语斜杠（如 `卧虎藏龙 / Crouching Tiger...`），避免误当路径分隔符切分
         val normalizedPath = pathOrFilename.trim()
             .replace('\\', '/')
-            .replace(Regex("""\s+/\s+"""), " | ")
+            .replace(BILINGUAL_SLASH_REGEX, " | ")
         val segments = normalizedPath.split('/').filter { it.isNotBlank() }
         val rawFilename = segments.lastOrNull().orEmpty()
         if (rawFilename.isBlank()) {
@@ -619,7 +622,7 @@ object InfuseFilenameParser {
         return raw
             .replace('.', ' ')
             .replace('_', ' ')
-            .replace(Regex("""\s{2,}"""), " ")
+            .replace(MULTI_WHITESPACE_REGEX, " ")
             .trim(' ', '-', '.', '_', '/', '|', ':', '：', '·')
             .trim()
     }
@@ -628,7 +631,7 @@ object InfuseFilenameParser {
         if (title.isBlank()) return "" to null
 
         // 情况 A：显式 `/` 或 ` | ` 分隔的双语标题，例如 `葬送的芙莉莲 / Sousou no Frieren`
-        val explicitParts = title.split(Regex("""\s+(?:/|\|)\s+"""))
+        val explicitParts = title.split(BILINGUAL_SPLIT_REGEX)
             .map { it.trim(' ', '-', '.', '_') }
             .filter { it.isNotBlank() }
 

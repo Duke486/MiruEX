@@ -7,6 +7,8 @@ import org.xml.sax.ErrorHandler
 import org.xml.sax.InputSource
 import org.xml.sax.SAXParseException
 import java.io.StringReader
+import java.util.Locale
+import java.util.concurrent.ConcurrentHashMap
 import javax.xml.parsers.DocumentBuilderFactory
 
 @Serializable
@@ -59,6 +61,7 @@ object NfoParser {
 
     private val ILLEGAL_XML_CHARS = Regex("[\\u0000-\\u0008\\u000B\\u000C\\u000E-\\u001F\\uFFFE\\uFFFF]")
     private val BARE_AMPERSAND = Regex("&(?!(?:amp|lt|gt|quot|apos|#\\d+|#x[0-9a-fA-F]+);)")
+    private val CDATA_SEGMENT_REGEX = Regex("""<!\[CDATA\[[\s\S]*?]]>""")
     private val YEAR_REGEX = Regex("\\b(18\\d{2}|19\\d{2}|20\\d{2}|21\\d{2})\\b")
     private val INT_REGEX = Regex("-?\\d+")
     private val FLOAT_REGEX = Regex("\\d+(?:\\.\\d+)?")
@@ -93,6 +96,50 @@ object NfoParser {
     private val NUMERIC_ENTITY_DEC = Regex("&#(\\d+);")
     private val NUMERIC_ENTITY_HEX = Regex("&#x([0-9a-fA-F]+);", RegexOption.IGNORE_CASE)
 
+    private data class TagRegexPair(
+        val closed: Regex,
+        val openOnly: Regex
+    )
+
+    private val tagRegexCache = ConcurrentHashMap<String, TagRegexPair>()
+
+    private val DOCUMENT_BUILDER_FACTORY: ThreadLocal<DocumentBuilderFactory> =
+        ThreadLocal.withInitial {
+            DocumentBuilderFactory.newInstance().apply {
+                isNamespaceAware = false
+                isCoalescing = true
+                isIgnoringComments = true
+                runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
+                runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
+                runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
+                runCatching { setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false) }
+                runCatching { isXIncludeAware = false }
+                runCatching { isExpandEntityReferences = false }
+            }
+        }
+
+    private val STRICT_ERROR_HANDLER = object : ErrorHandler {
+        override fun warning(exception: SAXParseException) = Unit
+        override fun error(exception: SAXParseException) = throw exception
+        override fun fatalError(exception: SAXParseException) = throw exception
+    }
+
+    private fun tagRegexFor(tag: String): TagRegexPair {
+        val key = tag.lowercase(Locale.ROOT)
+        return tagRegexCache.computeIfAbsent(key) { t ->
+            TagRegexPair(
+                closed = Regex(
+                    pattern = "<$t\\b[^>]*>([\\s\\S]*?)</$t>",
+                    option = RegexOption.IGNORE_CASE
+                ),
+                openOnly = Regex(
+                    pattern = "<$t\\b[^>]*>([^<]+)",
+                    option = RegexOption.IGNORE_CASE
+                )
+            )
+        }
+    }
+
     fun parse(rawContent: String?): NfoMetadata? {
         if (rawContent.isNullOrBlank()) return null
 
@@ -116,29 +163,33 @@ object NfoParser {
             text = text.substring(firstTagIndex)
         }
         text = ILLEGAL_XML_CHARS.replace(text, "")
-        text = BARE_AMPERSAND.replace(text, "&amp;")
+        text = escapeBareAmpersandsOutsideCdata(text)
         return text.trim()
+    }
+
+    private fun escapeBareAmpersandsOutsideCdata(text: String): String {
+        if (!text.contains("<![CDATA[")) {
+            return BARE_AMPERSAND.replace(text, "&amp;")
+        }
+        val sb = StringBuilder(text.length + 16)
+        var lastIndex = 0
+        for (match in CDATA_SEGMENT_REGEX.findAll(text)) {
+            if (match.range.first > lastIndex) {
+                sb.append(BARE_AMPERSAND.replace(text.substring(lastIndex, match.range.first), "&amp;"))
+            }
+            sb.append(match.value)
+            lastIndex = match.range.last + 1
+        }
+        if (lastIndex < text.length) {
+            sb.append(BARE_AMPERSAND.replace(text.substring(lastIndex), "&amp;"))
+        }
+        return sb.toString()
     }
 
     private fun parseWithDom(xml: String): NfoMetadata? {
         return try {
-            val factory = DocumentBuilderFactory.newInstance().apply {
-                isNamespaceAware = false
-                isCoalescing = true
-                isIgnoringComments = true
-                runCatching { setFeature("http://apache.org/xml/features/disallow-doctype-decl", true) }
-                runCatching { setFeature("http://xml.org/sax/features/external-general-entities", false) }
-                runCatching { setFeature("http://xml.org/sax/features/external-parameter-entities", false) }
-                runCatching { setFeature("http://apache.org/xml/features/nonvalidating/load-external-dtd", false) }
-                runCatching { isXIncludeAware = false }
-                runCatching { isExpandEntityReferences = false }
-            }
-            val builder = factory.newDocumentBuilder().apply {
-                setErrorHandler(object : ErrorHandler {
-                    override fun warning(exception: SAXParseException) = Unit
-                    override fun error(exception: SAXParseException) = throw exception
-                    override fun fatalError(exception: SAXParseException) = throw exception
-                })
+            val builder = requireNotNull(DOCUMENT_BUILDER_FACTORY.get()).newDocumentBuilder().apply {
+                setErrorHandler(STRICT_ERROR_HANDLER)
             }
             val doc = builder.parse(InputSource(StringReader(xml)))
             val root = doc.documentElement ?: return null
@@ -391,38 +442,31 @@ object NfoParser {
             .mapNotNull { it.textContent?.trim()?.takeIf { text -> text.isNotEmpty() } }
 
     private fun extractFirstTagRegex(xml: String, tag: String): String? {
-        val closedRegex = Regex(
-            pattern = "<$tag\\b[^>]*>([\\s\\S]*?)</$tag>",
-            option = RegexOption.IGNORE_CASE
-        )
-        closedRegex.find(xml)?.groupValues?.getOrNull(1)?.let { content ->
+        val pair = tagRegexFor(tag)
+        pair.closed.find(xml)?.groupValues?.getOrNull(1)?.let { content ->
             val cleaned = cleanFallbackText(content)
             if (cleaned != null) return cleaned
         }
         // Tolerate unclosed tag truncated before the next tag or EOF
-        val openOnlyRegex = Regex(
-            pattern = "<$tag\\b[^>]*>([^<]+)",
-            option = RegexOption.IGNORE_CASE
-        )
-        return openOnlyRegex.find(xml)?.groupValues?.getOrNull(1)?.let(::cleanFallbackText)
+        return pair.openOnly.find(xml)?.groupValues?.getOrNull(1)?.let(::cleanFallbackText)
     }
 
     private fun extractAllTagsRegex(xml: String, tag: String): List<String> {
-        val closedRegex = Regex(
-            pattern = "<$tag\\b[^>]*>([\\s\\S]*?)</$tag>",
-            option = RegexOption.IGNORE_CASE
-        )
-        return closedRegex.findAll(xml)
+        return tagRegexFor(tag).closed.findAll(xml)
             .mapNotNull { cleanFallbackText(it.groupValues[1]) }
             .toList()
     }
 
     private fun cleanFallbackText(raw: String): String? {
-        val withoutCdata = raw.trim()
-            .removePrefix("<![CDATA[")
-            .removeSuffix("]]>")
-            .trim()
-        return unescapeXml(withoutCdata).trim().takeIf { it.isNotEmpty() }
+        val trimmed = raw.trim()
+        if (trimmed.startsWith("<![CDATA[") && trimmed.endsWith("]]>")) {
+            return trimmed
+                .removePrefix("<![CDATA[")
+                .removeSuffix("]]>")
+                .trim()
+                .takeIf { it.isNotEmpty() }
+        }
+        return unescapeXml(trimmed).trim().takeIf { it.isNotEmpty() }
     }
 
     private fun unescapeXml(value: String): String {
@@ -432,12 +476,19 @@ object NfoParser {
             .replace("&quot;", "\"")
             .replace("&apos;", "'")
         result = NUMERIC_ENTITY_DEC.replace(result) { match ->
-            match.groupValues[1].toIntOrNull()?.toChar()?.toString() ?: match.value
+            decodeXmlCodePoint(match.groupValues[1].toIntOrNull()) ?: match.value
         }
         result = NUMERIC_ENTITY_HEX.replace(result) { match ->
-            match.groupValues[1].toIntOrNull(16)?.toChar()?.toString() ?: match.value
+            decodeXmlCodePoint(match.groupValues[1].toIntOrNull(16)) ?: match.value
         }
         return result.replace("&amp;", "&")
+    }
+
+    private fun decodeXmlCodePoint(codePoint: Int?): String? {
+        if (codePoint == null) return null
+        if (!Character.isValidCodePoint(codePoint)) return null
+        if (codePoint == 0 || codePoint in 0xD800..0xDFFF) return null
+        return String(Character.toChars(codePoint))
     }
 
     private fun extractGenres(rawGenres: List<String>): List<String> {

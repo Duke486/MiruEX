@@ -495,31 +495,38 @@ internal class AssSubtitleDocumentParser(
                             activeStrike = v != 0
                         }
                         tag.startsWith("1c", ignoreCase = true) -> {
-                            parseAssInlineColor(tag.substring(2), existingArgb = activeColor)?.let { activeColor = it }
+                            val arg = tag.substring(2).trim()
+                            if (arg.isEmpty()) {
+                                activeColor = baseStyle.primaryColorArgb
+                            } else {
+                                parseAssInlineColor(arg, existingArgb = activeColor)?.let { activeColor = it }
+                            }
                         }
                         tag.startsWith("3c", ignoreCase = true) -> {
-                            parseAssInlineColor(tag.substring(2), existingArgb = activeOutlineColor)?.let { activeOutlineColor = it }
+                            val arg = tag.substring(2).trim()
+                            if (arg.isEmpty()) {
+                                activeOutlineColor = baseStyle.outlineColorArgb
+                            } else {
+                                parseAssInlineColor(arg, existingArgb = activeOutlineColor)?.let { activeOutlineColor = it }
+                            }
                         }
                         tag.startsWith("c", ignoreCase = true) &&
                             !tag.startsWith("clip", ignoreCase = true) -> {
-                            parseAssInlineColor(tag.substring(1), existingArgb = activeColor)?.let { activeColor = it }
-                        }
-                        tag.startsWith("1a", ignoreCase = true) -> {
-                            parseAssAlphaOverride(tag.substring(2))?.let { alphaByte ->
-                                if (alphaByte <= 0x05 && !transformRestoresPrimaryAlpha) {
-                                    primaryFillStaticallyInvisible = true
-                                } else {
-                                    primaryFillStaticallyInvisible = false
-                                    if (!hasTransformAnim || alphaByte >= 0x80) {
-                                        val safeAlpha = alphaByte.coerceAtLeast(0xB0)
-                                        val baseRgb = (activeColor ?: 0xFFFFFFFF.toInt()) and 0x00FFFFFF
-                                        activeColor = (safeAlpha shl 24) or baseRgb
-                                    }
-                                }
+                            val arg = tag.substring(1).trim()
+                            if (arg.isEmpty()) {
+                                activeColor = baseStyle.primaryColorArgb
+                            } else {
+                                parseAssInlineColor(arg, existingArgb = activeColor)?.let { activeColor = it }
                             }
                         }
-                        tag.startsWith("alpha", ignoreCase = true) -> {
-                            parseAssAlphaOverride(tag.substring(5))?.let { alphaByte ->
+                        tag.startsWith("1a", ignoreCase = true) ||
+                            tag.startsWith("alpha", ignoreCase = true) -> {
+                            val arg = if (tag.startsWith("alpha", ignoreCase = true)) {
+                                tag.substring(5)
+                            } else {
+                                tag.substring(2)
+                            }
+                            parseAssAlphaOverride(arg)?.let { alphaByte ->
                                 if (alphaByte <= 0x05 && !transformRestoresPrimaryAlpha) {
                                     primaryFillStaticallyInvisible = true
                                 } else {
@@ -535,9 +542,14 @@ internal class AssSubtitleDocumentParser(
                         tag.startsWith("fs", ignoreCase = true) &&
                             !tag.startsWith("fsc", ignoreCase = true) &&
                             !tag.startsWith("fsp", ignoreCase = true) -> {
-                            val rawSize = tag.substring(2).trim().toFloatOrNull()
-                            if (rawSize != null && rawSize > 0f) {
-                                activeFontScale = computeRelativeFontScale(rawSize)
+                            val arg = tag.substring(2).trim()
+                            if (arg.isEmpty()) {
+                                activeFontScale = computeRelativeFontScale(baseStyle.fontSize)
+                            } else {
+                                val rawSize = arg.toFloatOrNull()
+                                if (rawSize != null && rawSize > 0f) {
+                                    activeFontScale = computeRelativeFontScale(rawSize)
+                                }
                             }
                         }
                     }

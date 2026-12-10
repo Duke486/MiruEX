@@ -55,6 +55,10 @@ object ContainerVrMetadataDetector {
     private const val CONTAINER_STEREO_VR180_MIN_WIDTH = 2880
     private const val CONTAINER_STEREO_VR180_MIN_HEIGHT = 1440
 
+    private val G_SPHERICAL_TRUE_REGEX = Regex(
+        """<gspherical:spherical(?:\s[^>]*)?>\s*true\s*</gspherical:spherical>|gspherical:spherical\s*=\s*["']?true["']?"""
+    )
+
     private enum class ParsedProjectionBox {
         EQUI_180,
         EQUI_360,
@@ -259,12 +263,27 @@ object ContainerVrMetadataDetector {
         while (pos + 8 <= limit) {
             val rawSize = readUInt32Be(data, pos)
             val fourcc = readInt32Be(data, pos + 4)
-            val boxSize: Int = when {
-                rawSize == 0L -> limit - pos
-                rawSize in 8L..(limit - pos).toLong() -> rawSize.toInt()
+            val headerSize: Int
+            val boxSize: Int
+            when {
+                rawSize == 0L -> {
+                    headerSize = 8
+                    boxSize = limit - pos
+                }
+                rawSize == 1L -> {
+                    if (pos + 16 > limit) return null
+                    val largeSize = readInt64Be(data, pos + 8)
+                    if (largeSize !in 16L..(limit - pos).toLong()) return null
+                    headerSize = 16
+                    boxSize = largeSize.toInt()
+                }
+                rawSize in 8L..(limit - pos).toLong() -> {
+                    headerSize = 8
+                    boxSize = rawSize.toInt()
+                }
                 else -> return null
             }
-            val payloadStart = pos + 8
+            val payloadStart = pos + headerSize
             val boxEnd = pos + boxSize
 
             when (fourcc) {
@@ -306,7 +325,7 @@ object ContainerVrMetadataDetector {
         if (hints.isEmpty()) return null
         val combined = hints.joinToString("\n")
         val lower = combined.lowercase(Locale.ROOT)
-        val hasSphericalTag = lower.contains("gspherical:spherical") && lower.contains("true") ||
+        val hasSphericalTag = G_SPHERICAL_TRUE_REGEX.containsMatchIn(lower) ||
             lower.contains("spherical=true") ||
             lower.contains("projectiontype=equirectangular") ||
             lower.contains("projection=equirectangular") ||
@@ -359,4 +378,7 @@ object ContainerVrMetadataDetector {
 
     private fun readUInt32Be(data: ByteArray, offset: Int): Long =
         readInt32Be(data, offset).toLong() and 0xFFFFFFFFL
+
+    private fun readInt64Be(data: ByteArray, offset: Int): Long =
+        (readUInt32Be(data, offset) shl 32) or readUInt32Be(data, offset + 4)
 }

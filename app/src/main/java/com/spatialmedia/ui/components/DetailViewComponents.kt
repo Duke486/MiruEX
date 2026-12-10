@@ -232,7 +232,7 @@ internal fun ItemDetailView(
     Box(modifier = Modifier.fillMaxSize()) {
         // 电影/单视频使用全画幅背景铺满整个空间视口；剧集使用 560dp 高挑头图自然衔接到选集区
         val backdropUrl = item.backdropImageUrl ?: item.primaryImageUrl
-        val backdropModel = rememberBoundedImageRequest(backdropUrl, 1280, 720)
+        val backdropModel = rememberBoundedImageRequest(backdropUrl, 960, 540)
         if (backdropModel != null) {
             Box(
                 modifier = if (isStandaloneMedia) {
@@ -2647,8 +2647,8 @@ internal fun CollectionDetailOverlay(
     Box(modifier = Modifier.fillMaxSize()) {
         val backdropModel = rememberBoundedImageRequest(
             collection.backdropImageUrl ?: collection.primaryImageUrl,
-            1280,
-            720
+            960,
+            540
         )
         if (backdropModel != null) {
             AsyncImage(

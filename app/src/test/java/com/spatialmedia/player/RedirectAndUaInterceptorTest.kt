@@ -519,4 +519,45 @@ class RedirectAndUaInterceptorTest {
         assertEquals("Cached 302 target must remain valid after cancel", 1, originServer.requestCount)
         assertEquals(3, cdnHits.get())
     }
+
+    @OptIn(UnstableApi::class)
+    @Test
+    fun `createDataSourceFactory falls back to customHeaders User-Agent when userAgent is blank and allocates read buffer lazily`() {
+        val headerUa = "CustomHeaderFallbackUA/4.2"
+        val originUrl = originServer.url("/emby/Videos/12/stream.mkv").toString()
+        originServer.enqueue(MockResponse().setResponseCode(200).setBody("ok"))
+
+        assertEquals(
+            headerUa,
+            RedirectAndUaOkHttpFactory.resolveEffectiveUserAgent(
+                userAgent = "   ",
+                customHeaders = mapOf("user-agent" to headerUa)
+            )
+        )
+
+        val factory = RedirectAndUaOkHttpFactory.createDataSourceFactory(
+            originUrl = originUrl,
+            userAgent = "",
+            customHeaders = mapOf("User-Agent" to headerUa)
+        )
+        val dataSource = factory.createDataSource()
+
+        // Verify 256KB read-ahead buffer is NOT eagerly allocated in constructor
+        val bufferField = dataSource.javaClass.getDeclaredField("buffer").apply { isAccessible = true }
+        assertNull("BufferedReadDataSource must allocate buffer lazily on open()", bufferField.get(dataSource))
+
+        // Verify OkHttpDataSource and underlying OkHttpClient both received customHeaders["User-Agent"]
+        val upstreamField = dataSource.javaClass.getDeclaredField("upstream").apply { isAccessible = true }
+        val okDataSource = upstreamField.get(dataSource)!!
+        val uaField = okDataSource.javaClass.getDeclaredField("userAgent").apply { isAccessible = true }
+        assertEquals(headerUa, uaField.get(okDataSource))
+
+        val callFactoryField = okDataSource.javaClass.getDeclaredField("callFactory").apply { isAccessible = true }
+        val client = callFactoryField.get(okDataSource) as OkHttpClient
+        client.newCall(Request.Builder().url(originUrl).build()).execute().use { resp ->
+            assertEquals(200, resp.code)
+        }
+        val recorded = originServer.takeRequest()
+        assertEquals(headerUa, recorded.getHeader("User-Agent"))
+    }
 }

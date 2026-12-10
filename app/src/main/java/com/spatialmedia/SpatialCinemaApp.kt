@@ -95,9 +95,12 @@ class SpatialCinemaApp : Application(), SingletonImageLoader.Factory {
             .readTimeout(15, TimeUnit.SECONDS)
             .writeTimeout(15, TimeUnit.SECONDS)
             .retryOnConnectionFailure(true)
-            .addInterceptor { chain ->
+            .addNetworkInterceptor { chain ->
                 val original = chain.request()
                 val builder = original.newBuilder()
+                // BridgeInterceptor 会在调用方未显式设置 User-Agent 时自动注入 okhttp/x.y.z
+                val existingUa = original.header("User-Agent")
+                val hasExplicitUa = existingUa != null && !existingUa.startsWith("okhttp/", ignoreCase = true)
 
                 val webDav = activeWebDavServer
                 val isSameWebDavOrigin = webDav != null &&
@@ -114,7 +117,13 @@ class SpatialCinemaApp : Application(), SingletonImageLoader.Factory {
                     for ((rawKey, value) in webDav.customHeaders) {
                         val key = rawKey.trim()
                         if (key.isEmpty()) continue
-                        if (key.equals("User-Agent", ignoreCase = true)) hasCustomUa = true
+                        if (key.equals("User-Agent", ignoreCase = true)) {
+                            hasCustomUa = true
+                            if (!hasExplicitUa) {
+                                builder.header(key, value)
+                            }
+                            continue
+                        }
                         if (key.equals("Authorization", ignoreCase = true)) hasCustomAuth = true
                         if (original.header(key) == null) {
                             builder.header(key, value)
@@ -128,13 +137,13 @@ class SpatialCinemaApp : Application(), SingletonImageLoader.Factory {
                             Credentials.basic(webDav.username, webDav.password, Charsets.UTF_8)
                         )
                     }
-                    if (!hasCustomUa && original.header("User-Agent") == null) {
+                    if (!hasCustomUa && !hasExplicitUa) {
                         builder.header(
                             "User-Agent",
                             webDav.customUserAgent.ifBlank { ServerConfig.DEFAULT_USER_AGENT }
                         )
                     }
-                } else if (original.header("User-Agent") == null) {
+                } else if (!hasExplicitUa) {
                     builder.header("User-Agent", ServerConfig.DEFAULT_USER_AGENT)
                 }
 

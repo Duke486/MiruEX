@@ -159,6 +159,43 @@ class WebDavStrmAndLocalPriorityTest {
     }
 
     @Test
+    fun `StrmFileParser decodes percent-encoded relative paths without double-encoding and preserves per-line fallback headers`() {
+        val client = WebDavClient(
+            server = serverConfig(),
+            okHttpClient = okHttpClient,
+            logger = logger
+        )
+        val encodedRel = StrmFileParser.parse(
+            rawContent = "../My%20Movie%20%5B4K%5D.mkv",
+            strmPath = "/STRM/电影/My.strm"
+        ) { logicalPath ->
+            client.buildResourceUrl(logicalPath, isDirectory = false)
+        }
+        assertNotNull(encodedRel)
+        assertTrue(
+            "不应二次编码为 %2520，实际=${encodedRel!!.primaryUrl}",
+            encodedRel.primaryUrl.endsWith("/dav/STRM/My%20Movie%20%5B4K%5D.mkv")
+        )
+        assertFalse(encodedRel.primaryUrl.contains("%2520"))
+
+        val multiLine = """
+            https://primary.example.com/a.mkv|User-Agent=PrimaryUA%2F1.0&Referer=https%3A%2F%2Fp.example%2F
+            https://backup.example.com/b.mkv|User-Agent=BackupUA%2F2.0&Referer=https%3A%2F%2Fb.example%2F
+        """.trimIndent()
+        val parsedMulti = StrmFileParser.parse(
+            rawContent = multiLine,
+            strmPath = "/STRM/a.strm"
+        ) { it }
+        assertNotNull(parsedMulti)
+        parsedMulti!!
+        assertEquals("PrimaryUA/1.0", parsedMulti.userAgentOverride)
+        assertEquals("https://p.example/", parsedMulti.inlineHeaders["Referer"])
+        assertEquals(listOf("https://backup.example.com/b.mkv"), parsedMulti.fallbackUrls)
+        assertEquals("BackupUA/2.0", parsedMulti.fallbackUserAgentByUrl["https://backup.example.com/b.mkv"])
+        assertEquals("https://b.example/", parsedMulti.fallbackHeadersByUrl["https://backup.example.com/b.mkv"]?.get("Referer"))
+    }
+
+    @Test
     fun `NfoParser extracts poster thumb and fanart backdrop URLs in DOM and fallback modes`() {
         val xml = """
             <movie>
