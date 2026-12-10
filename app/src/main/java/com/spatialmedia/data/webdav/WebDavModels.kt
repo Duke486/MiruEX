@@ -181,6 +181,16 @@ interface WebDavCatalogCache {
     suspend fun load(serverId: String): WebDavCatalogSnapshot?
     suspend fun save(snapshot: WebDavCatalogSnapshot)
     suspend fun clear(serverId: String)
+
+    /**
+     * 轻量级观看进度 sidecar 读取（可选实现；默认返回 null，保证自定义测试替身零破坏）。
+     */
+    suspend fun loadProgress(serverId: String): Map<String, WebDavPlaybackProgress>? = null
+
+    /**
+     * 轻量级观看进度 sidecar 持久化（可选实现；避免播放打点重复序列化 5-20MB 全库快照）。
+     */
+    suspend fun saveProgress(serverId: String, progress: Map<String, WebDavPlaybackProgress>) {}
 }
 
 /**
@@ -189,6 +199,7 @@ interface WebDavCatalogCache {
 class InMemoryWebDavCatalogCache : WebDavCatalogCache {
     private val mutex = Mutex()
     private val store = LinkedHashMap<String, WebDavCatalogSnapshot>()
+    private val progressStore = LinkedHashMap<String, Map<String, WebDavPlaybackProgress>>()
 
     override suspend fun load(serverId: String): WebDavCatalogSnapshot? = mutex.withLock {
         store[serverId]
@@ -200,9 +211,20 @@ class InMemoryWebDavCatalogCache : WebDavCatalogCache {
         }
     }
 
+    override suspend fun loadProgress(serverId: String): Map<String, WebDavPlaybackProgress>? = mutex.withLock {
+        progressStore[serverId]?.let { LinkedHashMap(it) }
+    }
+
+    override suspend fun saveProgress(serverId: String, progress: Map<String, WebDavPlaybackProgress>) {
+        mutex.withLock {
+            progressStore[serverId] = LinkedHashMap(progress)
+        }
+    }
+
     override suspend fun clear(serverId: String) {
         mutex.withLock {
             store.remove(serverId)
+            progressStore.remove(serverId)
         }
     }
 }
@@ -250,20 +272,34 @@ class FileWebDavCatalogCache(
     override suspend fun save(snapshot: WebDavCatalogSnapshot) {
         mutexFor(snapshot.serverId).withLock {
             withContext(Dispatchers.IO) {
-                if (!cacheDirectory.exists()) {
-                    cacheDirectory.mkdirs()
-                }
-                val target = cacheFileFor(snapshot.serverId)
-                val temp = File(cacheDirectory, "${target.name}.tmp")
-                BufferedOutputStream(FileOutputStream(temp), IO_BUFFER_BYTES).use { stream ->
+                writeJsonAtomically(cacheFileFor(snapshot.serverId)) { stream ->
                     json.encodeToStream(snapshot, stream)
                 }
-                if (!temp.renameTo(target)) {
-                    if (target.exists()) target.delete()
-                    if (!temp.renameTo(target)) {
-                        temp.copyTo(target, overwrite = true)
-                        temp.delete()
+            }
+        }
+    }
+
+    override suspend fun loadProgress(serverId: String): Map<String, WebDavPlaybackProgress>? =
+        mutexFor(serverId).withLock {
+            withContext(Dispatchers.IO) {
+                val file = progressFileFor(serverId)
+                if (!file.exists() || !file.isFile) return@withContext null
+                runCatching {
+                    BufferedInputStream(FileInputStream(file), IO_BUFFER_BYTES).use { stream ->
+                        json.decodeFromStream<Map<String, WebDavPlaybackProgress>>(stream)
                     }
+                }.getOrNull()
+            }
+        }
+
+    override suspend fun saveProgress(
+        serverId: String,
+        progress: Map<String, WebDavPlaybackProgress>
+    ) {
+        mutexFor(serverId).withLock {
+            withContext(Dispatchers.IO) {
+                writeJsonAtomically(progressFileFor(serverId)) { stream ->
+                    json.encodeToStream(progress, stream)
                 }
             }
         }
@@ -272,14 +308,48 @@ class FileWebDavCatalogCache(
     override suspend fun clear(serverId: String) {
         mutexFor(serverId).withLock {
             withContext(Dispatchers.IO) {
-                val file = cacheFileFor(serverId)
-                if (file.exists()) {
-                    file.delete()
+                for (file in listOf(cacheFileFor(serverId), progressFileFor(serverId))) {
+                    if (file.exists()) {
+                        file.delete()
+                    }
+                    val temp = File(cacheDirectory, "${file.name}.tmp")
+                    if (temp.exists()) {
+                        temp.delete()
+                    }
                 }
-                val temp = File(cacheDirectory, "${file.name}.tmp")
-                if (temp.exists()) {
-                    temp.delete()
+            }
+        }
+    }
+
+    private inline fun writeJsonAtomically(
+        target: File,
+        writeBlock: (BufferedOutputStream) -> Unit
+    ) {
+        if (!cacheDirectory.exists()) {
+            cacheDirectory.mkdirs()
+        }
+        val temp = File(cacheDirectory, "${target.name}.tmp")
+        var committed = false
+        try {
+            BufferedOutputStream(FileOutputStream(temp), IO_BUFFER_BYTES).use { stream ->
+                writeBlock(stream)
+                stream.flush()
+            }
+            // POSIX/Android 优先直接原子替换，不预删 target 防止写入中断丢缓存；Windows 覆盖失败再回退
+            if (temp.renameTo(target)) {
+                committed = true
+            } else {
+                if (target.exists()) target.delete()
+                if (temp.renameTo(target)) {
+                    committed = true
+                } else {
+                    temp.copyTo(target, overwrite = true)
+                    committed = true
                 }
+            }
+        } finally {
+            if (!committed || temp.exists()) {
+                runCatching { temp.delete() }
             }
         }
     }
@@ -288,13 +358,17 @@ class FileWebDavCatalogCache(
         const val IO_BUFFER_BYTES = 64 * 1024
     }
 
-    private fun cacheFileFor(serverId: String): File {
-        val digest = MessageDigest.getInstance("SHA-256")
+    private fun serverFileHash(serverId: String): String =
+        MessageDigest.getInstance("SHA-256")
             .digest(serverId.toByteArray(Charsets.UTF_8))
             .joinToString("") { "%02x".format(it) }
             .take(24)
-        return File(cacheDirectory, "webdav_catalog_$digest.json")
-    }
+
+    private fun cacheFileFor(serverId: String): File =
+        File(cacheDirectory, "webdav_catalog_${serverFileHash(serverId)}.json")
+
+    private fun progressFileFor(serverId: String): File =
+        File(cacheDirectory, "playback_progress_${serverFileHash(serverId)}.json")
 }
 
 internal object WebDavPathUtils {

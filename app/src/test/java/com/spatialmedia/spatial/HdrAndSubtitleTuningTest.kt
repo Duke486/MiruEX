@@ -6,13 +6,21 @@ import androidx.media3.common.ColorInfo
 import androidx.media3.common.MimeTypes
 import com.spatialmedia.domain.CinemaDisplayConfig
 import com.spatialmedia.domain.HdrToneMapMode
+import com.spatialmedia.domain.MicroScrubState
 import com.spatialmedia.domain.SubtitleTuningConfig
 import com.spatialmedia.domain.VideoColorConfig
 import com.spatialmedia.domain.VideoProjection
+import com.spatialmedia.domain.VoiceSearchPhase
+import com.spatialmedia.domain.VoiceSearchUiState
+import com.spatialmedia.domain.VrAutofocusConfig
+import com.spatialmedia.domain.VrStereoRuntimeSnapshot
 import com.spatialmedia.player.DetectedVideoColorInfo
+import com.spatialmedia.player.PlayerUiState
 import com.spatialmedia.player.VideoAspectRatioCalculator
 import com.spatialmedia.player.VideoColorDetector
+import com.spatialmedia.ui.state.AppDestination
 import com.spatialmedia.ui.state.CinemaUiState
+import com.spatialmedia.ui.state.PlayerHudDrawer
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -597,5 +605,87 @@ class HdrAndSubtitleTuningTest {
                 isStereoProcessingActive = true
             )
         )
+    }
+
+    @Test
+    fun `spatial state normalizers and panel equivalence filters suppress high-frequency playback churn`() {
+        // 1. 空间同步层裁剪 500ms 播放时钟与缓冲速率，保留播放与视频格式状态
+        val p1 = PlayerUiState(
+            isActive = true,
+            isPlaying = true,
+            positionMs = 12_000L,
+            durationMs = 7_200_000L,
+            bufferingSpeedBytesPerSec = 5_000_000L,
+            currentSubtitleText = "Hello"
+        )
+        val p2 = p1.copy(
+            positionMs = 12_500L,
+            durationMs = 7_200_500L,
+            bufferingSpeedBytesPerSec = 8_200_000L
+        )
+        assertEquals(
+            SpatialOverlayPolicy.normalizeSpatialPlayerState(p1),
+            SpatialOverlayPolicy.normalizeSpatialPlayerState(p2)
+        )
+
+        // 2. NavRail 忽略播放态、VR 立体遥测与语音音量波形变化，但响应导航目标变化
+        val baseUi = CinemaUiState()
+        val noisyUi = baseUi.copy(
+            playerHudVisible = false,
+            vrStereoRuntimeSnapshot = VrStereoRuntimeSnapshot(autofocusOffsetDeg = 1.4f, isReliefActive = true),
+            voiceSearch = VoiceSearchUiState(phase = VoiceSearchPhase.IDLE, audioLevel = 0.72f),
+            microScrubState = MicroScrubState(isActive = true, targetPositionMs = 30_000L)
+        )
+        assertTrue(SpatialOverlayPolicy.navRailUiStateEquivalent(baseUi, noisyUi))
+        assertFalse(
+            SpatialOverlayPolicy.navRailUiStateEquivalent(
+                baseUi,
+                baseUi.copy(destination = AppDestination.Movies)
+            )
+        )
+
+        // 3. HUD 隐藏且无快捷反馈时剥离 positionMs，避免 2Hz 无效重组；可见或有反馈时保留真实 positionMs
+        val hiddenHudUi = baseUi.copy(playerHudVisible = false, playerQuickFeedback = null)
+        assertEquals(
+            SpatialOverlayPolicy.normalizeHudPlayerState(hiddenHudUi, p1),
+            SpatialOverlayPolicy.normalizeHudPlayerState(hiddenHudUi, p2)
+        )
+        val visibleHudUi = baseUi.copy(playerHudVisible = true, playerHudLocked = false)
+        assertEquals(12_000L, SpatialOverlayPolicy.normalizeHudPlayerState(visibleHudUi, p1).positionMs)
+        assertEquals(12_500L, SpatialOverlayPolicy.normalizeHudPlayerState(visibleHudUi, p2).positionMs)
+        val quickFeedbackUi = baseUi.copy(playerHudVisible = false, playerQuickFeedback = "音量 80%")
+        assertEquals(12_500L, SpatialOverlayPolicy.normalizeHudPlayerState(quickFeedbackUi, p2).positionMs)
+
+        // 4. 抽屉关闭或不在 DISPLAY 页时忽略 5Hz VR 遥测；打开 DISPLAY 抽屉时响应遥测更新
+        val closedDrawerA = baseUi.copy(playerHudVisible = false, playerHudDrawer = PlayerHudDrawer.NONE)
+        val closedDrawerB = closedDrawerA.copy(
+            vrStereoRuntimeSnapshot = VrStereoRuntimeSnapshot(autofocusOffsetDeg = 2.1f),
+            screenScale = 1.4f
+        )
+        assertTrue(SpatialOverlayPolicy.playerDrawerUiStateEquivalent(closedDrawerA, closedDrawerB))
+
+        val displayDrawerA = baseUi.copy(
+            playerHudVisible = true,
+            playerHudLocked = false,
+            playerHudDrawer = PlayerHudDrawer.DISPLAY
+        )
+        val displayDrawerB = displayDrawerA.copy(
+            vrStereoRuntimeSnapshot = VrStereoRuntimeSnapshot(autofocusOffsetDeg = 2.1f)
+        )
+        assertFalse(SpatialOverlayPolicy.playerDrawerUiStateEquivalent(displayDrawerA, displayDrawerB))
+
+        // 5. 字幕面板在关闭 VR 调试浮层时完全免疫 5Hz VR 遥测更新，开启调试浮层时实时响应
+        val subNormalA = baseUi.copy(vrAutofocusConfig = VrAutofocusConfig(enabled = true, debugOverlayEnabled = false))
+        val subNormalB = subNormalA.copy(
+            vrStereoRuntimeSnapshot = VrStereoRuntimeSnapshot(autofocusOffsetDeg = 1.8f, confidence = 0.9f),
+            microScrubState = MicroScrubState(isActive = true, deltaMs = 5_000L)
+        )
+        assertTrue(SpatialOverlayPolicy.subtitlesUiStateEquivalent(subNormalA, subNormalB))
+
+        val subDebugA = baseUi.copy(vrAutofocusConfig = VrAutofocusConfig(enabled = true, debugOverlayEnabled = true))
+        val subDebugB = subDebugA.copy(
+            vrStereoRuntimeSnapshot = VrStereoRuntimeSnapshot(autofocusOffsetDeg = 1.8f, confidence = 0.9f)
+        )
+        assertFalse(SpatialOverlayPolicy.subtitlesUiStateEquivalent(subDebugA, subDebugB))
     }
 }

@@ -280,6 +280,7 @@ class WebDavClient(
             var currentUrl = initialUrl
             var digestChallenge = getCachedDigest(targetServer)
             var digestAttempted = false
+            var digestRetryCount = 0
             var basicFallbackAttempted = false
             var redirectCount = 0
             var retryAttempt = 0
@@ -299,7 +300,8 @@ class WebDavClient(
                 if (currentOriginKey in preferHttp1ForServer) {
                     forceHttp1 = true
                 }
-                val isSameOrigin = currentUrl.host.equals(initialUrl.host, ignoreCase = true) &&
+                val isSameOrigin = currentUrl.scheme.equals(initialUrl.scheme, ignoreCase = true) &&
+                    currentUrl.host.equals(initialUrl.host, ignoreCase = true) &&
                     currentUrl.port == initialUrl.port
                 val effectiveBody = when {
                     method != "PROPFIND" -> bodyProvider()
@@ -367,10 +369,11 @@ class WebDavClient(
                             val digestHeader = resp.headers("WWW-Authenticate")
                                 .firstOrNull { it.trim().startsWith("Digest ", ignoreCase = true) }
                             val parsed = digestHeader?.let(::parseDigestChallenge)
-                            if (parsed != null && (!digestAttempted || parsed.stale)) {
+                            if (parsed != null && (!digestAttempted || (parsed.stale && digestRetryCount < MAX_DIGEST_RETRIES))) {
                                 cacheDigest(targetServer, parsed)
                                 digestChallenge = parsed
                                 digestAttempted = true
+                                digestRetryCount++
                                 retryDigest = true
                                 logger.log(TAG, "$method 收到 Digest 鉴权质询，正在使用 Digest 重试")
                                 return@use
@@ -921,7 +924,7 @@ class WebDavClient(
     }
 
     private fun originCacheKey(url: HttpUrl): String =
-        "${url.host.lowercase(Locale.ROOT)}:${url.port}"
+        "${url.scheme.lowercase(Locale.ROOT)}://${url.host.lowercase(Locale.ROOT)}:${url.port}"
 
     private fun isFailFastTransportError(io: IOException): Boolean {
         var cur: Throwable? = io
@@ -973,6 +976,7 @@ class WebDavClient(
         private const val READ_TIMEOUT_MS = 25_000L
         private const val WRITE_TIMEOUT_MS = 15_000L
         private const val MAX_TRANSPORT_RETRIES = 1
+        private const val MAX_DIGEST_RETRIES = 2
         private const val TRANSPORT_RETRY_DELAY_MS = 250L
         private const val MAX_REDIRECTS = 3
         private const val MAX_PROPFIND_BYTES = 16L * 1024L * 1024L
@@ -1022,9 +1026,15 @@ class WebDavClient(
                         continue
                     }
                 }
-                val bytes = c.toString().toByteArray(Charsets.UTF_8)
-                out.write(bytes)
-                i++
+                if (c.code < 0x80) {
+                    out.write(c.code)
+                    i++
+                } else {
+                    val codePoint = Character.codePointAt(input, i)
+                    val charCount = Character.charCount(codePoint)
+                    out.write(String(Character.toChars(codePoint)).toByteArray(Charsets.UTF_8))
+                    i += charCount
+                }
             }
             return out.toString(Charsets.UTF_8.name())
         }

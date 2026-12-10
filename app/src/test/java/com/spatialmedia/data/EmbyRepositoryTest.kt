@@ -1456,4 +1456,92 @@ class EmbyRepositoryTest {
         assertEquals(CinemaDisplayConfig.DEFAULT_BROWSER_DISTANCE_METERS, display.browserDistanceMeters, 0.0001f)
         assertEquals(CinemaDisplayConfig.DEFAULT_BROWSER_SCALE, display.browserScale, 0.0001f)
     }
+
+    @Test
+    fun `coerceInputValues tolerates explicit null for non-null default fields in Emby responses`() = runTest {
+        mockServer.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody(
+                    """
+                    {
+                      "Items": [
+                        {
+                          "Id": "null-safe-1",
+                          "Name": null,
+                          "Type": null,
+                          "Genres": null,
+                          "ImageTags": null,
+                          "BackdropImageTags": null,
+                          "MediaSources": null
+                        }
+                      ],
+                      "TotalRecordCount": 1
+                    }
+                    """.trimIndent()
+                )
+        )
+
+        val repo = EmbyRepository(baseServerConfig(), okHttpClient, logger)
+        val page = repo.getItems(libraryId = "lib-1").getOrThrow()
+        assertEquals(1, page.items.size)
+        assertEquals("null-safe-1", page.items[0].id)
+        assertEquals("", page.items[0].title)
+        assertTrue(page.items[0].genres.isEmpty())
+    }
+
+    @Test
+    fun `resolvePlayback honors root API path fallback and URL-encodes query parameters`() = runTest {
+        // First request to /emby/Items/.../PlaybackInfo returns 404 (Jellyfin/root-path proxy),
+        // triggering fallback to /Items/.../PlaybackInfo and remembering root mode.
+        mockServer.enqueue(MockResponse().setResponseCode(404))
+        mockServer.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody(
+                    """
+                    {
+                      "PlaySessionId": "sess+1&x=2",
+                      "MediaSources": [
+                        {
+                          "Id": "src+1&y=3",
+                          "Protocol": "File",
+                          "Container": "mkv",
+                          "Path": "/mnt/movies/RootProxy.mkv",
+                          "MediaStreams": [
+                            {
+                              "Type": "Subtitle",
+                              "Index": 2,
+                              "Codec": "srt",
+                              "Language": "chi",
+                              "IsExternal": true
+                            }
+                          ]
+                        }
+                      ]
+                    }
+                    """.trimIndent()
+                )
+        )
+
+        val server = baseServerConfig(accessToken = "tok+key&z=9")
+        val repo = EmbyRepository(server, okHttpClient, logger)
+        val item = MediaItem(id = "mov-root", title = "RootProxy", type = MediaType.MOVIE)
+
+        val spec = repo.resolvePlayback(item).getOrThrow()
+        assertFalse("根路径回退后主播放地址不应包含 /emby 前缀: ${spec.streamUrl}", spec.streamUrl.contains("/emby/"))
+        assertTrue(spec.streamUrl.startsWith("${server.baseUrl}/Videos/mov-root/original?"))
+        assertTrue(spec.streamUrl.contains("MediaSourceId=src%2B1%26y%3D3"))
+        assertTrue(spec.streamUrl.contains("PlaySessionId=sess%2B1%26x%3D2"))
+        assertTrue(spec.streamUrl.contains("api_key=tok%2Bkey%26z%3D9"))
+
+        assertEquals(1, spec.fallbackStreamUrls.size)
+        assertFalse(spec.fallbackStreamUrls[0].contains("/emby/"))
+        assertTrue(spec.fallbackStreamUrls[0].startsWith("${server.baseUrl}/Videos/mov-root/stream.mkv?"))
+
+        assertEquals(1, spec.externalSubtitles.size)
+        val subUrl = spec.externalSubtitles[0].url.orEmpty()
+        assertFalse("根路径回退后字幕地址不应包含 /emby 前缀: $subUrl", subUrl.contains("/emby/"))
+        assertTrue(subUrl.contains("api_key=tok%2Bkey%26z%3D9"))
+    }
 }

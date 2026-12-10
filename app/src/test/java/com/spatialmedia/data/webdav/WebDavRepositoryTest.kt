@@ -1315,6 +1315,105 @@ class WebDavRepositoryTest {
         assertEquals("Tokyo_Walk_VR180_SBS.mp4", browsed.single().name)
     }
 
+    @Test
+    fun `refreshLibrary on root favorite clears scannedInSession so modified subdirectories are rescanned`() = runTest {
+        fakeDirs["/"] = "\"root-v1\"" to listOf(
+            FakeEntry("电影", isDirectory = true, etag = "\"movies-v1\"")
+        )
+        fakeDirs["/电影"] = "\"movies-v1\"" to listOf(
+            FakeEntry("First.2023.mkv", isDirectory = false, size = 1_000_000L, etag = "\"f1\"")
+        )
+
+        val wholeDavConfig = serverConfig().copy(favoriteDirs = listOf("/"))
+        val repo = WebDavRepository(
+            initialServer = wholeDavConfig,
+            okHttpClient = okHttpClient,
+            logger = logger,
+            formatDetector = VideoProjectionDetector::detect,
+            strictFavoriteLibraries = true,
+            progressEmitThrottleMs = 0L
+        )
+
+        val firstScan = repo.getItems("/").getOrThrow().items
+        assertEquals(1, firstScan.size)
+        assertEquals(1, propfindCounts["/电影"]?.get())
+
+        // 服务端在子目录 /电影 中新增文件并更新目录 ETag
+        fakeDirs["/"] = "\"root-v2\"" to listOf(
+            FakeEntry("电影", isDirectory = true, etag = "\"movies-v2\"")
+        )
+        fakeDirs["/电影"] = "\"movies-v2\"" to listOf(
+            FakeEntry("First.2023.mkv", isDirectory = false, size = 1_000_000L, etag = "\"f1\""),
+            FakeEntry("Second.2024.mkv", isDirectory = false, size = 2_000_000L, etag = "\"f2\"")
+        )
+
+        repo.refreshLibrary("/").getOrThrow()
+
+        val afterRefresh = repo.getItems("/").getOrThrow().items
+        assertEquals(2, afterRefresh.size)
+        assertEquals("refreshLibrary(\"/\") 必须重扫发生变更的子目录", 2, propfindCounts["/电影"]?.get())
+    }
+
+    @Test
+    fun `playback progress updates persist via lightweight sidecar without re-saving full catalog snapshot`() = runTest {
+        registerVirtualLibraryFixture()
+        val backingCache = FileWebDavCatalogCache(tempFolder.newFolder("progress-sidecar-cache"))
+        val fullSaveCalls = AtomicInteger(0)
+        val progressSaveCalls = AtomicInteger(0)
+        val spyCache = object : WebDavCatalogCache {
+            override suspend fun load(serverId: String): WebDavCatalogSnapshot? = backingCache.load(serverId)
+            override suspend fun save(snapshot: WebDavCatalogSnapshot) {
+                fullSaveCalls.incrementAndGet()
+                backingCache.save(snapshot)
+            }
+            override suspend fun clear(serverId: String) = backingCache.clear(serverId)
+            override suspend fun loadProgress(serverId: String): Map<String, WebDavPlaybackProgress>? =
+                backingCache.loadProgress(serverId)
+            override suspend fun saveProgress(serverId: String, progress: Map<String, WebDavPlaybackProgress>) {
+                progressSaveCalls.incrementAndGet()
+                backingCache.saveProgress(serverId, progress)
+            }
+        }
+        val fakeClock = AtomicLong(1_700_000_500_000L)
+        val favConfig = serverConfig().copy(favoriteDirs = listOf("/电影"))
+
+        val repo1 = WebDavRepository(
+            initialServer = favConfig,
+            okHttpClient = okHttpClient,
+            logger = logger,
+            catalogCache = spyCache,
+            formatDetector = VideoProjectionDetector::detect,
+            clock = { fakeClock.incrementAndGet() }
+        )
+        val ldq = repo1.getItems("/电影").getOrThrow().items.first { it.title == "流浪地球2" }
+        val fullSavesBeforePlayback = fullSaveCalls.get()
+
+        val spec = repo1.resolvePlayback(ldq).getOrThrow()
+        repo1.reportPlaybackStart(spec, positionMs = 15_000L).getOrThrow()
+        repo1.reportPlaybackProgress(spec, positionMs = 95_000L, isPaused = false).getOrThrow()
+        repo1.reportPlaybackStopped(spec, positionMs = 210_000L).getOrThrow()
+
+        assertEquals(
+            "播放进度上报不应触发全量目录快照写盘",
+            fullSavesBeforePlayback,
+            fullSaveCalls.get()
+        )
+        assertEquals(3, progressSaveCalls.get())
+
+        // 重启新仓库实例：合并 sidecar 进度并精准恢复 210_000ms
+        val repo2 = WebDavRepository(
+            initialServer = favConfig,
+            okHttpClient = okHttpClient,
+            logger = logger,
+            catalogCache = backingCache,
+            formatDetector = VideoProjectionDetector::detect,
+            clock = { fakeClock.incrementAndGet() }
+        )
+        val cw = repo2.getContinueWatching().getOrThrow()
+        assertEquals(1, cw.size)
+        assertEquals(210_000L, cw.first().positionMs)
+    }
+
     private fun buildMultistatusXml(
         basePrefix: String,
         dirPath: String,

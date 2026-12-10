@@ -44,12 +44,38 @@ class SpatialLibassSubtitleView(
         val forceRedraw: Boolean
     )
 
+    private inner class AttachmentWorker(
+        val epoch: Long,
+        val executor: ExecutorService
+    ) {
+        val drainScheduled = AtomicBoolean(false)
+
+        val drainRunnable = Runnable {
+            try {
+                while (!isDetached && attachEpoch.get() == epoch) {
+                    val request = pendingRequest.getAndSet(null) ?: break
+                    executeRenderRequestOnWorker(request, expectedEpoch = epoch)
+                }
+            } finally {
+                drainScheduled.set(false)
+                // 防止清空队列与复位 drainScheduled 之间抵达的新请求被遗漏
+                if (!isDetached && attachEpoch.get() == epoch && pendingRequest.get() != null) {
+                    scheduleDrainIfNeeded(this)
+                }
+            }
+        }
+    }
+
     private val paint = Paint(Paint.ANTI_ALIAS_FLAG or Paint.FILTER_BITMAP_FLAG)
     private val dstRect = RectF()
     private val executorLock = Any()
+    // 串行保护跨 detach/re-attach 新旧后台工作线程对 worker 状态与 libass 渲染调用的互斥访问；主线程绝不获取此锁
+    private val workerStateLock = Any()
+    // 极轻量互斥锁（仅保护 currentFrame 写/清与代际令牌检查，绝不跨越 JNI 渲染）
+    private val frameLock = Any()
 
     @Volatile
-    private var renderExecutor: ExecutorService? = null
+    private var activeWorker: AttachmentWorker? = null
     @Volatile
     private var isDetached: Boolean = true
     @Volatile
@@ -65,12 +91,12 @@ class SpatialLibassSubtitleView(
     @Volatile
     private var lastRequestedTimeUs: Long = -1L
 
+    private val attachEpoch = AtomicLong(0L)
     private val renderGeneration = AtomicLong(0L)
     private val pendingRequest = AtomicReference<PendingRenderRequest?>(null)
-    private val drainScheduled = AtomicBoolean(false)
     private val forceConfigResync = AtomicBoolean(true)
 
-    // 仅在单线程 spatial-libass-render 内读写，无需额外锁
+    // 仅在 workerStateLock 持锁期间读写，防止快速 detach->re-attach 时旧工作线程与新工作线程并发竞争
     private var lastSyncedRender: AssRender? = null
     private var lastSyncedTrack: AssTrack? = null
     private var lastSyncedSurfaceSize: Size = Size.ZERO
@@ -82,21 +108,6 @@ class SpatialLibassSubtitleView(
     private var lastSelectedTrackId: String? = null
 
     private val invalidateRunnable = Runnable { invalidate() }
-
-    private val drainRunnable = Runnable {
-        try {
-            while (!isDetached) {
-                val request = pendingRequest.getAndSet(null) ?: break
-                executeRenderRequestOnWorker(request)
-            }
-        } finally {
-            drainScheduled.set(false)
-            // 防止清空队列与复位 drainScheduled 之间抵达的新请求被遗漏
-            if (!isDetached && pendingRequest.get() != null) {
-                scheduleDrainIfNeeded()
-            }
-        }
-    }
 
     init {
         setWillNotDraw(false)
@@ -113,16 +124,23 @@ class SpatialLibassSubtitleView(
 
     override fun onAttachedToWindow() {
         super.onAttachedToWindow()
-        synchronized(executorLock) {
+        val attachedEpoch = synchronized(executorLock) {
+            val nextEpoch = attachEpoch.incrementAndGet()
             isDetached = false
-            if (renderExecutor == null || renderExecutor?.isShutdown == true) {
-                renderExecutor = createRenderExecutor()
+            val existing = activeWorker
+            if (existing == null || existing.executor.isShutdown || existing.epoch != nextEpoch) {
+                existing?.executor?.shutdownNow()
+                activeWorker = AttachmentWorker(
+                    epoch = nextEpoch,
+                    executor = createRenderExecutor()
+                )
             }
+            nextEpoch
         }
         attachRender(assHandler.render)
         assHandler.renderCallback = { newRender ->
             post {
-                if (!isDetached) {
+                if (!isDetached && attachEpoch.get() == attachedEpoch) {
                     attachRender(newRender)
                     requestImmediateRenderIfReady(forceRedraw = true)
                 }
@@ -137,27 +155,31 @@ class SpatialLibassSubtitleView(
     override fun onDetachedFromWindow() {
         assHandler.videoTimeCallback = null
         assHandler.renderCallback = null
-        renderGeneration.incrementAndGet()
-        pendingRequest.set(null)
         synchronized(executorLock) {
+            attachEpoch.incrementAndGet()
             isDetached = true
-            val exec = renderExecutor
-            renderExecutor = null
-            exec?.shutdownNow()
+            val worker = activeWorker
+            activeWorker = null
+            worker?.executor?.shutdownNow()
         }
-        drainScheduled.set(false)
         detachRender()
         removeCallbacks(invalidateRunnable)
-        currentFrame = null
+        synchronized(frameLock) {
+            renderGeneration.incrementAndGet()
+            pendingRequest.set(null)
+            currentFrame = null
+        }
         hasRecordedSelectedTrack = false
         lastSelectedTrackId = null
         super.onDetachedFromWindow()
     }
 
     fun clearFrame() {
-        renderGeneration.incrementAndGet()
-        pendingRequest.set(null)
-        currentFrame = null
+        synchronized(frameLock) {
+            renderGeneration.incrementAndGet()
+            pendingRequest.set(null)
+            currentFrame = null
+        }
         post(invalidateRunnable)
     }
 
@@ -185,12 +207,17 @@ class SpatialLibassSubtitleView(
         hasRecordedSelectedTrack = true
         lastSelectedTrackId = trackId
 
-        renderGeneration.incrementAndGet()
-        pendingRequest.set(null)
         forceConfigResync.set(true)
         if (switchingFromPrevious || trackId == null) {
-            currentFrame = null
+            synchronized(frameLock) {
+                renderGeneration.incrementAndGet()
+                pendingRequest.set(null)
+                currentFrame = null
+            }
             post(invalidateRunnable)
+        } else {
+            renderGeneration.incrementAndGet()
+            pendingRequest.set(null)
         }
         if (trackId != null) {
             requestImmediateRenderIfReady(forceRedraw = true)
@@ -233,7 +260,9 @@ class SpatialLibassSubtitleView(
             }
             forceConfigResync.set(true)
         } else {
-            currentFrame = null
+            synchronized(frameLock) {
+                currentFrame = null
+            }
             post(invalidateRunnable)
         }
     }
@@ -276,100 +305,121 @@ class SpatialLibassSubtitleView(
         scheduleDrainIfNeeded()
     }
 
-    private fun scheduleDrainIfNeeded() {
+    private fun scheduleDrainIfNeeded(targetWorker: AttachmentWorker? = activeWorker) {
         if (isDetached) return
-        if (!drainScheduled.compareAndSet(false, true)) return
-        val executor = renderExecutor
-        if (executor == null || executor.isShutdown) {
-            drainScheduled.set(false)
+        val worker = targetWorker ?: return
+        if (attachEpoch.get() != worker.epoch) return
+        if (!worker.drainScheduled.compareAndSet(false, true)) return
+        val executor = worker.executor
+        if (executor.isShutdown || isDetached || attachEpoch.get() != worker.epoch) {
+            worker.drainScheduled.set(false)
             return
         }
         try {
-            executor.execute(drainRunnable)
+            executor.execute(worker.drainRunnable)
         } catch (_: RejectedExecutionException) {
-            drainScheduled.set(false)
+            worker.drainScheduled.set(false)
         }
     }
 
-    private fun executeRenderRequestOnWorker(request: PendingRenderRequest) {
-        if (isDetached) return
-        if (request.generation != renderGeneration.get()) return
-        val render = request.render
-        if (render !== activeRender || render.released) return
+    private fun executeRenderRequestOnWorker(
+        request: PendingRenderRequest,
+        expectedEpoch: Long
+    ) {
+        synchronized(workerStateLock) {
+            if (isDetached || attachEpoch.get() != expectedEpoch) return
+            if (request.generation != renderGeneration.get()) return
+            val render = request.render
+            if (render !== activeRender || render.released) return
 
-        val target = targetRenderSize
-        if (target.width <= 0 || target.height <= 0) return
+            val target = targetRenderSize
+            if (target.width <= 0 || target.height <= 0) return
 
-        val currentTrack = assHandler.track
-        val handlerSurface = assHandler.surfaceSize
-        val desiredFontScale = targetFontScale
-        val renderChanged = lastSyncedRender !== render
-        val trackChanged = lastSyncedTrack !== currentTrack
-        val forcedResync = forceConfigResync.getAndSet(false)
+            val currentTrack = assHandler.track
+            val handlerSurface = assHandler.surfaceSize
+            val desiredFontScale = targetFontScale
+            val renderChanged = lastSyncedRender !== render
+            val trackChanged = lastSyncedTrack !== currentTrack
+            val forcedResync = forceConfigResync.getAndSet(false)
 
-        if (renderChanged) {
-            lastSyncedRender = render
-            lastSyncedTrack = null
-            lastSyncedSurfaceSize = Size.ZERO
-            lastAppliedSizeOnWorker = Size.ZERO
-            lastAppliedFontScaleOnWorker = Float.NaN
+            if (renderChanged) {
+                lastSyncedRender = render
+                lastSyncedTrack = null
+                lastSyncedSurfaceSize = Size.ZERO
+                lastAppliedSizeOnWorker = Size.ZERO
+                lastAppliedFontScaleOnWorker = Float.NaN
+            }
+
+            val needFrameSizeSync = forcedResync ||
+                trackChanged ||
+                lastAppliedSizeOnWorker != target ||
+                lastSyncedSurfaceSize != handlerSurface
+            if (needFrameSizeSync) {
+                render.setFrameSize(target.width, target.height)
+                lastAppliedSizeOnWorker = target
+                appliedRenderSize = target
+                lastSyncedSurfaceSize = handlerSurface
+            }
+
+            val needFontScaleSync = forcedResync ||
+                trackChanged ||
+                lastAppliedFontScaleOnWorker.isNaN() ||
+                abs(lastAppliedFontScaleOnWorker - desiredFontScale) >= 0.005f
+            if (needFontScaleSync) {
+                render.setFontScale(desiredFontScale)
+                lastAppliedFontScaleOnWorker = desiredFontScale
+            }
+            lastSyncedTrack = currentTrack
+
+            if (isDetached || attachEpoch.get() != expectedEpoch ||
+                request.generation != renderGeneration.get() ||
+                render !== activeRender || render.released
+            ) {
+                return
+            }
+
+            val frame = try {
+                // libass AssRender.renderFrame 接收毫秒时间戳（对齐上游 AssTask.run 中的 presentationTimeUs / 1000）
+                render.renderFrame(request.presentationTimeUs / 1_000L, AssTexType.BITMAP_ALPHA)
+            } catch (_: Throwable) {
+                return
+            }
+
+            if (isDetached || attachEpoch.get() != expectedEpoch ||
+                request.generation != renderGeneration.get() ||
+                render !== activeRender
+            ) {
+                return
+            }
+
+            val mustApply = request.forceRedraw ||
+                trackChanged ||
+                needFrameSizeSync ||
+                needFontScaleSync ||
+                currentFrame == null
+            if (frame != null && frame.changed == 0 && !mustApply) {
+                return
+            }
+
+            frame?.images?.forEach { tex ->
+                tex.bitmap?.prepareToDraw()
+            }
+
+            val applied = synchronized(frameLock) {
+                if (isDetached || attachEpoch.get() != expectedEpoch ||
+                    request.generation != renderGeneration.get() ||
+                    render !== activeRender
+                ) {
+                    false
+                } else {
+                    currentFrame = frame
+                    true
+                }
+            }
+            if (applied) {
+                post(invalidateRunnable)
+            }
         }
-
-        val needFrameSizeSync = forcedResync ||
-            trackChanged ||
-            lastAppliedSizeOnWorker != target ||
-            lastSyncedSurfaceSize != handlerSurface
-        if (needFrameSizeSync) {
-            render.setFrameSize(target.width, target.height)
-            lastAppliedSizeOnWorker = target
-            appliedRenderSize = target
-            lastSyncedSurfaceSize = handlerSurface
-        }
-
-        val needFontScaleSync = forcedResync ||
-            trackChanged ||
-            lastAppliedFontScaleOnWorker.isNaN() ||
-            abs(lastAppliedFontScaleOnWorker - desiredFontScale) >= 0.005f
-        if (needFontScaleSync) {
-            render.setFontScale(desiredFontScale)
-            lastAppliedFontScaleOnWorker = desiredFontScale
-        }
-        lastSyncedTrack = currentTrack
-
-        if (isDetached || request.generation != renderGeneration.get() || render !== activeRender || render.released) {
-            return
-        }
-
-        val frame = try {
-            // libass AssRender.renderFrame 接收毫秒时间戳（对齐上游 AssTask.run 中的 presentationTimeUs / 1000）
-            render.renderFrame(request.presentationTimeUs / 1_000L, AssTexType.BITMAP_ALPHA)
-        } catch (_: Throwable) {
-            return
-        }
-
-        if (isDetached || request.generation != renderGeneration.get() || render !== activeRender) {
-            return
-        }
-
-        val mustApply = request.forceRedraw ||
-            trackChanged ||
-            needFrameSizeSync ||
-            needFontScaleSync ||
-            currentFrame == null
-        if (frame != null && frame.changed == 0 && !mustApply) {
-            return
-        }
-
-        frame?.images?.forEach { tex ->
-            tex.bitmap?.prepareToDraw()
-        }
-
-        if (isDetached || request.generation != renderGeneration.get() || render !== activeRender) {
-            return
-        }
-
-        currentFrame = frame
-        post(invalidateRunnable)
     }
 
     private fun createRenderExecutor(): ExecutorService =

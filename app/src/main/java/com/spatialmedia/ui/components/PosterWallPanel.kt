@@ -92,6 +92,8 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.TransformOrigin
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.text.font.FontWeight
@@ -142,6 +144,79 @@ import java.util.Locale
 private const val POSTER_GRID_COLUMNS = PosterCardAspect.GRID_BASE_COLUMNS
 private const val EMBY_EPISODE_GRID_COLUMNS = 4
 private const val LOAD_MORE_PREFETCH_THRESHOLD = 16
+
+private val VOICE_SEARCH_BAR_WEIGHTS = floatArrayOf(0.45f, 0.85f, 1.0f, 0.78f, 0.52f)
+
+private val ConnectionErrorBorderBrush = Brush.verticalGradient(
+    colors = listOf(
+        SpatialPalette.DangerRose.copy(alpha = 0.65f),
+        SpatialPalette.DangerRose.copy(alpha = 0.25f),
+        SpatialPalette.GlassBorderSubtle
+    )
+)
+
+private val VoiceMicActiveBorderBrush = Brush.linearGradient(
+    colors = listOf(SpatialPalette.DangerRose, SpatialPalette.DangerRose.copy(alpha = 0.55f))
+)
+
+private val HeroBannerHorizontalScrimBrush = Brush.horizontalGradient(
+    0.0f to Color(0xEC0C1018),
+    0.36f to Color(0xC80C1018),
+    0.62f to Color(0x470C1018),
+    1.0f to Color(0x0D0C1018)
+)
+
+private val HeroBannerVerticalScrimBrush = Brush.verticalGradient(
+    0.0f to Color(0x180C1018),
+    0.50f to Color.Transparent,
+    1.0f to Color(0xE80C1018)
+)
+
+private val ContinueWatchingScrimBrush = Brush.verticalGradient(
+    0.0f to Color(0x200C1018),
+    0.45f to Color(0x450C1018),
+    1.0f to Color(0xEB0C1018)
+)
+
+private val EmbyLibraryImageScrimBrush = Brush.verticalGradient(
+    0.0f to Color(0x300C1018),
+    0.48f to Color(0x660C1018),
+    1.0f to Color(0xEB0C1018)
+)
+
+private val EmbyLibraryFallbackBgBrush = Brush.linearGradient(
+    colors = listOf(
+        Color(0xD8222838),
+        Color(0xE0161B27),
+        Color(0xEA10141E)
+    )
+)
+
+private val WebDavPinnedShortcutBgBrush = Brush.linearGradient(
+    colors = listOf(
+        Color(0xD8212838),
+        Color(0xE0171D2A),
+        Color(0xEA111620)
+    )
+)
+
+private val EmbySingleEpisodeScrimBrush = Brush.verticalGradient(
+    0.0f to Color(0x240C1018),
+    0.55f to Color(0x200C1018),
+    1.0f to Color(0xD60C1018)
+)
+
+private val EmbyFolderImageScrimBrush = Brush.verticalGradient(
+    0.0f to Color(0x380C1018),
+    1.0f to Color(0xCC0C1018)
+)
+
+private val EmbyFolderFallbackBgBrush = Brush.verticalGradient(
+    colors = listOf(
+        Color(0xD8212736),
+        Color(0xE0141822)
+    )
+)
 
 /**
  * 中央 Apple visionOS / Apple TV+ 沉浸微曲面主画廊面板（1484dp × 1050dp @ 700 dp/m）：
@@ -729,13 +804,7 @@ private fun ServerConnectionStateView(
                 .background(SpatialPalette.ElevatedGlass)
                 .border(
                     width = 1.1.dp,
-                    brush = if (isConnecting) SpatialPalette.GlassRimBrush else Brush.verticalGradient(
-                        colors = listOf(
-                            SpatialPalette.DangerRose.copy(alpha = 0.65f),
-                            SpatialPalette.DangerRose.copy(alpha = 0.25f),
-                            SpatialPalette.GlassBorderSubtle
-                        )
-                    ),
+                    brush = if (isConnecting) SpatialPalette.GlassRimBrush else ConnectionErrorBorderBrush,
                     shape = cardShape
                 )
                 .padding(horizontal = 44.dp, vertical = 40.dp),
@@ -1025,7 +1094,7 @@ private fun CatalogBrowserView(
     val effectivePosterAspect = if (!isWebDavSource) state.embyPosterAspect else PosterCardAspect.PORTRAIT
     val posterCardSpan = effectivePosterAspect.gridSpanOf24
 
-    var sortTrayExpanded by remember { mutableStateOf(false) }
+    var sortTrayExpanded by remember(state.destination, state.activeServer?.id) { mutableStateOf(false) }
 
     val topBarTitle = when {
         isSearching -> "搜索结果"
@@ -1249,6 +1318,7 @@ private fun CatalogBrowserView(
 
     val heroCandidates = remember(
         isInfuseHome,
+        isWebDavSource,
         state.continueWatching,
         state.homeLatestMovies,
         state.homeLatestShows,
@@ -1311,6 +1381,23 @@ private fun CatalogBrowserView(
 
     val nonEmptyLatestShelves = remember(state.latestShelves) {
         state.latestShelves.filter { it.items.isNotEmpty() }
+    }
+    val webDavStarredDirs = remember(isWebDavSource, isInfuseHome, state.libraries) {
+        if (isWebDavSource && isInfuseHome) {
+            state.libraries.filterNot { it.collectionType.equals("all", ignoreCase = true) }
+        } else {
+            emptyList()
+        }
+    }
+    val webDavPinnedShortcuts = remember(isWebDavSource, isInfuseHome, state.activeServer?.pinnedDirs) {
+        if (isWebDavSource && isInfuseHome) {
+            WebDavPinnedShortcutPolicy.normalizePinnedDirs(state.activeServer?.pinnedDirs.orEmpty())
+        } else {
+            emptyList()
+        }
+    }
+    val embyEpisodeRows = remember(displayedItems, isEmbyEpisodesView) {
+        if (isEmbyEpisodesView) displayedItems.chunked(EMBY_EPISODE_GRID_COLUMNS) else emptyList()
     }
     val isCatalogLoading = state.isLoading ||
         state.isTestingServer ||
@@ -1646,17 +1733,11 @@ private fun CatalogBrowserView(
                     }
 
                     if (isWebDavSource) {
-                        val starredDirs = state.libraries.filterNot {
-                            it.collectionType.equals("all", ignoreCase = true)
-                        }
-                        val pinnedShortcuts = WebDavPinnedShortcutPolicy.normalizePinnedDirs(
-                            state.activeServer?.pinnedDirs.orEmpty()
-                        )
-                        if (starredDirs.isNotEmpty() || pinnedShortcuts.isNotEmpty()) {
+                        if (webDavStarredDirs.isNotEmpty() || webDavPinnedShortcuts.isNotEmpty()) {
                             item(span = { GridItemSpan(POSTER_GRID_COLUMNS) }, key = "webdav_infuse_favorites_strip") {
                                 WebDavFavoritesAndShortcutsStrip(
-                                    starredLibraries = starredDirs,
-                                    pinnedDirs = pinnedShortcuts,
+                                    starredLibraries = webDavStarredDirs,
+                                    pinnedDirs = webDavPinnedShortcuts,
                                     onSelectLibrary = onSelectLibrary,
                                     onOpenPinnedShortcut = onOpenWebDavShortcut
                                 )
@@ -1851,9 +1932,8 @@ private fun CatalogBrowserView(
                             }
                         }
                     } else if (isEmbyEpisodesView) {
-                        val epRows = displayedItems.chunked(EMBY_EPISODE_GRID_COLUMNS)
                         items(
-                            items = epRows,
+                            items = embyEpisodeRows,
                             span = { GridItemSpan(POSTER_GRID_COLUMNS) },
                             key = { row -> "emby_ep_row_${row.first().id}" }
                         ) { rowItems ->
@@ -2229,9 +2309,7 @@ private fun VoiceSearchMicButton(
         else -> SpatialPalette.SecondaryButtonBg
     }
     val borderBrush = when {
-        isActive -> Brush.linearGradient(
-            colors = listOf(SpatialPalette.DangerRose, SpatialPalette.DangerRose.copy(alpha = 0.55f))
-        )
+        isActive -> VoiceMicActiveBorderBrush
         hoverState.isHovered -> SpatialPalette.FocusRimBrush
         else -> SpatialPalette.GlassRimBrush
     }
@@ -2341,20 +2419,23 @@ private fun VoiceSearchLiveBanner(
                     onClick = onCancel
                 )
             } else {
-                // 5 柱实时语音能量跳动条
+                // 5 柱实时语音能量跳动条（固定高度 + graphicsLayer 缩放，零布局重排）
                 Row(
                     modifier = Modifier.height(22.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(3.dp)
                 ) {
-                    val weights = listOf(0.45f, 0.85f, 1.0f, 0.78f, 0.52f)
                     val baseLevel = voiceSearch.audioLevel.coerceIn(0f, 1f)
-                    weights.forEach { w ->
-                        val barH = (5f + 17f * baseLevel * w).coerceIn(5f, 22f)
+                    for (w in VOICE_SEARCH_BAR_WEIGHTS) {
+                        val barScale = ((5f + 17f * baseLevel * w) / 22f).coerceIn(5f / 22f, 1f)
                         Box(
                             modifier = Modifier
                                 .width(3.5.dp)
-                                .height(barH.dp)
+                                .height(22.dp)
+                                .graphicsLayer {
+                                    scaleY = barScale
+                                    transformOrigin = TransformOrigin(0.5f, 1f)
+                                }
                                 .clip(CircleShape)
                                 .background(SpatialPalette.SuccessMint)
                         )
@@ -2678,27 +2759,14 @@ private fun HeroFeaturedBanner(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(
-                        Brush.horizontalGradient(
-                            0.0f to Color(0xEC0C1018),
-                            0.36f to Color(0xC80C1018),
-                            0.62f to Color(0x470C1018),
-                            1.0f to Color(0x0D0C1018)
-                        )
-                    )
+                    .background(HeroBannerHorizontalScrimBrush)
             )
 
             // 底部丝滑暗角融合
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            0.0f to Color(0x180C1018),
-                            0.50f to Color.Transparent,
-                            1.0f to Color(0xE80C1018)
-                        )
-                    )
+                    .background(HeroBannerVerticalScrimBrush)
             )
 
             Column(
@@ -2930,13 +2998,7 @@ private fun ContinueWatchingCard(
         Box(
             modifier = Modifier
                 .fillMaxSize()
-                .background(
-                    Brush.verticalGradient(
-                        0.0f to Color(0x200C1018),
-                        0.45f to Color(0x450C1018),
-                        1.0f to Color(0xEB0C1018)
-                    )
-                )
+                .background(ContinueWatchingScrimBrush)
         )
 
         if (hovered) {
@@ -3110,27 +3172,13 @@ private fun EmbyLibraryEntryCard(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            0.0f to Color(0x300C1018),
-                            0.48f to Color(0x660C1018),
-                            1.0f to Color(0xEB0C1018)
-                        )
-                    )
+                    .background(EmbyLibraryImageScrimBrush)
             )
         } else {
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(
-                        Brush.linearGradient(
-                            colors = listOf(
-                                Color(0xD8222838),
-                                Color(0xE0161B27),
-                                Color(0xEA10141E)
-                            )
-                        )
-                    )
+                    .background(EmbyLibraryFallbackBgBrush)
             )
             Icon(
                 imageVector = icon,
@@ -3355,15 +3403,7 @@ private fun WebDavPinnedShortcutHomeCard(
                 liftDp = 5.dp,
                 onClick = onClick
             )
-            .background(
-                Brush.linearGradient(
-                    colors = listOf(
-                        Color(0xD8212838),
-                        Color(0xE0171D2A),
-                        Color(0xEA111620)
-                    )
-                )
-            )
+            .background(WebDavPinnedShortcutBgBrush)
     ) {
         Icon(
             imageVector = Icons.Rounded.PushPin,
@@ -3692,13 +3732,7 @@ private fun EmbySingleEpisodeCard(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            0.0f to Color(0x240C1018),
-                            0.55f to Color(0x200C1018),
-                            1.0f to Color(0xD60C1018)
-                        )
-                    )
+                    .background(EmbySingleEpisodeScrimBrush)
             )
 
             if (hovered) {
@@ -3882,25 +3916,13 @@ private fun EmbyFolderGridCard(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(
-                            Brush.verticalGradient(
-                                0.0f to Color(0x380C1018),
-                                1.0f to Color(0xCC0C1018)
-                            )
-                        )
+                        .background(EmbyFolderImageScrimBrush)
                 )
             } else {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(
-                            Brush.verticalGradient(
-                                colors = listOf(
-                                    Color(0xD8212736),
-                                    Color(0xE0141822)
-                                )
-                            )
-                        ),
+                        .background(EmbyFolderFallbackBgBrush),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
@@ -4223,14 +4245,29 @@ private fun ScrapeActivityDetailOverlay(
         else -> "WebDAV 扫描与三层混合刮削（本地 NFO → TMDB → AI 辅助）的所有进度与明细都将在此实时展示。"
     }
 
-    val localNfoCount = progress?.localNfoCount
-        ?: log.count { it.source == MetadataSource.LOCAL_NFO && it.matched }
-    val tmdbCount = progress?.tmdbMatchedCount
-        ?: log.count { it.source == MetadataSource.TMDB && it.matched }
-    val aiCount = progress?.aiMatchedCount
-        ?: log.count { it.source == MetadataSource.AI_TMDB && it.matched }
-    val unmatchedCount = progress?.failedCount
-        ?: log.count { !it.matched }
+    val logCounts = remember(log) {
+        var nfo = 0
+        var tmdb = 0
+        var ai = 0
+        var unmatched = 0
+        for (entry in log) {
+            if (!entry.matched) {
+                unmatched++
+            } else {
+                when (entry.source) {
+                    MetadataSource.LOCAL_NFO -> nfo++
+                    MetadataSource.TMDB -> tmdb++
+                    MetadataSource.AI_TMDB -> ai++
+                    else -> Unit
+                }
+            }
+        }
+        intArrayOf(nfo, tmdb, ai, unmatched)
+    }
+    val localNfoCount = progress?.localNfoCount ?: logCounts[0]
+    val tmdbCount = progress?.tmdbMatchedCount ?: logCounts[1]
+    val aiCount = progress?.aiMatchedCount ?: logCounts[2]
+    val unmatchedCount = progress?.failedCount ?: logCounts[3]
 
     Box(
         modifier = Modifier

@@ -25,6 +25,7 @@ import kotlinx.coroutines.CancellationException
 import okhttp3.Credentials
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.OkHttpClient
+import java.net.URLEncoder
 import java.nio.charset.StandardCharsets
 import java.util.Locale
 import java.util.UUID
@@ -362,9 +363,11 @@ class EmbyRepository(
             streamCandidates.add(resolvedDirectUrl)
         }
 
+        val includeEmbyPrefix = !apiClient.prefersRootApiPath(baseUrl)
+
         val directStreamUrlEmby = mediaSource.directStreamUrl
             ?.takeIf { it.isNotBlank() }
-            ?.let { resolveEmbyApiUrl(baseUrl, it, token, ensureEmbyPrefix = true) }
+            ?.let { resolveEmbyApiUrl(baseUrl, it, token, ensureEmbyPrefix = includeEmbyPrefix) }
             ?.let { resolved ->
                 if (isSameOriginUrl(baseUrl, resolved)) {
                     appendDeviceIdIfMissing(resolved, EmbyApiClient.DEFAULT_DEVICE_ID)
@@ -378,7 +381,8 @@ class EmbyRepository(
             itemId = item.id,
             sourceId = resolvedSourceId,
             playSessionId = playSessionId,
-            token = token
+            token = token,
+            includeEmbyPrefix = includeEmbyPrefix
         )
 
         val staticStreamUrlWithEmby = buildStaticStreamUrl(
@@ -388,12 +392,12 @@ class EmbyRepository(
             playSessionId = playSessionId,
             token = token,
             container = normalizedContainer,
-            includeEmbyPrefix = true
+            includeEmbyPrefix = includeEmbyPrefix
         )
 
         val transcodingUrlEmby = mediaSource.transcodingUrl
             ?.takeIf { it.isNotBlank() }
-            ?.let { resolveEmbyApiUrl(baseUrl, it, token, ensureEmbyPrefix = true) }
+            ?.let { resolveEmbyApiUrl(baseUrl, it, token, ensureEmbyPrefix = includeEmbyPrefix) }
 
         val serverExplicitlyRefusedDirect = !mediaSource.supportsDirectPlay && !mediaSource.supportsDirectStream
 
@@ -425,14 +429,32 @@ class EmbyRepository(
             .map { stream ->
                 val effectiveCodec = resolveSupportedSubtitleCodec(stream)
                 val subUrl = if (!stream.deliveryUrl.isNullOrBlank()) {
-                    resolveEmbyApiUrl(baseUrl, stream.deliveryUrl, token, ensureEmbyPrefix = true)
+                    resolveEmbyApiUrl(baseUrl, stream.deliveryUrl, token, ensureEmbyPrefix = includeEmbyPrefix)
                 } else {
                     val ext = normalizeSubtitleExtension(effectiveCodec)
-                    val apiRoot = ensureEmbyRoot(baseUrl)
-                    appendApiKeyIfMissing(
-                        "$apiRoot/Videos/${item.id}/$resolvedSourceId/Subtitles/${stream.index}/Stream.$ext",
-                        token
-                    )
+                    val apiRoot = if (includeEmbyPrefix) ensureEmbyRoot(baseUrl) else stripEmbyRoot(baseUrl)
+                    val parsedRoot = apiRoot.toHttpUrlOrNull()
+                    if (parsedRoot != null) {
+                        parsedRoot.newBuilder()
+                            .addPathSegment("Videos")
+                            .addPathSegment(item.id)
+                            .addPathSegment(resolvedSourceId)
+                            .addPathSegment("Subtitles")
+                            .addPathSegment(stream.index.toString())
+                            .addPathSegment("Stream.$ext")
+                            .apply {
+                                if (token.isNotBlank()) {
+                                    addQueryParameter("api_key", token)
+                                }
+                            }
+                            .build()
+                            .toString()
+                    } else {
+                        appendApiKeyIfMissing(
+                            "$apiRoot/Videos/${item.id}/$resolvedSourceId/Subtitles/${stream.index}/Stream.$ext",
+                            token
+                        )
+                    }
                 }
                 SubtitleTrackSpec(
                     id = stream.index.toString(),
@@ -665,7 +687,8 @@ class EmbyRepository(
     private fun isSameOriginUrl(baseUrl: String, targetUrl: String): Boolean {
         val baseParsed = baseUrl.toHttpUrlOrNull() ?: return false
         val targetParsed = targetUrl.toHttpUrlOrNull() ?: return false
-        return baseParsed.host.equals(targetParsed.host, ignoreCase = true) &&
+        return baseParsed.scheme.equals(targetParsed.scheme, ignoreCase = true) &&
+            baseParsed.host.equals(targetParsed.host, ignoreCase = true) &&
             baseParsed.port == targetParsed.port
     }
 
@@ -710,11 +733,24 @@ class EmbyRepository(
         return appendApiKeyIfMissing(combined, token)
     }
 
+    private fun encodeQueryValue(value: String): String =
+        URLEncoder.encode(value, StandardCharsets.UTF_8.name()).replace("+", "%20")
+
     private fun appendApiKeyIfMissing(url: String, token: String): String {
         if (token.isBlank()) return url
+        val parsed = url.toHttpUrlOrNull()
+        if (parsed != null) {
+            if (parsed.queryParameterNames.any { it.equals("api_key", ignoreCase = true) }) {
+                return url
+            }
+            return parsed.newBuilder()
+                .addQueryParameter("api_key", token)
+                .build()
+                .toString()
+        }
         if (API_KEY_QUERY_REGEX.containsMatchIn(url)) return url
         val separator = if ('?' in url) '&' else '?'
-        return "$url${separator}api_key=$token"
+        return "$url${separator}api_key=${encodeQueryValue(token)}"
     }
 
     private fun appendDeviceIdIfMissing(
@@ -722,9 +758,19 @@ class EmbyRepository(
         deviceId: String = EmbyApiClient.DEFAULT_DEVICE_ID
     ): String {
         if (deviceId.isBlank()) return url
+        val parsed = url.toHttpUrlOrNull()
+        if (parsed != null) {
+            if (parsed.queryParameterNames.any { it.equals("DeviceId", ignoreCase = true) }) {
+                return url
+            }
+            return parsed.newBuilder()
+                .addQueryParameter("DeviceId", deviceId)
+                .build()
+                .toString()
+        }
         if (DEVICE_ID_QUERY_REGEX.containsMatchIn(url)) return url
         val separator = if ('?' in url) '&' else '?'
-        return "$url${separator}DeviceId=$deviceId"
+        return "$url${separator}DeviceId=${encodeQueryValue(deviceId)}"
     }
 
     private fun buildOriginalStreamUrl(
@@ -732,17 +778,37 @@ class EmbyRepository(
         itemId: String,
         sourceId: String,
         playSessionId: String,
-        token: String
+        token: String,
+        includeEmbyPrefix: Boolean = true
     ): String {
-        val root = ensureEmbyRoot(baseUrl)
+        val root = if (includeEmbyPrefix) ensureEmbyRoot(baseUrl) else stripEmbyRoot(baseUrl)
+        val parsedRoot = root.toHttpUrlOrNull()
+        if (parsedRoot != null) {
+            return parsedRoot.newBuilder()
+                .addPathSegment("Videos")
+                .addPathSegment(itemId)
+                .addPathSegment("original")
+                .addQueryParameter("MediaSourceId", sourceId)
+                .apply {
+                    if (playSessionId.isNotBlank()) {
+                        addQueryParameter("PlaySessionId", playSessionId)
+                    }
+                    addQueryParameter("DeviceId", EmbyApiClient.DEFAULT_DEVICE_ID)
+                    if (token.isNotBlank()) {
+                        addQueryParameter("api_key", token)
+                    }
+                }
+                .build()
+                .toString()
+        }
         val query = buildString {
-            append("MediaSourceId=").append(sourceId)
+            append("MediaSourceId=").append(encodeQueryValue(sourceId))
             if (playSessionId.isNotBlank()) {
-                append("&PlaySessionId=").append(playSessionId)
+                append("&PlaySessionId=").append(encodeQueryValue(playSessionId))
             }
-            append("&DeviceId=").append(EmbyApiClient.DEFAULT_DEVICE_ID)
+            append("&DeviceId=").append(encodeQueryValue(EmbyApiClient.DEFAULT_DEVICE_ID))
             if (token.isNotBlank()) {
-                append("&api_key=").append(token)
+                append("&api_key=").append(encodeQueryValue(token))
             }
         }
         return "$root/Videos/$itemId/original?$query"
@@ -759,15 +825,35 @@ class EmbyRepository(
     ): String {
         val root = if (includeEmbyPrefix) ensureEmbyRoot(baseUrl) else stripEmbyRoot(baseUrl)
         val streamSegment = if (!container.isNullOrBlank()) "stream.$container" else "stream"
+        val parsedRoot = root.toHttpUrlOrNull()
+        if (parsedRoot != null) {
+            return parsedRoot.newBuilder()
+                .addPathSegment("Videos")
+                .addPathSegment(itemId)
+                .addPathSegment(streamSegment)
+                .addQueryParameter("Static", "true")
+                .addQueryParameter("MediaSourceId", sourceId)
+                .apply {
+                    if (playSessionId.isNotBlank()) {
+                        addQueryParameter("PlaySessionId", playSessionId)
+                    }
+                    addQueryParameter("DeviceId", EmbyApiClient.DEFAULT_DEVICE_ID)
+                    if (token.isNotBlank()) {
+                        addQueryParameter("api_key", token)
+                    }
+                }
+                .build()
+                .toString()
+        }
         val query = buildString {
             append("Static=true")
-            append("&MediaSourceId=").append(sourceId)
+            append("&MediaSourceId=").append(encodeQueryValue(sourceId))
             if (playSessionId.isNotBlank()) {
-                append("&PlaySessionId=").append(playSessionId)
+                append("&PlaySessionId=").append(encodeQueryValue(playSessionId))
             }
-            append("&DeviceId=").append(EmbyApiClient.DEFAULT_DEVICE_ID)
+            append("&DeviceId=").append(encodeQueryValue(EmbyApiClient.DEFAULT_DEVICE_ID))
             if (token.isNotBlank()) {
-                append("&api_key=").append(token)
+                append("&api_key=").append(encodeQueryValue(token))
             }
         }
         return "$root/Videos/$itemId/$streamSegment?$query"

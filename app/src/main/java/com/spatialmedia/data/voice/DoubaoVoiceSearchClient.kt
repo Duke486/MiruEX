@@ -181,6 +181,7 @@ class DoubaoVoiceSearchClient(
         authMode: DoubaoAuthMode
     ): Result<Unit> {
         val resultDeferred = CompletableDeferred<Result<Unit>>()
+        val verified = AtomicBoolean(false)
         val request = buildWebSocketRequest(
             endpoint = DoubaoStreamingAsrProtocol.ENDPOINT_BIGMODEL_ASYNC,
             appId = config.appId,
@@ -198,13 +199,19 @@ class DoubaoVoiceSearchClient(
                         isLast = true,
                         useGzip = false
                     )
-                    webSocket.send(ByteString.of(*initFrame))
-                    webSocket.send(ByteString.of(*emptyFinalAudio))
+                    val initSent = webSocket.send(ByteString.of(*initFrame))
+                    val audioSent = initSent && webSocket.send(ByteString.of(*emptyFinalAudio))
+                    if (!audioSent) {
+                        resultDeferred.complete(
+                            Result.failure(IllegalStateException("发送语音探测请求失败，连接已中断"))
+                        )
+                    }
                 }
 
                 override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
                     when (val parsed = DoubaoStreamingAsrProtocol.parseServerFrame(bytes.toByteArray())) {
                         is DoubaoStreamingAsrProtocol.ServerMessage.Transcript -> {
+                            verified.set(true)
                             resultDeferred.complete(Result.success(Unit))
                             webSocket.close(1000, "probe ok")
                         }
@@ -226,20 +233,97 @@ class DoubaoVoiceSearchClient(
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
                     if (!resultDeferred.isCompleted) {
-                        resultDeferred.complete(Result.success(Unit))
+                        if (verified.get()) {
+                            resultDeferred.complete(Result.success(Unit))
+                        } else {
+                            val detail = reason.trim().takeIf { it.isNotEmpty() }?.let { "：$it" }.orEmpty()
+                            resultDeferred.complete(
+                                Result.failure(
+                                    IllegalStateException("火山引擎语音服务提前关闭连接（code=$code$detail），未收到协议响应")
+                                )
+                            )
+                        }
                     }
                 }
             }
         )
 
-        val outcome = withTimeoutOrNull(PROBE_TIMEOUT_MS) {
-            resultDeferred.await()
-        }
-        if (outcome == null) {
+        return try {
+            withTimeoutOrNull(PROBE_TIMEOUT_MS) {
+                resultDeferred.await()
+            } ?: Result.failure(
+                IllegalStateException("连接火山引擎语音服务超时（${PROBE_TIMEOUT_MS / 1000} 秒），请检查网络")
+            )
+        } finally {
             ws.cancel()
-            return Result.failure(IllegalStateException("连接火山引擎语音服务超时（${PROBE_TIMEOUT_MS / 1000} 秒），请检查网络"))
         }
-        return outcome
+    }
+
+    /**
+     * 严格串行化 AudioRecord 停止与释放生命周期：
+     * - 外部线程仅允许通过 [signalStop] 触发 `stop()` 解除阻塞中的 `read()`，绝不跨线程并发调用 `release()`；
+     * - 当读取协程已启动时，唯一一次 `release()` 严格由采集协程 `finally` 在 `read()` 返回后执行。
+     */
+    private class AudioCaptureHandle(
+        val recorder: AudioRecord
+    ) {
+        private val releaseLock = Any()
+        private var released = false
+        private var releaseOwnedByJob = false
+        private var readerEntered = false
+
+        fun transferReleaseOwnershipToJob() {
+            synchronized(releaseLock) {
+                releaseOwnedByJob = true
+            }
+        }
+
+        fun markReaderEntered() {
+            synchronized(releaseLock) {
+                readerEntered = true
+            }
+        }
+
+        fun signalStop() {
+            synchronized(releaseLock) {
+                if (released) return
+                runCatching {
+                    if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                        recorder.stop()
+                    }
+                }
+                if (!releaseOwnedByJob) {
+                    released = true
+                    runCatching { recorder.release() }
+                }
+            }
+        }
+
+        fun stopAndReleaseFromReader() {
+            synchronized(releaseLock) {
+                if (released) return
+                released = true
+                runCatching {
+                    if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                        recorder.stop()
+                    }
+                }
+                runCatching { recorder.release() }
+            }
+        }
+
+        fun releaseIfReaderNeverStarted() {
+            synchronized(releaseLock) {
+                if (released || readerEntered) return
+                released = true
+                runCatching {
+                    if (recorder.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
+                        recorder.stop()
+                    }
+                }
+                runCatching { recorder.release() }
+            }
+        }
     }
 
     private inner class ActiveSession(
@@ -250,12 +334,13 @@ class DoubaoVoiceSearchClient(
         private val closed = AtomicBoolean(false)
         private val finalizing = AtomicBoolean(false)
         private val recordingActive = AtomicBoolean(false)
+        private val connectionLock = Any()
 
         @Volatile
         private var webSocket: WebSocket? = null
 
         @Volatile
-        private var audioRecord: AudioRecord? = null
+        private var audioCaptureHandle: AudioCaptureHandle? = null
 
         @Volatile
         private var recordJob: Job? = null
@@ -275,22 +360,53 @@ class DoubaoVoiceSearchClient(
             val altRes = config.alternateResourceId()
             val altAuth = config.alternateAuthMode()
 
-            fallbackQueue.clear()
-            fallbackQueue.addLast(Triple(DoubaoStreamingAsrProtocol.ENDPOINT_BIGMODEL_ASYNC, primaryRes, primaryAuth))
-            if (altRes != primaryRes) {
-                fallbackQueue.addLast(Triple(DoubaoStreamingAsrProtocol.ENDPOINT_BIGMODEL_ASYNC, altRes, primaryAuth))
-            }
-            if (altAuth != null) {
-                fallbackQueue.addLast(Triple(DoubaoStreamingAsrProtocol.ENDPOINT_BIGMODEL_ASYNC, primaryRes, altAuth))
+            synchronized(connectionLock) {
+                fallbackQueue.clear()
+                fallbackQueue.addLast(Triple(DoubaoStreamingAsrProtocol.ENDPOINT_BIGMODEL_ASYNC, primaryRes, primaryAuth))
                 if (altRes != primaryRes) {
-                    fallbackQueue.addLast(Triple(DoubaoStreamingAsrProtocol.ENDPOINT_BIGMODEL, altRes, altAuth))
+                    fallbackQueue.addLast(Triple(DoubaoStreamingAsrProtocol.ENDPOINT_BIGMODEL_ASYNC, altRes, primaryAuth))
+                }
+                if (altAuth != null) {
+                    fallbackQueue.addLast(Triple(DoubaoStreamingAsrProtocol.ENDPOINT_BIGMODEL_ASYNC, primaryRes, altAuth))
+                    if (altRes != primaryRes) {
+                        fallbackQueue.addLast(Triple(DoubaoStreamingAsrProtocol.ENDPOINT_BIGMODEL, altRes, altAuth))
+                    }
                 }
             }
             tryNextConnection()
         }
 
         private fun tryNextConnection(): Boolean {
-            val next = fallbackQueue.removeFirstOrNull() ?: return false
+            val next = synchronized(connectionLock) {
+                if (closed.get()) return false
+                fallbackQueue.removeFirstOrNull()
+            } ?: return false
+            openConnection(endpoint = next.first, resourceId = next.second, authMode = next.third)
+            return true
+        }
+
+        private fun isCurrentSocket(ws: WebSocket): Boolean =
+            synchronized(connectionLock) { ws === this@ActiveSession.webSocket }
+
+        private fun tryFallbackFrom(
+            failedWs: WebSocket,
+            errDesc: String,
+            closeOldSocket: Boolean,
+            logDetail: String
+        ): Boolean {
+            if (hasReceivedAnySpeech || !isResourceAuthFallbackCandidate(errDesc)) {
+                return false
+            }
+            val next = synchronized(connectionLock) {
+                if (closed.get() || failedWs !== webSocket) return false
+                fallbackQueue.removeFirstOrNull()
+            } ?: return false
+
+            stopAudioCaptureOnly()
+            if (closeOldSocket) {
+                failedWs.close(1000, "fallback attempt")
+            }
+            logger.log(TAG, logDetail)
             openConnection(endpoint = next.first, resourceId = next.second, authMode = next.third)
             return true
         }
@@ -305,101 +421,104 @@ class DoubaoVoiceSearchClient(
                 resourceId = resourceId,
                 authMode = authMode
             )
-            webSocket = wsClient.newWebSocket(
-                request,
-                object : WebSocketListener() {
-                    override fun onOpen(ws: WebSocket, response: Response) {
-                        if (closed.get()) {
-                            ws.close(1000, "cancelled")
-                            return
-                        }
-                        listener.onWorkingResourceResolved(resourceId)
-                        val fullReq = DoubaoStreamingAsrProtocol.buildFullClientRequestFrame(
-                            uid = "quest3-spatial-cinema",
-                            useGzip = true,
-                            endWindowSizeMs = 800
-                        )
-                        val sent = ws.send(ByteString.of(*fullReq))
-                        if (!sent) {
-                            failSession("发送语音识别初始化请求失败")
-                            return
-                        }
-                        startAudioCapture(ws)
-                    }
-
-                    override fun onMessage(ws: WebSocket, bytes: ByteString) {
-                        if (closed.get()) return
-                        when (val msg = DoubaoStreamingAsrProtocol.parseServerFrame(bytes.toByteArray())) {
-                            is DoubaoStreamingAsrProtocol.ServerMessage.Transcript -> {
-                                val cleaned = DoubaoStreamingAsrProtocol.sanitizeSearchTranscript(msg.text)
-                                if (cleaned.isNotEmpty()) {
-                                    hasReceivedAnySpeech = true
-                                    latestTranscript = cleaned
-                                    listener.onPartialTranscript(cleaned)
-                                }
-                                if (msg.isFinal || (finalizing.get() && msg.isDefinite)) {
-                                    completeSession(latestTranscript)
-                                } else if (msg.isDefinite && cleaned.isNotEmpty() && !finalizing.get()) {
-                                    // 豆包端侧 VAD 判定当前整句说完（end_window_size=800ms），自动结束收音并确认搜索
-                                    finishAndAwaitFinal()
-                                }
+            synchronized(connectionLock) {
+                if (closed.get()) return
+                webSocket = wsClient.newWebSocket(
+                    request,
+                    object : WebSocketListener() {
+                        override fun onOpen(ws: WebSocket, response: Response) {
+                            if (!isCurrentSocket(ws) || closed.get()) {
+                                ws.close(1000, "cancelled")
+                                return
                             }
-                            is DoubaoStreamingAsrProtocol.ServerMessage.Error -> {
-                                val errDesc = describeServerError(msg.code, msg.message)
-                                if (!hasReceivedAnySpeech &&
-                                    isResourceAuthFallbackCandidate(errDesc) &&
-                                    fallbackQueue.isNotEmpty()
-                                ) {
-                                    stopAudioCaptureOnly()
-                                    ws.close(1000, "fallback attempt")
-                                    logger.log(TAG, "Doubao ASR retrying fallback route after server error=${msg.code}")
-                                    tryNextConnection()
-                                } else {
-                                    failSession(errDesc)
-                                }
+                            listener.onWorkingResourceResolved(resourceId)
+                            val fullReq = DoubaoStreamingAsrProtocol.buildFullClientRequestFrame(
+                                uid = "quest3-spatial-cinema",
+                                useGzip = true,
+                                endWindowSizeMs = 800
+                            )
+                            val sent = ws.send(ByteString.of(*fullReq))
+                            if (!sent) {
+                                failSession("发送语音识别初始化请求失败")
+                                return
                             }
-                            DoubaoStreamingAsrProtocol.ServerMessage.Unknown -> Unit
+                            startAudioCapture(ws)
                         }
-                    }
 
-                    override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
-                        if (closed.get()) return
-                        val errDesc = describeHandshakeFailure(response, t)
-                        if (!hasReceivedAnySpeech &&
-                            isResourceAuthFallbackCandidate(errDesc) &&
-                            fallbackQueue.isNotEmpty()
-                        ) {
-                            stopAudioCaptureOnly()
-                            logger.log(TAG, "Doubao ASR handshake retrying fallback route")
-                            tryNextConnection()
-                            return
+                        override fun onMessage(ws: WebSocket, bytes: ByteString) {
+                            if (!isCurrentSocket(ws) || closed.get()) return
+                            when (val msg = DoubaoStreamingAsrProtocol.parseServerFrame(bytes.toByteArray())) {
+                                is DoubaoStreamingAsrProtocol.ServerMessage.Transcript -> {
+                                    val cleaned = DoubaoStreamingAsrProtocol.sanitizeSearchTranscript(msg.text)
+                                    if (cleaned.isNotEmpty()) {
+                                        hasReceivedAnySpeech = true
+                                        latestTranscript = cleaned
+                                        listener.onPartialTranscript(cleaned)
+                                    }
+                                    if (msg.isFinal || (finalizing.get() && msg.isDefinite)) {
+                                        completeSession(latestTranscript)
+                                    } else if (msg.isDefinite && cleaned.isNotEmpty() && !finalizing.get()) {
+                                        // 豆包端侧 VAD 判定当前整句说完（end_window_size=800ms），自动结束收音并确认搜索
+                                        finishAndAwaitFinal()
+                                    }
+                                }
+                                is DoubaoStreamingAsrProtocol.ServerMessage.Error -> {
+                                    val errDesc = describeServerError(msg.code, msg.message)
+                                    if (!tryFallbackFrom(
+                                            failedWs = ws,
+                                            errDesc = errDesc,
+                                            closeOldSocket = true,
+                                            logDetail = "Doubao ASR retrying fallback route after server error=${msg.code}"
+                                        )
+                                    ) {
+                                        failSession(errDesc)
+                                    }
+                                }
+                                DoubaoStreamingAsrProtocol.ServerMessage.Unknown -> Unit
+                            }
                         }
-                        if (finalizing.get() && latestTranscript.isNotBlank()) {
-                            completeSession(latestTranscript)
-                        } else {
-                            failSession(errDesc)
-                        }
-                    }
 
-                    override fun onClosing(ws: WebSocket, code: Int, reason: String) {
-                        ws.close(1000, null)
-                        if (!closed.get() && (finalizing.get() || latestTranscript.isNotBlank())) {
-                            completeSession(latestTranscript)
+                        override fun onFailure(ws: WebSocket, t: Throwable, response: Response?) {
+                            if (!isCurrentSocket(ws) || closed.get()) return
+                            val errDesc = describeHandshakeFailure(response, t)
+                            if (tryFallbackFrom(
+                                    failedWs = ws,
+                                    errDesc = errDesc,
+                                    closeOldSocket = false,
+                                    logDetail = "Doubao ASR handshake retrying fallback route"
+                                )
+                            ) {
+                                return
+                            }
+                            if (finalizing.get() && latestTranscript.isNotBlank()) {
+                                completeSession(latestTranscript)
+                            } else {
+                                failSession(errDesc)
+                            }
                         }
-                    }
 
-                    override fun onClosed(ws: WebSocket, code: Int, reason: String) {
-                        if (!closed.get()) {
-                            completeSession(latestTranscript)
+                        override fun onClosing(ws: WebSocket, code: Int, reason: String) {
+                            ws.close(1000, null)
+                            if (!isCurrentSocket(ws)) return
+                            if (!closed.get() && (finalizing.get() || latestTranscript.isNotBlank())) {
+                                completeSession(latestTranscript)
+                            }
+                        }
+
+                        override fun onClosed(ws: WebSocket, code: Int, reason: String) {
+                            if (!isCurrentSocket(ws)) return
+                            if (!closed.get()) {
+                                completeSession(latestTranscript)
+                            }
                         }
                     }
-                }
-            )
+                )
+            }
         }
 
         @SuppressLint("MissingPermission")
         private fun startAudioCapture(ws: WebSocket) {
-            if (closed.get()) return
+            if (!isCurrentSocket(ws) || closed.get()) return
             val minBufBytes = AudioRecord.getMinBufferSize(
                 DoubaoStreamingAsrProtocol.AUDIO_SAMPLE_RATE,
                 AudioFormat.CHANNEL_IN_MONO,
@@ -415,7 +534,12 @@ class DoubaoVoiceSearchClient(
                 failSession("无法启动头显麦克风，请确认已授予录音权限")
                 return
             }
-            audioRecord = recorder
+            val handle = AudioCaptureHandle(recorder)
+            if (!isCurrentSocket(ws) || closed.get()) {
+                handle.signalStop()
+                return
+            }
+            audioCaptureHandle = handle
             recordingActive.set(true)
 
             try {
@@ -427,13 +551,22 @@ class DoubaoVoiceSearchClient(
                 return
             }
 
+            if (!isCurrentSocket(ws) || closed.get() || !recordingActive.get()) {
+                stopAudioCaptureOnly()
+                return
+            }
+
             listener.onListening()
 
-            recordJob = scope.launch {
+            // 移交释放权给采集协程：若协程正常进入则在 finally 中于 read() 返回后唯一一次 release()；
+            // 若协程在启动前即被取消，则由 invokeOnCompletion 兜底释放，杜绝并发 release() 或句柄泄漏。
+            handle.transferReleaseOwnershipToJob()
+            val job = scope.launch {
+                handle.markReaderEntered()
                 val readBuffer = ByteArray(AUDIO_CHUNK_BYTES)
                 val startedAtMs = System.currentTimeMillis()
                 try {
-                    while (isActive && recordingActive.get() && !closed.get()) {
+                    while (isActive && recordingActive.get() && !closed.get() && isCurrentSocket(ws)) {
                         val read = recorder.read(readBuffer, 0, readBuffer.size)
                         if (read > 0) {
                             val level = DoubaoStreamingAsrProtocol.computeRmsLevel(readBuffer, read)
@@ -464,8 +597,22 @@ class DoubaoVoiceSearchClient(
                         failSession("录音采集异常中断")
                     }
                 } finally {
-                    releaseAudioRecord(recorder)
+                    handle.stopAndReleaseFromReader()
+                    if (audioCaptureHandle === handle) {
+                        audioCaptureHandle = null
+                    }
                 }
+            }
+            job.invokeOnCompletion {
+                handle.releaseIfReaderNeverStarted()
+                if (audioCaptureHandle === handle) {
+                    audioCaptureHandle = null
+                }
+            }
+            recordJob = job
+            if (!isCurrentSocket(ws) || closed.get() || !recordingActive.get()) {
+                handle.signalStop()
+                job.cancel()
             }
         }
 
@@ -501,10 +648,11 @@ class DoubaoVoiceSearchClient(
 
             scope.launch {
                 val job = recordJob
-                job?.cancel()
                 stopAudioCaptureOnly()
+                job?.cancel()
+                withTimeoutOrNull(300L) { job?.join() }
 
-                val ws = webSocket
+                val ws = synchronized(connectionLock) { webSocket }
                 if (ws != null) {
                     val lastFrame = DoubaoStreamingAsrProtocol.buildAudioChunkFrame(
                         pcmBytes = ByteArray(0),
@@ -525,20 +673,30 @@ class DoubaoVoiceSearchClient(
         fun abort() {
             if (!closed.compareAndSet(false, true)) return
             recordingActive.set(false)
-            recordJob?.cancel()
             stopAudioCaptureOnly()
-            webSocket?.cancel()
-            webSocket = null
+            recordJob?.cancel()
+            val ws = synchronized(connectionLock) {
+                val current = webSocket
+                webSocket = null
+                fallbackQueue.clear()
+                current
+            }
+            ws?.cancel()
             scope.cancel()
         }
 
         private fun completeSession(finalText: String) {
             if (!closed.compareAndSet(false, true)) return
             recordingActive.set(false)
-            recordJob?.cancel()
             stopAudioCaptureOnly()
-            webSocket?.close(1000, "done")
-            webSocket = null
+            recordJob?.cancel()
+            val ws = synchronized(connectionLock) {
+                val current = webSocket
+                webSocket = null
+                fallbackQueue.clear()
+                current
+            }
+            ws?.close(1000, "done")
             clearIfCurrent(this)
             scope.cancel()
             listener.onAudioLevel(0f)
@@ -548,10 +706,15 @@ class DoubaoVoiceSearchClient(
         private fun failSession(message: String) {
             if (!closed.compareAndSet(false, true)) return
             recordingActive.set(false)
-            recordJob?.cancel()
             stopAudioCaptureOnly()
-            webSocket?.cancel()
-            webSocket = null
+            recordJob?.cancel()
+            val ws = synchronized(connectionLock) {
+                val current = webSocket
+                webSocket = null
+                fallbackQueue.clear()
+                current
+            }
+            ws?.cancel()
             clearIfCurrent(this)
             scope.cancel()
             listener.onAudioLevel(0f)
@@ -560,20 +723,9 @@ class DoubaoVoiceSearchClient(
 
         private fun stopAudioCaptureOnly() {
             recordingActive.set(false)
-            val rec = audioRecord
-            audioRecord = null
-            if (rec != null) {
-                releaseAudioRecord(rec)
-            }
-        }
-
-        private fun releaseAudioRecord(rec: AudioRecord) {
-            runCatching {
-                if (rec.recordingState == AudioRecord.RECORDSTATE_RECORDING) {
-                    rec.stop()
-                }
-            }
-            runCatching { rec.release() }
+            val handle = audioCaptureHandle
+            audioCaptureHandle = null
+            handle?.signalStop()
         }
     }
 

@@ -91,6 +91,43 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 
+private val SpatialGlassAmbientScrimBrush = Brush.verticalGradient(
+    colors = listOf(
+        Color(0x881A202D),
+        Color(0xA6141924),
+        Color(0xBC10141E)
+    )
+)
+
+private val EnvDimmedOrbFillBrush = Brush.linearGradient(
+    colors = listOf(Color(0xFF3E4658), Color(0xFF171C26))
+)
+
+private val EnvVrAmbientOrbFillBrush = Brush.radialGradient(
+    colors = listOf(
+        Color(0xFF06070B),
+        Color(0xFF131929),
+        Color(0xFF4F46E5)
+    )
+)
+
+private val EnvVrAmbientOrbBorderBrush = Brush.sweepGradient(
+    colors = listOf(
+        Color(0xFF38BDF8),
+        Color(0xFFA78BFA),
+        Color(0xFFF472B6),
+        Color(0xFF38BDF8)
+    )
+)
+
+private val chineseScanDateFormat = object : ThreadLocal<SimpleDateFormat>() {
+    override fun initialValue(): SimpleDateFormat = SimpleDateFormat("MM-dd HH:mm", Locale.CHINA)
+}
+
+private val chineseClockDateFormat = object : ThreadLocal<SimpleDateFormat>() {
+    override fun initialValue(): SimpleDateFormat = SimpleDateFormat("HH:mm:ss", Locale.CHINA)
+}
+
 /**
  * 全局手势追踪状态上下文（由宿主面板顶层注入 `uiState.isHandTrackingActive`）：
  * 供各页面返回按钮、弹窗关闭按钮与播控控件自动感知手追模式并放大命中热区与视觉反馈。
@@ -127,7 +164,7 @@ fun rememberSpatialHoverState(): SpatialHoverState {
  */
 fun Modifier.antiDriftScrollGuard(hoveredEntityIds: Set<Long>): Modifier = composed {
     val latestHoveredIds by rememberUpdatedState(hoveredEntityIds)
-    this.pointerInput(hoveredEntityIds) {
+    this.pointerInput(Unit) {
         awaitPointerEventScope {
             while (true) {
                 val event = awaitPointerEvent(PointerEventPass.Initial)
@@ -448,15 +485,7 @@ fun SpatialGlassPanel(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(
-                                Color(0x881A202D),
-                                Color(0xA6141924),
-                                Color(0xBC10141E)
-                            )
-                        )
-                    )
+                    .background(SpatialGlassAmbientScrimBrush)
             )
         }
         // 顶部柔和镜面微漫反射，营造 visionOS 顶光玻璃厚度
@@ -720,11 +749,7 @@ internal fun EnvironmentSwatchOrb(
                 modifier = modifier
                     .size(size)
                     .clip(CircleShape)
-                    .background(
-                        Brush.linearGradient(
-                            colors = listOf(Color(0xFF3E4658), Color(0xFF171C26))
-                        )
-                    )
+                    .background(EnvDimmedOrbFillBrush)
                     .border(width = 1.3.dp, color = Color(0x99CBD5E1), shape = CircleShape)
             )
         }
@@ -733,25 +758,10 @@ internal fun EnvironmentSwatchOrb(
                 modifier = modifier
                     .size(size)
                     .clip(CircleShape)
-                    .background(
-                        Brush.radialGradient(
-                            colors = listOf(
-                                Color(0xFF06070B),
-                                Color(0xFF131929),
-                                Color(0xFF4F46E5)
-                            )
-                        )
-                    )
+                    .background(EnvVrAmbientOrbFillBrush)
                     .border(
                         width = 1.4.dp,
-                        brush = Brush.sweepGradient(
-                            colors = listOf(
-                                Color(0xFF38BDF8),
-                                Color(0xFFA78BFA),
-                                Color(0xFFF472B6),
-                                Color(0xFF38BDF8)
-                            )
-                        ),
+                        brush = EnvVrAmbientOrbBorderBrush,
                         shape = CircleShape
                     )
             )
@@ -1360,13 +1370,13 @@ internal fun formatChineseScanTimestamp(epochMs: Long): String {
         minutes < 1L -> "刚刚"
         minutes < 60L -> "${minutes} 分钟前"
         hours < 24L -> "${hours} 小时前"
-        else -> SimpleDateFormat("MM-dd HH:mm", Locale.CHINA).format(Date(epochMs))
+        else -> chineseScanDateFormat.get()?.format(Date(epochMs)) ?: "尚未扫描"
     }
 }
 
 internal fun formatChineseClockTime(epochMs: Long): String {
     if (epochMs <= 0L) return "--:--"
-    return SimpleDateFormat("HH:mm:ss", Locale.CHINA).format(Date(epochMs))
+    return chineseClockDateFormat.get()?.format(Date(epochMs)) ?: "--:--"
 }
 
 /**

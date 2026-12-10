@@ -10,7 +10,6 @@ import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
@@ -20,24 +19,19 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
-import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
-import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.CompositingStrategy
 import androidx.compose.ui.graphics.FilterQuality
-import androidx.compose.ui.graphics.Shadow
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.graphicsLayer
-import androidx.compose.ui.layout.onSizeChanged
+import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.SpanStyle
@@ -228,23 +222,36 @@ fun SubtitleOverlayPanel(
                         textCues.mapNotNull { it.boxBackgroundArgb }.distinct()
                     }
 
+                    val explicitBoxCounts = remember(textCues) {
+                        val counts = HashMap<Int, Int>()
+                        for (cue in textCues) {
+                            val argb = cue.boxBackgroundArgb ?: continue
+                            counts[argb] = counts.getOrDefault(argb, 0) + 1
+                        }
+                        counts
+                    }
+
                     // =========================================================================
                     // 三层同层融合绘制管线（彻底解决 ASS 逐字/逐区特效字幕背景相互重叠并遮盖旧字的问题）：
-                    // Layer 1（最底层）：全部背景胶囊按同透明组在 CompositingStrategy.Offscreen 离屏层内
-                    //   以 100% 不透明实色融合后再整体按目标 alpha 贴合——相邻/重叠逐字区域自动融合成一整片
-                    //   均匀半透底衬，零重影暗缝，且严格位于所有文字下方，绝不遮盖任何旧字！
+                    // Layer 1（最底层）：仅在多块可能重叠且半透明（alpha < 1f）时启用 Offscreen 离屏融合，
+                    //   单区/单条字幕使用 ModulateAlpha 免去全画幅 FBO 分配，视觉 100% 一致且零重影暗缝！
                     // Layer 2（中间层）：统一绘制全部字幕高对比度外描边，相邻字描边不再切咬前字字心。
-                    // Layer 3（最顶层）：统一绘制全部真彩色主字形与柔和阴影，所有文字永远清晰无遮挡。
+                    // Layer 3（最顶层）：统一绘制全部真彩色主字形，所有文字永远清晰无遮挡。
                     // =========================================================================
 
-                    // Layer 1A：9 宫格标准区域默认半透底衬（统一离屏融合）
+                    // Layer 1A：9 宫格标准区域默认半透底衬（单区无重叠走 ModulateAlpha 免全屏 FBO，多区半透走 Offscreen 融合）
                     if (bgAlpha > 0.01f && byAlignment.isNotEmpty()) {
+                        val zonedBgStrategy = when {
+                            bgAlpha >= 0.999f -> CompositingStrategy.Auto
+                            byAlignment.size > 1 -> CompositingStrategy.Offscreen
+                            else -> CompositingStrategy.ModulateAlpha
+                        }
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .graphicsLayer {
                                     alpha = bgAlpha
-                                    compositingStrategy = CompositingStrategy.Offscreen
+                                    compositingStrategy = zonedBgStrategy
                                 }
                         ) {
                             ZonedSubtitleLayer(
@@ -258,14 +265,19 @@ fun SubtitleOverlayPanel(
                         }
                     }
 
-                    // Layer 1B：精确 \pos(x,y) 定位/逐字字幕默认底衬（全部逐字区域在单张离屏层内 100% 实色合并后再统一半透，零叠黑、零挡字！）
+                    // Layer 1B：精确 \pos(x,y) 定位/逐字字幕默认底衬（多条定位字幕在单张离屏层内 100% 实色合并后再统一半透，单条直出免 FBO）
                     if (positionedBgAlpha > 0.01f && positionedCues.isNotEmpty()) {
+                        val posBgStrategy = when {
+                            positionedBgAlpha >= 0.999f -> CompositingStrategy.Auto
+                            positionedCues.size > 1 -> CompositingStrategy.Offscreen
+                            else -> CompositingStrategy.ModulateAlpha
+                        }
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .graphicsLayer {
                                     alpha = positionedBgAlpha
-                                    compositingStrategy = CompositingStrategy.Offscreen
+                                    compositingStrategy = posBgStrategy
                                 }
                         ) {
                             PositionedSubtitleLayer(
@@ -280,16 +292,22 @@ fun SubtitleOverlayPanel(
                         }
                     }
 
-                    // Layer 1C：ASS 显式 BorderStyle=3 底盒（按同色组离屏融合，同样严格置于所有文字下方）
+                    // Layer 1C：ASS 显式 BorderStyle=3 底盒（多块同色半透才走 Offscreen 融合，单块或不透明免 FBO）
                     for (explicitArgb in explicitBoxColors) {
                         val boxAlpha = ((explicitArgb ushr 24) and 0xFF) / 255f
                         if (boxAlpha <= 0.01f) continue
+                        val matchCount = explicitBoxCounts[explicitArgb] ?: 0
+                        val explicitBgStrategy = when {
+                            boxAlpha >= 0.999f -> CompositingStrategy.Auto
+                            matchCount > 1 -> CompositingStrategy.Offscreen
+                            else -> CompositingStrategy.ModulateAlpha
+                        }
                         Box(
                             modifier = Modifier
                                 .fillMaxSize()
                                 .graphicsLayer {
                                     alpha = boxAlpha
-                                    compositingStrategy = CompositingStrategy.Offscreen
+                                    compositingStrategy = explicitBgStrategy
                                 }
                         ) {
                             if (byAlignment.isNotEmpty()) {
@@ -500,29 +518,31 @@ private fun PositionedSubtitleLayer(
         val fx = cue.posXFraction ?: return@forEach
         val fy = cue.posYFraction ?: return@forEach
         val textAlign = numpadToTextAlign(cue.alignment)
-        var measuredSize by remember(cue) { mutableStateOf(IntSize.Zero) }
-
-        val anchorOffsetX = when (cue.alignment) {
-            1, 4, 7 -> 0f
-            3, 6, 9 -> measuredSize.width.toFloat()
-            else -> measuredSize.width / 2f
-        }
-        val anchorOffsetY = when (cue.alignment) {
-            7, 8, 9 -> 0f
-            4, 5, 6 -> measuredSize.height / 2f
-            else -> measuredSize.height.toFloat()
-        }
-        val targetX = ((fx * maxWidthPx) - anchorOffsetX)
-            .coerceIn(0f, (maxWidthPx - measuredSize.width).coerceAtLeast(0f))
-            .roundToInt()
-        val targetY = ((fy * maxHeightPx) - anchorOffsetY)
-            .coerceIn(0f, (maxHeightPx - measuredSize.height).coerceAtLeast(0f))
-            .roundToInt()
 
         Box(
             modifier = Modifier
-                .offset { IntOffset(targetX, targetY) }
-                .onSizeChanged { measuredSize = it }
+                .layout { measurable, constraints ->
+                    val placeable = measurable.measure(constraints)
+                    val anchorOffsetX = when (cue.alignment) {
+                        1, 4, 7 -> 0f
+                        3, 6, 9 -> placeable.width.toFloat()
+                        else -> placeable.width / 2f
+                    }
+                    val anchorOffsetY = when (cue.alignment) {
+                        7, 8, 9 -> 0f
+                        4, 5, 6 -> placeable.height / 2f
+                        else -> placeable.height.toFloat()
+                    }
+                    val targetX = ((fx * maxWidthPx) - anchorOffsetX)
+                        .coerceIn(0f, (maxWidthPx - placeable.width).coerceAtLeast(0f))
+                        .roundToInt()
+                    val targetY = ((fy * maxHeightPx) - anchorOffsetY)
+                        .coerceIn(0f, (maxHeightPx - placeable.height).coerceAtLeast(0f))
+                        .roundToInt()
+                    layout(placeable.width, placeable.height) {
+                        placeable.place(targetX, targetY)
+                    }
+                }
                 .widthIn(max = maxWidth * 0.90f)
         ) {
             StyledSubtitleCuePassItem(
@@ -583,15 +603,6 @@ private fun StyledSubtitleCuePassItem(
     val isBackgroundPass = renderPass == SubtitleRenderPass.BACKGROUND_DEFAULT ||
         renderPass == SubtitleRenderPass.BACKGROUND_EXPLICIT
 
-    val mainAnnotated = remember(cue.spans, baseFontSp, hasBrightOpaqueBox) {
-        buildSubtitleAnnotatedString(
-            spans = cue.spans,
-            baseFontSp = baseFontSp,
-            hasBrightOpaqueBox = hasBrightOpaqueBox,
-            isStrokePass = false
-        )
-    }
-
     Box(
         modifier = Modifier
             .drawWithContent {
@@ -611,21 +622,6 @@ private fun StyledSubtitleCuePassItem(
             .padding(horizontal = horizontalPad, vertical = verticalPad)
     ) {
         when (renderPass) {
-            SubtitleRenderPass.BACKGROUND_DEFAULT,
-            SubtitleRenderPass.BACKGROUND_EXPLICIT -> {
-                // 占位测量用（drawWithContent 已跳过绘制），保证与文字层 100% 像素对齐
-                Text(
-                    text = mainAnnotated,
-                    textAlign = textAlign,
-                    style = TextStyle(
-                        color = Color.Transparent,
-                        fontSize = baseFontSp.sp,
-                        lineHeight = baseLineHeight,
-                        fontWeight = FontWeight.Medium
-                    )
-                )
-            }
-
             SubtitleRenderPass.TEXT_STROKE -> {
                 val strokeAnnotated = remember(cue.spans, baseFontSp, hasBrightOpaqueBox) {
                     buildSubtitleAnnotatedString(
@@ -648,22 +644,42 @@ private fun StyledSubtitleCuePassItem(
                 )
             }
 
+            SubtitleRenderPass.BACKGROUND_DEFAULT,
+            SubtitleRenderPass.BACKGROUND_EXPLICIT,
             SubtitleRenderPass.TEXT_FILL -> {
-                Text(
-                    text = mainAnnotated,
-                    textAlign = textAlign,
-                    style = TextStyle(
-                        color = SpatialPalette.TextPrimary,
-                        fontSize = baseFontSp.sp,
-                        lineHeight = baseLineHeight,
-                        fontWeight = FontWeight.Medium,
-                        shadow = Shadow(
-                            color = Color.Black.copy(alpha = 0.85f),
-                            offset = Offset(0f, 2f),
-                            blurRadius = 5f
+                val mainAnnotated = remember(cue.spans, baseFontSp, hasBrightOpaqueBox) {
+                    buildSubtitleAnnotatedString(
+                        spans = cue.spans,
+                        baseFontSp = baseFontSp,
+                        hasBrightOpaqueBox = hasBrightOpaqueBox,
+                        isStrokePass = false
+                    )
+                }
+                if (isBackgroundPass) {
+                    // 占位测量用（drawWithContent 已跳过绘制），保证与文字层 100% 像素对齐
+                    Text(
+                        text = mainAnnotated,
+                        textAlign = textAlign,
+                        style = TextStyle(
+                            color = Color.Transparent,
+                            fontSize = baseFontSp.sp,
+                            lineHeight = baseLineHeight,
+                            fontWeight = FontWeight.Medium
                         )
                     )
-                )
+                } else {
+                    // Layer 2 已在字形正下方绘制高对比度外描边，此处跳过逐字高斯模糊 Shadow 节省 GPU 填充开销
+                    Text(
+                        text = mainAnnotated,
+                        textAlign = textAlign,
+                        style = TextStyle(
+                            color = SpatialPalette.TextPrimary,
+                            fontSize = baseFontSp.sp,
+                            lineHeight = baseLineHeight,
+                            fontWeight = FontWeight.Medium
+                        )
+                    )
+                }
             }
         }
     }

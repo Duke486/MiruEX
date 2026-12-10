@@ -1,6 +1,7 @@
 package com.spatialmedia.data.scraper
 
 import com.spatialmedia.domain.DiagnosticLogger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
@@ -214,6 +215,7 @@ class TmdbApiClient(
 
         if (primary.isEmpty()) {
             return runCatching { executeSearchMovie(trimmedQuery, year, FALLBACK_LANGUAGE) }
+                .onFailure { if (it is CancellationException) throw it }
                 .getOrDefault(emptyList())
         }
 
@@ -221,6 +223,7 @@ class TmdbApiClient(
         if (!needsOverviewBackfill) return primary
 
         val fallbackById = runCatching { executeSearchMovie(trimmedQuery, year, FALLBACK_LANGUAGE) }
+            .onFailure { if (it is CancellationException) throw it }
             .getOrDefault(emptyList())
             .associateBy { it.id }
 
@@ -256,6 +259,7 @@ class TmdbApiClient(
 
         if (primary.isEmpty()) {
             return runCatching { executeSearchTv(trimmedQuery, year, FALLBACK_LANGUAGE) }
+                .onFailure { if (it is CancellationException) throw it }
                 .getOrDefault(emptyList())
         }
 
@@ -263,6 +267,7 @@ class TmdbApiClient(
         if (!needsOverviewBackfill) return primary
 
         val fallbackById = runCatching { executeSearchTv(trimmedQuery, year, FALLBACK_LANGUAGE) }
+            .onFailure { if (it is CancellationException) throw it }
             .getOrDefault(emptyList())
             .associateBy { it.id }
 
@@ -304,7 +309,7 @@ class TmdbApiClient(
                 queryParams = mapOf("language" to FALLBACK_LANGUAGE),
                 endpointLabel = "movie_detail_fallback"
             ) { json.decodeFromString<TmdbMovieDetail>(it) }
-        }.getOrNull() ?: return primary
+        }.onFailure { if (it is CancellationException) throw it }.getOrNull() ?: return primary
 
         return primary.copy(
             title = primary.title.ifBlank { en.title },
@@ -340,7 +345,7 @@ class TmdbApiClient(
                 queryParams = mapOf("language" to FALLBACK_LANGUAGE),
                 endpointLabel = "tv_detail_fallback"
             ) { json.decodeFromString<TmdbTvDetail>(it) }
-        }.getOrNull() ?: return primary
+        }.onFailure { if (it is CancellationException) throw it }.getOrNull() ?: return primary
 
         return primary.copy(
             name = primary.name.ifBlank { en.name },
@@ -376,7 +381,7 @@ class TmdbApiClient(
                 queryParams = mapOf("language" to FALLBACK_LANGUAGE),
                 endpointLabel = "season_detail_fallback"
             ) { json.decodeFromString<TmdbSeasonDetail>(it) }
-        }.getOrNull() ?: return primary
+        }.onFailure { if (it is CancellationException) throw it }.getOrNull() ?: return primary
 
         val enByNumber = en.episodes.associateBy { it.episodeNumber }
         val mergedEpisodes = primary.episodes.map { ep ->

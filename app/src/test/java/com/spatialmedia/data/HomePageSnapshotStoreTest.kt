@@ -19,6 +19,7 @@ import org.junit.Rule
 import org.junit.Test
 import org.junit.rules.TemporaryFolder
 import java.io.File
+import java.io.RandomAccessFile
 
 class HomePageSnapshotStoreTest {
 
@@ -227,5 +228,100 @@ class HomePageSnapshotStoreTest {
         )
         assertTrue(emptyCold.isLoading)
         assertTrue(emptyCold.isHomeShelvesLoading)
+    }
+
+    @Test
+    fun `mutation sequence prevents stale async delete or save from clobbering newer operations`() {
+        val store = HomePageSnapshotStore(tempFolder.root, persistAsync = true) { 777_000L }
+        try {
+            val server = ServerConfig(
+                id = "emby-race-1",
+                name = "Emby",
+                type = SourceType.EMBY,
+                baseUrl = "http://192.168.1.50:8096",
+                accessToken = "tok-race",
+                userId = "u-1"
+            )
+            val lib = MediaLibrary(id = "lib-1", name = "电影库", collectionType = "movies")
+            val itemV1 = MediaItem(id = "m-v1", title = "旧影片", type = MediaType.MOVIE)
+            val itemV2 = MediaItem(id = "m-v2", title = "新影片", type = MediaType.MOVIE)
+
+            // 1. 异步 delete 紧跟阻塞 save(V2)：旧 delete 绝不能删除刚写入的 V2
+            store.save(
+                server = server,
+                libraries = listOf(lib),
+                continueWatching = listOf(itemV1),
+                homeRandomPicks = emptyList(),
+                homeLatestMovies = emptyList(),
+                homeLatestShows = emptyList(),
+                latestShelves = listOf(LibraryLatestShelf(lib, listOf(itemV1))),
+                blocking = true
+            )
+            store.delete(server.id)
+            store.save(
+                server = server,
+                libraries = listOf(lib),
+                continueWatching = listOf(itemV2),
+                homeRandomPicks = emptyList(),
+                homeLatestMovies = emptyList(),
+                homeLatestShows = emptyList(),
+                latestShelves = listOf(LibraryLatestShelf(lib, listOf(itemV2))),
+                blocking = true
+            )
+            store.flushPendingWrites()
+
+            val loadedAfterResave = store.load(server)
+            assertNotNull("Newer blocking save must survive earlier queued async delete", loadedAfterResave)
+            assertEquals("m-v2", loadedAfterResave!!.continueWatching.first().id)
+
+            // 2. 异步 save 紧跟 delete：load 应立即可见删除结果，且 flush 后不被旧异步 save 复活
+            store.save(
+                server = server,
+                libraries = listOf(lib),
+                continueWatching = listOf(itemV1),
+                homeRandomPicks = emptyList(),
+                homeLatestMovies = emptyList(),
+                homeLatestShows = emptyList(),
+                latestShelves = listOf(LibraryLatestShelf(lib, listOf(itemV1))),
+                blocking = false
+            )
+            store.delete(server.id)
+            assertNull("load must immediately observe newer delete", store.load(server))
+            store.flushPendingWrites()
+            assertNull("Stale async save must not resurrect deleted snapshot", store.load(server))
+        } finally {
+            store.close()
+        }
+    }
+
+    @Test
+    fun `load rejects oversized snapshot files without reading them into memory`() {
+        val store = HomePageSnapshotStore(tempFolder.root, persistAsync = false)
+        val server = ServerConfig(
+            id = "emby-oversized-1",
+            name = "Emby",
+            type = SourceType.EMBY,
+            baseUrl = "http://192.168.1.50:8096",
+            accessToken = "tok-1"
+        )
+        val lib = MediaLibrary(id = "lib-1", name = "电影库", collectionType = "movies")
+        val item = MediaItem(id = "m-1", title = "影片", type = MediaType.MOVIE)
+
+        store.save(
+            server = server,
+            libraries = listOf(lib),
+            continueWatching = listOf(item),
+            homeRandomPicks = emptyList(),
+            homeLatestMovies = emptyList(),
+            homeLatestShows = emptyList(),
+            latestShelves = listOf(LibraryLatestShelf(lib, listOf(item)))
+        )
+
+        val snapshotFile = File(tempFolder.root, "home_page_snapshots").listFiles()!!.first()
+        RandomAccessFile(snapshotFile, "rw").use { raf ->
+            raf.setLength(HomePageSnapshotStore.MAX_SNAPSHOT_FILE_BYTES + 1L)
+        }
+
+        assertNull("Oversized snapshot file must be ignored safely", store.load(server))
     }
 }

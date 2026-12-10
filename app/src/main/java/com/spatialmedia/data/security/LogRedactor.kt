@@ -1,5 +1,6 @@
 package com.spatialmedia.data.security
 
+import com.spatialmedia.BuildConfig
 import com.spatialmedia.domain.DiagnosticLogger
 import java.security.MessageDigest
 import java.time.Instant
@@ -7,7 +8,7 @@ import java.time.Instant
 /**
  * Thread-safe diagnostic logger with a bounded ring buffer that redacts
  * hostnames, IP addresses, authentication tokens, sensitive query parameters,
- * headers, and media file paths/titles before storing or exporting logs.
+ * headers, JSON secret fields, API keys, and media file paths/titles before storing or exporting logs.
  */
 class RedactingDiagnosticLogger(
     private val maxEntries: Int = 500
@@ -19,14 +20,15 @@ class RedactingDiagnosticLogger(
 
     private val lock = Any()
     private val entries = ArrayDeque<String>(maxEntries)
-    private val hostAliases = linkedMapOf<String, String>()
+    private val hostAliases: MutableMap<String, String> = createBoundedHostAliasMap()
+    private val hostAliasCounter = IntArray(1)
 
     override fun log(tag: String, message: String, throwable: Throwable?) {
         val timestamp = Instant.now().toString()
         synchronized(lock) {
-            val redactedMessage = redactInternal(message, hostAliases)
+            val redactedMessage = redactInternal(message, hostAliases, hostAliasCounter)
             val throwablePart = if (throwable != null) {
-                val errMsg = throwable.message?.let { redactInternal(it, hostAliases) } ?: "no message"
+                val errMsg = throwable.message?.let { redactInternal(it, hostAliases, hostAliasCounter) } ?: "no message"
                 " | ${throwable::class.java.simpleName}: $errMsg"
             } else {
                 ""
@@ -36,15 +38,19 @@ class RedactingDiagnosticLogger(
                 entries.removeFirst()
             }
             entries.addLast(line)
-            runCatching { android.util.Log.i("SpatialDiag", "[$tag] $redactedMessage$throwablePart") }
+            if (BuildConfig.DEBUG) {
+                runCatching { android.util.Log.i("SpatialDiag", "[$tag] $redactedMessage$throwablePart") }
+            }
         }
     }
 
     fun redact(input: String): String = synchronized(lock) {
-        redactInternal(input, hostAliases)
+        redactInternal(input, hostAliases, hostAliasCounter)
     }
 
     fun entryCount(): Int = synchronized(lock) { entries.size }
+
+    internal fun hostAliasCount(): Int = synchronized(lock) { hostAliases.size }
 
     override fun exportRedactedReport(): String = synchronized(lock) {
         if (entries.isEmpty()) {
@@ -61,20 +67,50 @@ class RedactingDiagnosticLogger(
         synchronized(lock) {
             entries.clear()
             hostAliases.clear()
+            hostAliasCounter[0] = 0
         }
     }
 
     companion object {
+        internal const val MAX_HOST_ALIASES = 256
+
+        private fun createBoundedHostAliasMap(): MutableMap<String, String> =
+            object : LinkedHashMap<String, String>(64, 0.75f, false) {
+                override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, String>?): Boolean {
+                    return size > MAX_HOST_ALIASES
+                }
+            }
+
         private val X_EMBY_AUTH_TOKEN_REGEX = Regex(
             pattern = """(?i)(\bToken\s*=\s*")([^"]*)(")"""
         )
 
+        private val X_EMBY_AUTH_UNQUOTED_TOKEN_REGEX = Regex(
+            pattern = """(?i)(\bToken\s*=\s*)(?!\[REDACTED]|")([^,\s;&\r\n"']+)"""
+        )
+
+        private val JSON_SECRET_FIELD_REGEX = Regex(
+            pattern = """(?i)("(?:password|accessToken|apiKey|aiApiKey|tmdbApiKey|volcAsrAccessToken|token)"\s*:\s*")((?:\\.|[^"\\])+)(")"""
+        )
+
         private val SENSITIVE_HEADER_REGEX = Regex(
-            pattern = """(?im)(?<![A-Za-z0-9-])(Authorization|X-Emby-Token|X-MediaBrowser-Token|X-Api-Access-Key|X-Api-App-Key|X-Api-Key|Cookie|Set-Cookie)\s*:\s*[^\r\n]+"""
+            pattern = """(?im)(?<![A-Za-z0-9-])(Authorization|Proxy-Authorization|X-Emby-Token|X-MediaBrowser-Token|X-Api-Access-Key|X-Api-App-Key|X-Api-Key|X-Auth-Token|Api-Key|Cookie|Set-Cookie)\s*:\s*[^\r\n]+"""
+        )
+
+        private val BEARER_TOKEN_REGEX = Regex(
+            pattern = """(?i)\b(Bearer)\s+(?!\[REDACTED])([A-Za-z0-9._~+/=-]{4,})"""
+        )
+
+        private val BASIC_TOKEN_REGEX = Regex(
+            pattern = """\b([Bb]asic|BASIC)\s+(?!\[REDACTED])(?=[A-Za-z0-9+/=]*[A-Z0-9+/=])([A-Za-z0-9+/]{4,}={0,2})(?![A-Za-z0-9._~+/=-])"""
+        )
+
+        private val SK_API_KEY_REGEX = Regex(
+            pattern = """\bsk-[A-Za-z0-9_-]{12,}\b"""
         )
 
         private val SENSITIVE_QUERY_PARAM_REGEX = Regex(
-            pattern = """(?i)([?&;\s]|^)(api_key|apikey|token|access_token|refresh_token|password|passwd|sign|signature|secret|searchterm|query|q)=([^&\s\r\n"']+)"""
+            pattern = """(?i)([?&;\s]|^)(api_key|apikey|token|access_token|refresh_token|password|passwd|pwd|auth|key|x-emby-token|client_secret|sign|signature|secret|searchterm|query|q)=([^&\s\r\n"']+)"""
         )
 
         private val QUOTED_PATH_REGEX = Regex(
@@ -104,19 +140,24 @@ class RedactingDiagnosticLogger(
         /**
          * Stateless redaction helper with deterministic per-call host aliasing.
          */
-        fun redact(input: String): String = redactInternal(input, linkedMapOf())
+        fun redact(input: String): String =
+            redactInternal(input, createBoundedHostAliasMap(), IntArray(1))
 
         internal fun redactInternal(
             input: String,
-            hostAliases: MutableMap<String, String>
+            hostAliases: MutableMap<String, String>,
+            nextAliasIndex: IntArray = intArrayOf(hostAliases.size)
         ): String {
             if (input.isEmpty()) return input
 
             var result = input
 
-            // 1. Scrub Token="..." inside X-Emby-Authorization headers first
+            // 1. Scrub Token="..." and unquoted Token=... inside X-Emby-Authorization headers first
             result = X_EMBY_AUTH_TOKEN_REGEX.replace(result) { match ->
                 "${match.groupValues[1]}[REDACTED]${match.groupValues[3]}"
+            }
+            result = X_EMBY_AUTH_UNQUOTED_TOKEN_REGEX.replace(result) { match ->
+                "${match.groupValues[1]}[REDACTED]"
             }
 
             // 2. Scrub sensitive HTTP headers while preserving the header name
@@ -124,7 +165,19 @@ class RedactingDiagnosticLogger(
                 "${match.groupValues[1]}: [REDACTED]"
             }
 
-            // 3. Mask explicit path=... / library=... values and quoted media filenames
+            // 3. Scrub JSON secret fields, bare Bearer/Basic tokens, and sk-... API keys
+            result = JSON_SECRET_FIELD_REGEX.replace(result) { match ->
+                "${match.groupValues[1]}[REDACTED]${match.groupValues[3]}"
+            }
+            result = BEARER_TOKEN_REGEX.replace(result) { match ->
+                "${match.groupValues[1]} [REDACTED]"
+            }
+            result = BASIC_TOKEN_REGEX.replace(result) { match ->
+                "${match.groupValues[1]} [REDACTED]"
+            }
+            result = SK_API_KEY_REGEX.replace(result) { "[REDACTED]" }
+
+            // 4. Mask explicit path=... / library=... values and quoted media filenames
             result = QUOTED_PATH_REGEX.replace(result) { match ->
                 "${match.groupValues[1]}=${hashItemToken(match.groupValues[3])}"
             }
@@ -135,30 +188,30 @@ class RedactingDiagnosticLogger(
                 hashItemToken(match.groupValues[2])
             }
 
-            // 4. Scrub sensitive query parameters
+            // 5. Scrub sensitive query parameters
             result = SENSITIVE_QUERY_PARAM_REGEX.replace(result) { match ->
                 "${match.groupValues[1]}${match.groupValues[2]}=[REDACTED]"
             }
 
-            // 5. Replace hostnames / IPs inside URLs (and scrub any userinfo@)
+            // 6. Replace hostnames / IPs inside URLs (and scrub any userinfo@)
             result = URL_HOST_REGEX.replace(result) { match ->
                 val scheme = match.groupValues[1]
                 val userInfo = match.groupValues[2]
                 val host = match.groupValues[3]
                 val port = match.groupValues[4]
-                val alias = aliasForHost(host, hostAliases)
+                val alias = aliasForHost(host, hostAliases, nextAliasIndex)
                 val userPart = if (userInfo.isNotEmpty()) "[REDACTED]@" else ""
                 "$scheme://$userPart$alias$port"
             }
 
-            // 6. Replace standalone IPv4 addresses
+            // 7. Replace standalone IPv4 addresses
             result = BARE_IPV4_REGEX.replace(result) { match ->
-                aliasForHost(match.value, hostAliases)
+                aliasForHost(match.value, hostAliases, nextAliasIndex)
             }
 
-            // 7. Replace standalone hostnames (e.g. cdn.115.com)
+            // 8. Replace standalone hostnames (e.g. cdn.115.com)
             result = BARE_DOMAIN_REGEX.replace(result) { match ->
-                aliasForHost(match.value, hostAliases)
+                aliasForHost(match.value, hostAliases, nextAliasIndex)
             }
 
             return result
@@ -166,11 +219,13 @@ class RedactingDiagnosticLogger(
 
         private fun aliasForHost(
             rawHost: String,
-            hostAliases: MutableMap<String, String>
+            hostAliases: MutableMap<String, String>,
+            nextAliasIndex: IntArray
         ): String {
             val normalized = rawHost.trim().lowercase()
             return hostAliases.getOrPut(normalized) {
-                "[HOST_${indexToAlphaLabel(hostAliases.size)}]"
+                val index = nextAliasIndex[0]++
+                "[HOST_${indexToAlphaLabel(index)}]"
             }
         }
 

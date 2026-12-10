@@ -21,6 +21,17 @@ data class ParsedServerAddress(
 
 object ServerAddressHelper {
 
+    private val MULTI_DOT_REGEX = Regex("\\.{2,}")
+
+    internal fun isPrivateRfc1918Ipv4(ip: String): Boolean {
+        if (ip.startsWith("192.168.") || ip.startsWith("10.")) return true
+        if (ip.startsWith("172.")) {
+            val secondOctet = ip.substring(4).substringBefore('.').toIntOrNull() ?: return false
+            return secondOctet in 16..31
+        }
+        return false
+    }
+
     /**
      * 探测设备当前 Wi-Fi/局域网 IPv4 子网前三段前缀（例如 "192.168.5."），
      * 便于用户在 VR 键盘里只需输入 IP 末尾数字。
@@ -38,7 +49,7 @@ object ServerAddressHelper {
                     val addr = addrs.nextElement()
                     if (addr is Inet4Address && !addr.isLoopbackAddress && !addr.isLinkLocalAddress) {
                         val ip = addr.hostAddress ?: continue
-                        if (ip.startsWith("192.168.") || ip.startsWith("10.") || ip.startsWith("172.")) {
+                        if (isPrivateRfc1918Ipv4(ip)) {
                             candidates.add(ip)
                         }
                     }
@@ -62,12 +73,12 @@ object ServerAddressHelper {
         if (trimmed.isBlank()) {
             return ParsedServerAddress()
         }
-        val withScheme = if (trimmed.startsWith("http://", ignoreCase = true) ||
-            trimmed.startsWith("https://", ignoreCase = true)
-        ) {
-            trimmed
-        } else {
-            "http://$trimmed"
+        val withScheme = when {
+            trimmed.startsWith("http://", ignoreCase = true) ||
+                trimmed.startsWith("https://", ignoreCase = true) -> trimmed
+            trimmed.startsWith("davs://", ignoreCase = true) -> "https://${trimmed.substring(7)}"
+            trimmed.startsWith("dav://", ignoreCase = true) -> "http://${trimmed.substring(6)}"
+            else -> "http://$trimmed"
         }
 
         return runCatching {
@@ -165,49 +176,81 @@ object ServerAddressHelper {
         var pathPart = if (slashIdx >= 0) cleanedHostRaw.substring(slashIdx).trimEnd('/') else ""
         pathPart = sanitizeUrlSubpath(pathPart)
 
-        // 容错纠正 VR 键盘容易误敲的连续点号（如 192.168..1.10 -> 192.168.1.10）
-        authorityPart = authorityPart.replace(Regex("\\.{2,}"), ".").trim('.')
         if (authorityPart.isBlank()) {
+            return Result.failure(IllegalArgumentException("主机名格式无效，请补全 IP 末尾或域名"))
+        }
+
+        // 先分离 userInfo（如 user.name:p..ss@），避免点号容错替换破坏账号/密码
+        val atIdx = authorityPart.lastIndexOf('@')
+        val userInfoPrefix = if (atIdx >= 0) authorityPart.substring(0, atIdx + 1) else ""
+        val hostPortSection = if (atIdx >= 0) authorityPart.substring(atIdx + 1) else authorityPart
+        if (hostPortSection.isBlank()) {
             return Result.failure(IllegalArgumentException("主机名格式无效，请补全 IP 末尾或域名"))
         }
 
         // 若主机名中显式包含 :端口（如粘贴 https://example.com:5244/dav/），
         // 显式内嵌端口必须优先覆盖表单预填端口（例如默认 5244 / 8096）
         var portClean = portInput.trim()
-        val atIdx = authorityPart.lastIndexOf('@')
-        val hostPortSection = if (atIdx >= 0) authorityPart.substring(atIdx + 1) else authorityPart
-        val userInfoPrefix = if (atIdx >= 0) authorityPart.substring(0, atIdx + 1) else ""
+        var hostOnly: String
         if (hostPortSection.startsWith("[")) {
             val closingBracket = hostPortSection.indexOf(']')
-            if (closingBracket > 0 && closingBracket + 1 < hostPortSection.length &&
-                hostPortSection[closingBracket + 1] == ':'
-            ) {
-                val embeddedPort = hostPortSection.substring(closingBracket + 2)
-                if (embeddedPort.isNotEmpty() && embeddedPort.all { it.isDigit() }) {
-                    authorityPart = userInfoPrefix + hostPortSection.substring(0, closingBracket + 1)
-                    portClean = embeddedPort
-                }
+            if (closingBracket <= 1) {
+                return Result.failure(IllegalArgumentException("IPv6 主机地址格式无效，缺少右括号 ]"))
             }
+            val afterBracket = hostPortSection.substring(closingBracket + 1)
+            if (afterBracket.isNotEmpty()) {
+                if (!afterBracket.startsWith(":")) {
+                    return Result.failure(IllegalArgumentException("主机名格式无效"))
+                }
+                val embeddedPort = afterBracket.substring(1)
+                if (embeddedPort.isEmpty() || !embeddedPort.all { it.isDigit() }) {
+                    return Result.failure(IllegalArgumentException("端口号必须为纯数字（例如 8096）"))
+                }
+                portClean = embeddedPort
+            }
+            hostOnly = hostPortSection.substring(0, closingBracket + 1)
+        } else if (hostPortSection.count { it == ':' } > 1) {
+            // 裸 IPv6 地址（未加方括号），自动包裹方括号以生成合法 URL
+            hostOnly = "[$hostPortSection]"
         } else {
             val embeddedColon = hostPortSection.lastIndexOf(':')
-            if (embeddedColon > 0) {
+            if (embeddedColon == 0) {
+                return Result.failure(IllegalArgumentException("主机名不能为空"))
+            } else if (embeddedColon > 0) {
                 val embeddedPort = hostPortSection.substring(embeddedColon + 1)
-                if (embeddedPort.isNotEmpty() && embeddedPort.all { it.isDigit() }) {
-                    authorityPart = userInfoPrefix + hostPortSection.substring(0, embeddedColon)
-                    portClean = embeddedPort
+                if (embeddedPort.isEmpty() || !embeddedPort.all { it.isDigit() }) {
+                    return Result.failure(IllegalArgumentException("端口号必须为纯数字（例如 8096）"))
                 }
+                portClean = embeddedPort
+                hostOnly = hostPortSection.substring(0, embeddedColon)
+            } else {
+                hostOnly = hostPortSection
+            }
+            // 容错纠正 VR 键盘容易误敲的连续点号（如 192.168..1.10 -> 192.168.1.10）
+            hostOnly = MULTI_DOT_REGEX.replace(hostOnly, ".").trim('.')
+            if (hostOnly.isBlank()) {
+                return Result.failure(IllegalArgumentException("主机名格式无效，请补全 IP 末尾或域名"))
             }
         }
 
-        if (authorityPart.contains(' ')) {
+        if (userInfoPrefix.contains(' ') || hostOnly.contains(' ')) {
             return Result.failure(IllegalArgumentException("主机名中不能包含空格"))
         }
 
-        // 检查是否只填了子网前缀忘了补末尾（例如仅 3 段 "192.168.5"）
-        val segments = authorityPart.split('.')
-        if (segments.size == 3 && segments.all { it.isNotEmpty() && it.all(Char::isDigit) }) {
-            return Result.failure(IllegalArgumentException("IP 地址不完整（$authorityPart），请补全最后一段数字"))
+        // 检查 IPv4 完整性与各段合法范围（0..255）
+        if (!hostOnly.startsWith("[")) {
+            val segments = hostOnly.split('.')
+            if (segments.size == 3 && segments.all { it.isNotEmpty() && it.all(Char::isDigit) }) {
+                return Result.failure(IllegalArgumentException("IP 地址不完整（$hostOnly），请补全最后一段数字"))
+            }
+            if (segments.size == 4 && segments.all { it.isNotEmpty() && it.all(Char::isDigit) }) {
+                if (segments.any { (it.toIntOrNull() ?: -1) !in 0..255 }) {
+                    return Result.failure(IllegalArgumentException("IPv4 地址格式无效（$hostOnly），每段数字必须在 0～255 之间"))
+                }
+            }
         }
+
+        authorityPart = userInfoPrefix + hostOnly
 
         val portSuffix = if (portClean.isNotBlank()) {
             val portNum = portClean.toIntOrNull()

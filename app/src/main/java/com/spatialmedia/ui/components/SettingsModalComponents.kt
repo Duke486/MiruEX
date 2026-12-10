@@ -83,8 +83,10 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
@@ -117,6 +119,20 @@ import kotlinx.coroutines.delay
 import java.util.Locale
 import kotlin.math.abs
 import kotlin.math.roundToInt
+
+private val PIN_KEYPAD_ROWS = listOf(
+    listOf("1", "2", "3"),
+    listOf("4", "5", "6"),
+    listOf("7", "8", "9")
+)
+
+private val SubtitlePreviewCardBgBrush = Brush.verticalGradient(
+    colors = listOf(
+        Color(0xFF1A1F2B),
+        Color(0xFF11151E),
+        Color(0xFF0A0D14)
+    )
+)
 
 private enum class SettingsTab(val label: String, val icon: ImageVector) {
     SOURCES("媒体源与隐私", Icons.Rounded.Dns),
@@ -437,17 +453,21 @@ internal fun PrivacyPinUnlockModal(
 ) {
     var enteredPin by remember { mutableStateOf("") }
     var isSubmitting by remember { mutableStateOf(false) }
+    val latestOnSubmitPin by rememberUpdatedState(onSubmitPin)
 
     // 输满 4 位后短暂停留让第 4 颗圆点点亮，随后自动提交并清零（支持连续错误重试）
     LaunchedEffect(enteredPin) {
         if (enteredPin.length == 4 && !isSubmitting) {
             isSubmitting = true
-            val candidate = enteredPin
-            delay(110L)
-            onSubmitPin(candidate)
-            delay(140L)
-            enteredPin = ""
-            isSubmitting = false
+            try {
+                val candidate = enteredPin
+                delay(110L)
+                latestOnSubmitPin(candidate)
+                delay(140L)
+                enteredPin = ""
+            } finally {
+                isSubmitting = false
+            }
         }
     }
 
@@ -631,11 +651,7 @@ private fun PinNumericKeypad(
     onClear: () -> Unit,
     onBackspace: () -> Unit
 ) {
-    val rows = listOf(
-        listOf("1", "2", "3"),
-        listOf("4", "5", "6"),
-        listOf("7", "8", "9")
-    )
+    val rows = PIN_KEYPAD_ROWS
     Column(
         verticalArrangement = Arrangement.spacedBy(10.dp),
         horizontalAlignment = Alignment.CenterHorizontally
@@ -1093,6 +1109,12 @@ internal fun SettingsOverlayModal(
                                 onPassRefReady = { passInputRef.value = it },
                                 onNameRefReady = { nameInputRef.value = it },
                                 onUaRefReady = { uaInputRef.value = it },
+                                onHostRefRelease = { if (hostInputRef.value === it) hostInputRef.value = null },
+                                onPortRefRelease = { if (portInputRef.value === it) portInputRef.value = null },
+                                onUserRefRelease = { if (userInputRef.value === it) userInputRef.value = null },
+                                onPassRefRelease = { if (passInputRef.value === it) passInputRef.value = null },
+                                onNameRefRelease = { if (nameInputRef.value === it) nameInputRef.value = null },
+                                onUaRefRelease = { if (uaInputRef.value === it) uaInputRef.value = null },
                                 onSubmitConnect = { submitServer(connectNow = true) },
                                 onSubmitSaveOnly = { submitServer(connectNow = false) },
                                 onResetForm = { resetFormToNew() },
@@ -1329,6 +1351,12 @@ private fun SourcesSettingsTab(
     onPassRefReady: (EditText) -> Unit,
     onNameRefReady: (EditText) -> Unit,
     onUaRefReady: (EditText) -> Unit,
+    onHostRefRelease: (EditText) -> Unit,
+    onPortRefRelease: (EditText) -> Unit,
+    onUserRefRelease: (EditText) -> Unit,
+    onPassRefRelease: (EditText) -> Unit,
+    onNameRefRelease: (EditText) -> Unit,
+    onUaRefRelease: (EditText) -> Unit,
     onSubmitConnect: () -> Unit,
     onSubmitSaveOnly: () -> Unit,
     onResetForm: () -> Unit,
@@ -1501,6 +1529,7 @@ private fun SourcesSettingsTab(
                     inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_URI or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS,
                     imeOptions = EditorInfo.IME_ACTION_NEXT,
                     onEditTextReady = onHostRefReady,
+                    onEditTextRelease = onHostRefRelease,
                     onImeAction = onFocusPort,
                     modifier = Modifier.weight(1.9f)
                 )
@@ -1512,6 +1541,7 @@ private fun SourcesSettingsTab(
                     inputType = InputType.TYPE_CLASS_NUMBER,
                     imeOptions = EditorInfo.IME_ACTION_NEXT,
                     onEditTextReady = onPortRefReady,
+                    onEditTextRelease = onPortRefRelease,
                     onImeAction = onFocusUser,
                     modifier = Modifier.weight(0.75f)
                 )
@@ -1526,6 +1556,7 @@ private fun SourcesSettingsTab(
                     inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS,
                     imeOptions = EditorInfo.IME_ACTION_NEXT,
                     onEditTextReady = onUserRefReady,
+                    onEditTextRelease = onUserRefRelease,
                     onImeAction = onFocusPass,
                     modifier = Modifier.weight(1f)
                 )
@@ -1538,6 +1569,7 @@ private fun SourcesSettingsTab(
                     inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS,
                     imeOptions = EditorInfo.IME_ACTION_NEXT,
                     onEditTextReady = onPassRefReady,
+                    onEditTextRelease = onPassRefRelease,
                     onImeAction = onFocusName,
                     modifier = Modifier.weight(1f)
                 )
@@ -1552,6 +1584,7 @@ private fun SourcesSettingsTab(
                     inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS,
                     imeOptions = EditorInfo.IME_ACTION_NEXT,
                     onEditTextReady = onNameRefReady,
+                    onEditTextRelease = onNameRefRelease,
                     onImeAction = onFocusUa,
                     modifier = Modifier.weight(0.95f)
                 )
@@ -1563,6 +1596,7 @@ private fun SourcesSettingsTab(
                     inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS,
                     imeOptions = EditorInfo.IME_ACTION_DONE,
                     onEditTextReady = onUaRefReady,
+                    onEditTextRelease = onUaRefRelease,
                     onImeAction = onSubmitConnect,
                     modifier = Modifier.weight(1.35f)
                 )
@@ -1657,18 +1691,20 @@ private fun SourcesSettingsTab(
                         )
                     } else {
                         state.servers.forEach { srv ->
-                            val isRowActive = state.activeServer?.id == srv.id
-                            SavedServerRowCard(
-                                server = srv,
-                                isActive = isRowActive,
-                                isConnecting = isRowActive && (state.serverConnectionStatus == ServerConnectionStatus.CONNECTING || state.isTestingServer),
-                                isConnectionFailed = isRowActive && state.serverConnectionStatus == ServerConnectionStatus.FAILED && !state.isTestingServer,
-                                isEditing = editingId == srv.id,
-                                onConnect = { onSwitchServer(srv.id) },
-                                onToggleLocked = { onToggleServerLocked(srv.id) },
-                                onEdit = { onEditServer(srv) },
-                                onDelete = { onDeleteServer(srv.id) }
-                            )
+                            key(srv.id) {
+                                val isRowActive = state.activeServer?.id == srv.id
+                                SavedServerRowCard(
+                                    server = srv,
+                                    isActive = isRowActive,
+                                    isConnecting = isRowActive && (state.serverConnectionStatus == ServerConnectionStatus.CONNECTING || state.isTestingServer),
+                                    isConnectionFailed = isRowActive && state.serverConnectionStatus == ServerConnectionStatus.FAILED && !state.isTestingServer,
+                                    isEditing = editingId == srv.id,
+                                    onConnect = { onSwitchServer(srv.id) },
+                                    onToggleLocked = { onToggleServerLocked(srv.id) },
+                                    onEdit = { onEditServer(srv) },
+                                    onDelete = { onDeleteServer(srv.id) }
+                                )
+                            }
                         }
                     }
                 }
@@ -3781,15 +3817,7 @@ private fun SubtitlesPreferencesTab(
                 .fillMaxWidth()
                 .height(210.dp)
                 .clip(previewShape)
-                .background(
-                    Brush.verticalGradient(
-                        colors = listOf(
-                            Color(0xFF1A1F2B),
-                            Color(0xFF11151E),
-                            Color(0xFF0A0D14)
-                        )
-                    )
-                )
+                .background(SubtitlePreviewCardBgBrush)
                 .border(0.95.dp, SpatialPalette.GlassRimBrush, previewShape)
                 .padding(22.dp)
         ) {
@@ -4338,12 +4366,14 @@ internal fun NativeSettingsField(
     inputType: Int = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS,
     imeOptions: Int = EditorInfo.IME_ACTION_NEXT,
     onEditTextReady: (EditText) -> Unit = {},
+    onEditTextRelease: (EditText) -> Unit = {},
     onImeAction: () -> Unit = {}
 ) {
     var isFocused by remember { mutableStateOf(false) }
     var passwordVisible by remember { mutableStateOf(false) }
     val latestOnValueChange = remember { mutableStateOf(onValueChange) }.also { it.value = onValueChange }
     val latestOnImeAction = remember { mutableStateOf(onImeAction) }.also { it.value = onImeAction }
+    val latestOnEditTextRelease = remember { mutableStateOf(onEditTextRelease) }.also { it.value = onEditTextRelease }
     val isProgrammaticUpdate = remember { mutableStateOf(false) }
 
     Column(
@@ -4447,6 +4477,14 @@ internal fun NativeSettingsField(
                         if (editText.hint?.toString() != placeholder) {
                             editText.hint = placeholder
                         }
+                        if (editText.inputType != inputType) {
+                            val sel = editText.selectionEnd.coerceAtLeast(0)
+                            editText.inputType = inputType
+                            editText.setSelection(sel.coerceAtMost(editText.text?.length ?: 0))
+                        }
+                        if (editText.imeOptions != imeOptions) {
+                            editText.imeOptions = imeOptions
+                        }
                         val desiredMethod = if (isPassword && !passwordVisible) {
                             PasswordTransformationMethod.getInstance()
                         } else {
@@ -4464,6 +4502,11 @@ internal fun NativeSettingsField(
                             editText.setSelection(value.length)
                             isProgrammaticUpdate.value = false
                         }
+                    },
+                    onRelease = { editText ->
+                        editText.onFocusChangeListener = null
+                        editText.setOnEditorActionListener(null)
+                        latestOnEditTextRelease.value(editText)
                     }
                 )
 

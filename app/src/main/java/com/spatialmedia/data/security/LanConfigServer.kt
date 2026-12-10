@@ -5,6 +5,8 @@ import com.spatialmedia.domain.AppSecretsConfig
 import com.spatialmedia.domain.DiagnosticLogger
 import com.spatialmedia.domain.ServerConfig
 import com.spatialmedia.domain.SourceType
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineExceptionHandler
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -22,7 +24,11 @@ import java.net.NetworkInterface
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
+import java.net.SocketTimeoutException
+import java.net.URI
 import java.net.URLDecoder
+import java.security.MessageDigest
+import java.security.SecureRandom
 import java.util.UUID
 
 /**
@@ -48,6 +54,9 @@ class LanConfigServer(
     @Volatile
     private var boundPort: Int = -1
 
+    @Volatile
+    private var sessionCsrfToken: String = generateCsrfToken()
+
     fun start(): Int = synchronized(lifecycleLock) {
         val existing = serverSocket
         if (existing != null && !existing.isClosed) {
@@ -60,8 +69,14 @@ class LanConfigServer(
         }
         serverSocket = socket
         boundPort = socket.localPort
+        sessionCsrfToken = generateCsrfToken()
 
-        val serverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+        val exceptionHandler = CoroutineExceptionHandler { _, throwable ->
+            if (throwable !is CancellationException) {
+                logger?.log(TAG, "LAN config server background error", throwable)
+            }
+        }
+        val serverScope = CoroutineScope(SupervisorJob() + Dispatchers.IO + exceptionHandler)
         scope = serverScope
 
         serverScope.launch {
@@ -74,7 +89,17 @@ class LanConfigServer(
                     break
                 }
                 launch {
-                    handleClient(client)
+                    try {
+                        handleClient(client)
+                    } catch (e: CancellationException) {
+                        throw e
+                    } catch (_: SocketTimeoutException) {
+                        // 浏览器空闲预连接超时属于正常现象，静默关闭避免影响监听循环
+                    } catch (_: IOException) {
+                        // 客户端主动断开连接，静默忽略
+                    } catch (e: Exception) {
+                        logger?.log(TAG, "Unexpected error while handling LAN config client", e)
+                    }
                 }
             }
         }
@@ -132,7 +157,40 @@ class LanConfigServer(
             val input = BufferedInputStream(socket.getInputStream())
             val output = socket.getOutputStream()
 
-            val request = readHttpRequest(input) ?: return
+            val request = when (val readResult = readHttpRequest(input)) {
+                ReadRequestResult.Empty -> return
+                ReadRequestResult.HeaderTooLarge -> {
+                    writeResponse(
+                        output = output,
+                        statusCode = 431,
+                        statusText = "Request Header Fields Too Large",
+                        contentType = "application/json; charset=utf-8",
+                        body = """{"ok":false,"error":"请求头过大，已拒绝处理"}"""
+                    )
+                    return
+                }
+                ReadRequestResult.PayloadTooLarge -> {
+                    writeResponse(
+                        output = output,
+                        statusCode = 413,
+                        statusText = "Payload Too Large",
+                        contentType = "application/json; charset=utf-8",
+                        body = """{"ok":false,"error":"请求体过大，已拒绝处理"}"""
+                    )
+                    return
+                }
+                ReadRequestResult.BadRequest -> {
+                    writeResponse(
+                        output = output,
+                        statusCode = 400,
+                        statusText = "Bad Request",
+                        contentType = "application/json; charset=utf-8",
+                        body = """{"ok":false,"error":"请求格式无效，请检查后重试"}"""
+                    )
+                    return
+                }
+                is ReadRequestResult.Ok -> readResult.request
+            }
             val path = request.path.substringBefore('?')
 
             when {
@@ -176,7 +234,7 @@ class LanConfigServer(
                         statusCode = 404,
                         statusText = "Not Found",
                         contentType = "application/json; charset=utf-8",
-                        body = """{"ok":false,"error":"Not Found"}"""
+                        body = """{"ok":false,"error":"请求的接口不存在"}"""
                     )
                 }
             }
@@ -187,6 +245,19 @@ class LanConfigServer(
         request: HttpRequest,
         output: java.io.OutputStream
     ) {
+        val originError = validateSameOriginHeaders(request.headers)
+        if (originError != null) {
+            logger?.log(TAG, "Rejected cross-site LAN config request")
+            writeResponse(
+                output = output,
+                statusCode = 403,
+                statusText = "Forbidden",
+                contentType = "application/json; charset=utf-8",
+                body = """{"ok":false,"error":"${escapeJsonString(originError)}"}"""
+            )
+            return
+        }
+
         val payload = try {
             parsePayload(request)
         } catch (e: Exception) {
@@ -196,68 +267,106 @@ class LanConfigServer(
                 statusCode = 400,
                 statusText = "Bad Request",
                 contentType = "application/json; charset=utf-8",
-                body = """{"ok":false,"error":"Invalid request payload"}"""
+                body = """{"ok":false,"error":"请求参数格式无效，请检查填写内容后重试"}"""
+            )
+            return
+        }
+
+        val csrfError = validateCsrfToken(request.headers, payload.csrfToken)
+        if (csrfError != null) {
+            logger?.log(TAG, "Rejected LAN config request with invalid CSRF token")
+            writeResponse(
+                output = output,
+                statusCode = 403,
+                statusText = "Forbidden",
+                contentType = "application/json; charset=utf-8",
+                body = """{"ok":false,"error":"${escapeJsonString(csrfError)}"}"""
             )
             return
         }
 
         val normalizedUrl = (payload.baseUrl ?: payload.serverUrl ?: "").trim().trimEnd('/')
-        val userAgent = (payload.customUserAgent ?: payload.userAgent ?: "")
-            .trim()
-            .ifBlank { ServerConfig.DEFAULT_USER_AGENT }
+        val submittedUserAgent = (payload.customUserAgent ?: payload.userAgent)
+            ?.trim()
+            ?.takeIf { it.isNotEmpty() }
 
-        var config = configStore.loadConfig()
+        val updatedConfig = configStore.updateConfig { current ->
+            var servers = current.servers
+            var activeServerId = current.activeServerId
 
-        if (normalizedUrl.isNotEmpty()) {
-            val resolvedType = when (payload.sourceType?.trim()?.uppercase()) {
-                "WEBDAV" -> SourceType.WEBDAV
-                else -> SourceType.EMBY
+            if (normalizedUrl.isNotEmpty()) {
+                val resolvedType = when (payload.sourceType?.trim()?.uppercase()) {
+                    "WEBDAV" -> SourceType.WEBDAV
+                    else -> SourceType.EMBY
+                }
+                val existing = servers.firstOrNull {
+                    (payload.serverId != null && it.id == payload.serverId) ||
+                        (it.baseUrl.trim().trimEnd('/').equals(normalizedUrl, ignoreCase = true) && it.type == resolvedType)
+                }
+                val idPrefix = if (resolvedType == SourceType.WEBDAV) "webdav" else "emby"
+                val serverId = payload.serverId?.takeIf { it.isNotBlank() }
+                    ?: existing?.id
+                    ?: "$idPrefix-${UUID.randomUUID().toString().take(8)}"
+
+                val defaultLabel = if (resolvedType == SourceType.WEBDAV) "我的 WebDAV" else "我的 Emby 服务器"
+                val serverName = (payload.name ?: payload.serverName ?: "")
+                    .trim()
+                    .ifBlank { existing?.name ?: defaultLabel }
+
+                val resolvedUsername = (payload.username ?: existing?.username ?: "").trim()
+                val submittedPassword = payload.password?.takeIf { it.isNotEmpty() }
+                val resolvedPassword = submittedPassword ?: existing?.password ?: ""
+                val credentialsChanged = existing != null && (
+                    resolvedUsername != existing.username ||
+                        (submittedPassword != null && submittedPassword != existing.password)
+                    )
+                val resolvedServerUa = submittedUserAgent
+                    ?: existing?.customUserAgent?.takeIf { it.isNotBlank() }
+                    ?: current.defaultUserAgent.ifBlank { ServerConfig.DEFAULT_USER_AGENT }
+
+                val serverConfig = ServerConfig(
+                    id = serverId,
+                    name = serverName,
+                    type = resolvedType,
+                    baseUrl = normalizedUrl,
+                    username = resolvedUsername,
+                    password = resolvedPassword,
+                    accessToken = if (resolvedType == SourceType.EMBY && !credentialsChanged) existing?.accessToken ?: "" else "",
+                    userId = if (resolvedType == SourceType.EMBY && !credentialsChanged) existing?.userId ?: "" else "",
+                    customUserAgent = resolvedServerUa,
+                    customHeaders = payload.customHeaders ?: existing?.customHeaders ?: emptyMap(),
+                    favoriteDirs = existing?.favoriteDirs ?: emptyList(),
+                    pinnedDirs = existing?.pinnedDirs ?: emptyList(),
+                    webDavScanPolicy = existing?.webDavScanPolicy ?: com.spatialmedia.domain.WebDavScanPolicy.SMART_INCREMENTAL,
+                    isLocked = existing?.isLocked ?: false
+                )
+
+                val mutableServers = servers.toMutableList()
+                val existingIdx = mutableServers.indexOfFirst { it.id == serverConfig.id }
+                if (existingIdx >= 0) {
+                    mutableServers[existingIdx] = serverConfig
+                } else {
+                    mutableServers.add(serverConfig)
+                }
+                servers = mutableServers
+                activeServerId = serverConfig.id
             }
-            val existing = config.servers.firstOrNull {
-                (payload.serverId != null && it.id == payload.serverId) ||
-                    (it.baseUrl.trim().trimEnd('/').equals(normalizedUrl, ignoreCase = true) && it.type == resolvedType)
-            }
-            val idPrefix = if (resolvedType == SourceType.WEBDAV) "webdav" else "emby"
-            val serverId = payload.serverId?.takeIf { it.isNotBlank() }
-                ?: existing?.id
-                ?: "$idPrefix-${UUID.randomUUID().toString().take(8)}"
 
-            val defaultLabel = if (resolvedType == SourceType.WEBDAV) "我的 WebDAV" else "我的 Emby 服务器"
-            val serverName = (payload.name ?: payload.serverName ?: "")
-                .trim()
-                .ifBlank { existing?.name ?: defaultLabel }
-
-            val serverConfig = ServerConfig(
-                id = serverId,
-                name = serverName,
-                type = resolvedType,
-                baseUrl = normalizedUrl,
-                username = (payload.username ?: existing?.username ?: "").trim(),
-                password = payload.password?.takeIf { it.isNotEmpty() } ?: existing?.password ?: "",
-                accessToken = if (resolvedType == SourceType.EMBY) existing?.accessToken ?: "" else "",
-                userId = if (resolvedType == SourceType.EMBY) existing?.userId ?: "" else "",
-                customUserAgent = userAgent,
-                customHeaders = payload.customHeaders ?: existing?.customHeaders ?: emptyMap(),
-                favoriteDirs = existing?.favoriteDirs ?: emptyList(),
-                pinnedDirs = existing?.pinnedDirs ?: emptyList(),
-                webDavScanPolicy = existing?.webDavScanPolicy ?: com.spatialmedia.domain.WebDavScanPolicy.SMART_INCREMENTAL
+            current.copy(
+                servers = servers,
+                activeServerId = activeServerId,
+                tmdbApiKey = payload.tmdbApiKey?.trim()?.takeIf { it.isNotEmpty() } ?: current.tmdbApiKey,
+                aiBaseUrl = payload.aiBaseUrl?.trim()?.takeIf { it.isNotEmpty() } ?: current.aiBaseUrl,
+                aiModel = payload.aiModel?.trim()?.takeIf { it.isNotEmpty() } ?: current.aiModel,
+                aiApiKey = payload.aiApiKey?.trim()?.takeIf { it.isNotEmpty() } ?: current.aiApiKey,
+                volcAsrAppId = payload.volcAsrAppId?.trim()?.takeIf { it.isNotEmpty() } ?: current.volcAsrAppId,
+                volcAsrAccessToken = payload.volcAsrAccessToken?.trim()?.takeIf { it.isNotEmpty() } ?: current.volcAsrAccessToken,
+                volcAsrResourceId = payload.volcAsrResourceId?.trim()?.takeIf { it.isNotEmpty() }
+                    ?: current.volcAsrResourceId.ifBlank { AppSecretsConfig.DEFAULT_VOLC_ASR_RESOURCE_ID },
+                defaultUserAgent = submittedUserAgent
+                    ?: current.defaultUserAgent.ifBlank { ServerConfig.DEFAULT_USER_AGENT }
             )
-            config = configStore.upsertServer(serverConfig)
-            config = configStore.setActiveServer(serverConfig.id)
         }
-
-        val updatedConfig = config.copy(
-            tmdbApiKey = payload.tmdbApiKey?.trim()?.takeIf { it.isNotEmpty() } ?: config.tmdbApiKey,
-            aiBaseUrl = payload.aiBaseUrl?.trim()?.takeIf { it.isNotEmpty() } ?: config.aiBaseUrl,
-            aiModel = payload.aiModel?.trim()?.takeIf { it.isNotEmpty() } ?: config.aiModel,
-            aiApiKey = payload.aiApiKey?.trim()?.takeIf { it.isNotEmpty() } ?: config.aiApiKey,
-            volcAsrAppId = payload.volcAsrAppId?.trim()?.takeIf { it.isNotEmpty() } ?: config.volcAsrAppId,
-            volcAsrAccessToken = payload.volcAsrAccessToken?.trim()?.takeIf { it.isNotEmpty() } ?: config.volcAsrAccessToken,
-            volcAsrResourceId = payload.volcAsrResourceId?.trim()?.takeIf { it.isNotEmpty() }
-                ?: config.volcAsrResourceId.ifBlank { AppSecretsConfig.DEFAULT_VOLC_ASR_RESOURCE_ID },
-            defaultUserAgent = userAgent
-        )
-        configStore.saveConfig(updatedConfig)
 
         logger?.log(TAG, "LAN configuration saved (servers=${updatedConfig.servers.size})")
         onConfigSaved(updatedConfig)
@@ -270,6 +379,74 @@ class LanConfigServer(
             contentType = "application/json; charset=utf-8",
             body = """{"ok":true,"summary":"${escapeJsonString(redactedSummary)}"}"""
         )
+    }
+
+    private fun validateSameOriginHeaders(headers: Map<String, String>): String? {
+        val secFetchSite = headers["sec-fetch-site"]?.trim()?.lowercase()
+        if (!secFetchSite.isNullOrEmpty() && secFetchSite != "same-origin" && secFetchSite != "none") {
+            return "已拒绝跨站请求，请直接打开头显局域网配置页面提交"
+        }
+
+        val hostHeader = headers["host"]?.trim().orEmpty()
+        val originHeader = headers["origin"]?.trim()
+        if (!originHeader.isNullOrEmpty()) {
+            if (originHeader.equals("null", ignoreCase = true) ||
+                !isOriginMatchingHost(originHeader, hostHeader)
+            ) {
+                return "已拒绝跨源请求，请从头显配置页面提交"
+            }
+        } else {
+            val refererHeader = headers["referer"]?.trim()
+            if (!refererHeader.isNullOrEmpty() && !isOriginMatchingHost(refererHeader, hostHeader)) {
+                return "已拒绝跨站来源请求，请从头显配置页面提交"
+            }
+        }
+        return null
+    }
+
+    private fun validateCsrfToken(headers: Map<String, String>, payloadToken: String?): String? {
+        val headerToken = headers["x-miruex-token"]?.trim()?.takeIf { it.isNotEmpty() }
+        val bodyToken = payloadToken?.trim()?.takeIf { it.isNotEmpty() }
+        val suppliedToken = headerToken ?: bodyToken
+
+        val isBrowserRequest = !headers["origin"].isNullOrBlank() ||
+            !headers["referer"].isNullOrBlank() ||
+            !headers["sec-fetch-site"].isNullOrBlank()
+
+        if (suppliedToken == null) {
+            return if (isBrowserRequest) {
+                "安全校验令牌缺失，请刷新配置页面后重试"
+            } else {
+                null
+            }
+        }
+
+        val expectedBytes = sessionCsrfToken.toByteArray(Charsets.UTF_8)
+        val actualBytes = suppliedToken.toByteArray(Charsets.UTF_8)
+        if (!MessageDigest.isEqual(expectedBytes, actualBytes)) {
+            return "安全校验令牌无效或已过期，请刷新配置页面后重试"
+        }
+        return null
+    }
+
+    private fun isOriginMatchingHost(originOrReferer: String, hostHeader: String): Boolean {
+        if (hostHeader.isBlank()) return false
+        val originAuthority = parseUrlAuthority(originOrReferer) ?: return false
+        val hostAuthority = parseUrlAuthority("http://$hostHeader") ?: return false
+        return originAuthority.first == hostAuthority.first && originAuthority.second == hostAuthority.second
+    }
+
+    private fun parseUrlAuthority(rawUrl: String): Pair<String, Int>? {
+        val uri = runCatching { URI(rawUrl) }.getOrNull() ?: return null
+        val scheme = uri.scheme?.lowercase() ?: return null
+        if (scheme != "http" && scheme != "https") return null
+        val host = uri.host?.lowercase()?.takeIf { it.isNotBlank() } ?: return null
+        val port = when {
+            uri.port > 0 -> uri.port
+            scheme == "https" -> 443
+            else -> 80
+        }
+        return host to port
     }
 
     private fun parsePayload(request: HttpRequest): LanConfigPayload {
@@ -295,7 +472,8 @@ class LanConfigServer(
                 aiApiKey = fields["aiApiKey"],
                 volcAsrAppId = fields["volcAsrAppId"],
                 volcAsrAccessToken = fields["volcAsrAccessToken"],
-                volcAsrResourceId = fields["volcAsrResourceId"]
+                volcAsrResourceId = fields["volcAsrResourceId"],
+                csrfToken = fields["csrfToken"]
             )
         } else {
             json.decodeFromString<LanConfigPayload>(body)
@@ -316,16 +494,21 @@ class LanConfigServer(
         return result
     }
 
-    private fun readHttpRequest(input: BufferedInputStream): HttpRequest? {
+    private fun readHttpRequest(input: BufferedInputStream): ReadRequestResult {
         val headerBytes = ByteArrayOutputStream()
         var state = 0
         var totalHeaderBytes = 0
 
-        while (totalHeaderBytes < MAX_HEADER_BYTES) {
+        while (true) {
             val b = input.read()
-            if (b == -1) return null
-            headerBytes.write(b)
+            if (b == -1) {
+                return if (totalHeaderBytes == 0) ReadRequestResult.Empty else ReadRequestResult.BadRequest
+            }
             totalHeaderBytes++
+            if (totalHeaderBytes > MAX_HEADER_BYTES) {
+                return ReadRequestResult.HeaderTooLarge
+            }
+            headerBytes.write(b)
 
             // Detect \r\n\r\n or \n\n
             state = when {
@@ -342,10 +525,10 @@ class LanConfigServer(
 
         val headerText = headerBytes.toString(Charsets.UTF_8.name())
         val lines = headerText.split("\r\n", "\n").filter { it.isNotEmpty() }
-        if (lines.isEmpty()) return null
+        if (lines.isEmpty()) return ReadRequestResult.Empty
 
         val requestLineParts = lines.first().trim().split(' ')
-        if (requestLineParts.size < 2) return null
+        if (requestLineParts.size < 2) return ReadRequestResult.BadRequest
 
         val method = requestLineParts[0]
         val path = requestLineParts[1]
@@ -359,7 +542,16 @@ class LanConfigServer(
             }
         }
 
-        val contentLength = headers["content-length"]?.toIntOrNull()?.coerceIn(0, MAX_BODY_BYTES) ?: 0
+        val rawContentLength = headers["content-length"]
+        val contentLength = if (rawContentLength != null) {
+            val parsedLength = rawContentLength.toLongOrNull() ?: return ReadRequestResult.BadRequest
+            if (parsedLength < 0L) return ReadRequestResult.BadRequest
+            if (parsedLength > MAX_BODY_BYTES) return ReadRequestResult.PayloadTooLarge
+            parsedLength.toInt()
+        } else {
+            0
+        }
+
         val body = if (contentLength > 0) {
             val bodyBuf = ByteArray(contentLength)
             var offset = 0
@@ -373,7 +565,9 @@ class LanConfigServer(
             ""
         }
 
-        return HttpRequest(method = method, path = path, headers = headers, body = body)
+        return ReadRequestResult.Ok(
+            HttpRequest(method = method, path = path, headers = headers, body = body)
+        )
     }
 
     private fun writeResponse(
@@ -388,9 +582,9 @@ class LanConfigServer(
             append("HTTP/1.1 $statusCode $statusText\r\n")
             append("Content-Type: $contentType\r\n")
             append("Content-Length: ${bodyBytes.size}\r\n")
-            append("Access-Control-Allow-Origin: *\r\n")
-            append("Access-Control-Allow-Methods: GET, POST, OPTIONS\r\n")
-            append("Access-Control-Allow-Headers: Content-Type\r\n")
+            append("X-Content-Type-Options: nosniff\r\n")
+            append("X-Frame-Options: DENY\r\n")
+            append("Cache-Control: no-store\r\n")
             append("Connection: close\r\n")
             append("\r\n")
         }
@@ -423,6 +617,7 @@ class LanConfigServer(
 
     private fun buildConfigHtmlPage(): String {
         val redactedSummary = buildRedactedConfigSummary()
+        val csrfToken = sessionCsrfToken
         return """
         <!DOCTYPE html>
         <html lang="zh-CN">
@@ -481,6 +676,7 @@ class LanConfigServer(
             <p class="sub">通过手机或电脑浏览器直接配置 Emby / WebDAV 媒体源、自定义 User-Agent 及 TMDB / AI 智能刮削密钥，并自动加密同步到 Quest 3。</p>
             <div id="summaryBanner" class="summary-banner">$redactedSummary</div>
             <form id="cfgForm" method="POST" action="/api/config">
+              <input id="csrfToken" name="csrfToken" type="hidden" value="$csrfToken" />
               <h2>媒体服务器配置</h2>
               <label for="sourceType">媒体源类型</label>
               <select id="sourceType" name="sourceType">
@@ -500,8 +696,8 @@ class LanConfigServer(
               <label for="password">密码</label>
               <input id="password" name="password" type="password" autocomplete="current-password" placeholder="请输入密码" />
 
-              <label for="customUserAgent">自定义 User-Agent</label>
-              <input id="customUserAgent" name="customUserAgent" type="text" value="${ServerConfig.DEFAULT_USER_AGENT}" />
+              <label for="customUserAgent">自定义 User-Agent（留空保持当前配置）</label>
+              <input id="customUserAgent" name="customUserAgent" type="text" placeholder="${ServerConfig.DEFAULT_USER_AGENT}" />
 
               <h2>可选元数据与 AI 密钥</h2>
               <label for="tmdbApiKey">TMDB API 密钥</label>
@@ -551,7 +747,10 @@ class LanConfigServer(
               try {
                 const res = await fetch('/api/config', {
                   method: 'POST',
-                  headers: { 'Content-Type': 'application/json' },
+                  headers: {
+                    'Content-Type': 'application/json',
+                    'X-MiruEX-Token': data.csrfToken || ''
+                  },
                   body: JSON.stringify(data)
                 });
                 const body = await res.json();
@@ -574,6 +773,14 @@ class LanConfigServer(
         </body>
         </html>
     """.trimIndent()
+    }
+
+    private sealed interface ReadRequestResult {
+        data object Empty : ReadRequestResult
+        data object HeaderTooLarge : ReadRequestResult
+        data object PayloadTooLarge : ReadRequestResult
+        data object BadRequest : ReadRequestResult
+        data class Ok(val request: HttpRequest) : ReadRequestResult
     }
 
     private data class HttpRequest(
@@ -602,7 +809,8 @@ class LanConfigServer(
         val aiApiKey: String? = null,
         val volcAsrAppId: String? = null,
         val volcAsrAccessToken: String? = null,
-        val volcAsrResourceId: String? = null
+        val volcAsrResourceId: String? = null,
+        val csrfToken: String? = null
     )
 
     companion object {
@@ -611,5 +819,22 @@ class LanConfigServer(
         private const val CLIENT_TIMEOUT_MS = 10_000
         private const val MAX_HEADER_BYTES = 16 * 1024
         private const val MAX_BODY_BYTES = 256 * 1024
+        private val CSRF_RANDOM = SecureRandom()
+        private val HEX_CHARS = charArrayOf(
+            '0', '1', '2', '3', '4', '5', '6', '7',
+            '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'
+        )
+
+        private fun generateCsrfToken(): String {
+            val bytes = ByteArray(24)
+            CSRF_RANDOM.nextBytes(bytes)
+            return buildString(bytes.size * 2) {
+                for (b in bytes) {
+                    val v = b.toInt() and 0xFF
+                    append(HEX_CHARS[v ushr 4])
+                    append(HEX_CHARS[v and 0x0F])
+                }
+            }
+        }
     }
 }

@@ -546,7 +546,7 @@ class HybridScraperEngine(
                             client.getSeasonDetail(tmdbId, effectiveSeason)
                                 .episodes
                                 .firstOrNull { it.episodeNumber == episodeNumber }
-                        }.getOrNull()
+                        }.onFailure { if (it is CancellationException) throw it }.getOrNull()
                     } else {
                         null
                     }
@@ -563,7 +563,7 @@ class HybridScraperEngine(
                 }
                 MediaType.FOLDER -> throw IllegalArgumentException("文件夹条目不支持手动 TMDB 匹配")
             }
-        }
+        }.onFailure { if (it is CancellationException) throw it }
     }
 
     private class TmdbDetailFlightCache(private val scope: CoroutineScope) {

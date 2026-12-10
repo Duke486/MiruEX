@@ -11,12 +11,55 @@ import androidx.activity.compose.setContent
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
 import androidx.core.content.ContextCompat
 import com.spatialmedia.SpatialCinemaApp
+import com.spatialmedia.domain.MicroScrubState
+import com.spatialmedia.domain.VideoColorConfig
+import com.spatialmedia.domain.VrAutofocusConfig
+import com.spatialmedia.domain.VrStereoRuntimeSnapshot
 import com.spatialmedia.ui.components.LocalHandTrackingActive
 import com.spatialmedia.ui.components.PosterWallPanel
+import com.spatialmedia.ui.state.CinemaUiState
+import com.spatialmedia.ui.state.PlayerHudDrawer
 import com.spatialmedia.ui.theme.SpatialCinemaTheme
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlin.math.hypot
+
+private val DEFAULT_VIDEO_COLOR_CONFIG = VideoColorConfig()
+private val DEFAULT_VR_AUTOFOCUS_CONFIG = VrAutofocusConfig()
+private val DEFAULT_VR_STEREO_RUNTIME_SNAPSHOT = VrStereoRuntimeSnapshot()
+private val DEFAULT_MICRO_SCRUB_STATE = MicroScrubState()
+
+/**
+ * 剥离仅用于播放器 HUD / VR180 立体遥测的高频状态字段：
+ * Meta Spatial SDK 隐藏主浏览器面板时 `PanelDisplayBase.setVisible(false)` 不会暂停 Compose 重组，
+ * 过滤掉浏览器 / 详情页 / 设置弹窗完全未读取的播放期高频字段，可杜绝观影期间后台 3.65MP 表面无谓重组。
+ */
+private fun CinemaUiState.withoutPlaybackTelemetry(): CinemaUiState = copy(
+    screenDistanceMeters = CinemaUiState.DEFAULT_SCREEN_DISTANCE_METERS,
+    screenScale = CinemaUiState.DEFAULT_SCREEN_SCALE,
+    screenYawDeg = 0f,
+    screenPitchDeg = 0f,
+    isDraggingScreen = false,
+    videoColorConfig = DEFAULT_VIDEO_COLOR_CONFIG,
+    vrAutofocusConfig = DEFAULT_VR_AUTOFOCUS_CONFIG,
+    vrStereoCompareOriginal = false,
+    vrStereoRuntimeSnapshot = DEFAULT_VR_STEREO_RUNTIME_SNAPSHOT,
+    playerHudVisible = true,
+    playerHudDrawer = PlayerHudDrawer.NONE,
+    playerHudLocked = false,
+    playerQuickFeedback = null,
+    recenterTrigger = 0L,
+    nextEpisodeCountdownSec = null,
+    nextEpisodeCandidate = null,
+    playbackQueue = emptyList(),
+    playbackQueueIndex = -1,
+    autoPlayNextEnabled = true,
+    nextQueueCandidate = null,
+    microScrubState = DEFAULT_MICRO_SCRUB_STATE
+)
 
 /**
  * 承载主浏览器/海报墙/详情页/设置弹窗的独立 Android Activity 面板。
@@ -92,7 +135,16 @@ class BrowserPanelActivity : ComponentActivity() {
 
         setContent {
             SpatialCinemaTheme {
-                val uiState by viewModel.uiState.collectAsState()
+                val browserUiStateFlow = remember(viewModel) {
+                    viewModel.uiState
+                        .map { it.withoutPlaybackTelemetry() }
+                        .distinctUntilChanged()
+                }
+                val uiState by browserUiStateFlow.collectAsState(
+                    initial = remember(viewModel) {
+                        viewModel.uiState.value.withoutPlaybackTelemetry()
+                    }
+                )
                 CompositionLocalProvider(LocalHandTrackingActive provides uiState.isHandTrackingActive) {
                 PosterWallPanel(
                     state = uiState,

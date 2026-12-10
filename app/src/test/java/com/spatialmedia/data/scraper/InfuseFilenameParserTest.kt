@@ -561,4 +561,33 @@ class InfuseFilenameParserTest {
         assertEquals("", parsed.cleanTitle)
         assertEquals(0f, parsed.confidence, 0.001f)
     }
+
+    @Test
+    fun `preserves hyphenated titles like Spider-Man and strips release group only when tail is untouched`() {
+        val spiderTech = InfuseFilenameParser.parse("Spider-Man.2002.1080p.BluRay-WiKi.mkv")
+        assertEquals("Spider-Man", spiderTech.cleanTitle)
+        assertEquals(2002, spiderTech.year)
+        assertTrue("1080P" in spiderTech.mediaBadges)
+        assertTrue("BLURAY" in spiderTech.mediaBadges)
+
+        val spiderParen = InfuseFilenameParser.parse("Spider-Man (2002).mkv")
+        assertEquals("Spider-Man", spiderParen.cleanTitle)
+        assertEquals(2002, spiderParen.year)
+
+        val spiderBare = InfuseFilenameParser.parse("Spider-Man.mkv")
+        assertEquals("Spider-Man", spiderBare.cleanTitle)
+
+        val bareWithGroup = InfuseFilenameParser.parse("Dune.Part.Two-FLUX.mkv")
+        assertEquals("Dune Part Two", bareWithGroup.cleanTitle)
+    }
+
+    @Test
+    fun `handles long digit cryptic filenames linearly without ReDoS backtracking`() {
+        val startNs = System.nanoTime()
+        val parsed = InfuseFilenameParser.parse("VID_1234567890123456789012345678901234567890X.mp4")
+        val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
+
+        assertEquals("VID 1234567890123456789012345678901234567890X", parsed.cleanTitle)
+        assertTrue("解析长数字文件名不应发生正则回溯卡顿，实际耗时=${elapsedMs}ms", elapsedMs < 500L)
+    }
 }

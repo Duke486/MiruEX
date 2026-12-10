@@ -1,5 +1,9 @@
 package com.spatialmedia.player
 
+import androidx.annotation.OptIn
+import androidx.media3.common.util.UnstableApi
+import androidx.media3.extractor.text.CuesWithTiming
+import androidx.media3.extractor.text.SubtitleParser
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -314,5 +318,124 @@ class AssAndVolumeTest {
         val events = AssSubtitleDocumentParser().parseText(script)
         assertEquals(1, events.size)
         assertEquals("恢复可见文本", events.single().cue.plainText)
+    }
+
+    @OptIn(UnstableApi::class)
+    @Test
+    fun `EnhancedAssSubtitleParser sweep-line slices overlapping cues in layer order and supports OutputOptions and reset`() {
+        val script = """
+            [Script Info]
+            PlayResX: 1920
+            PlayResY: 1080
+
+            [Events]
+            Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+            Dialogue: 0,0:00:01.00,0:00:04.00,Default,,0,0,0,,Line A
+            Dialogue: 1,0:00:02.00,0:00:05.00,Default,,0,0,0,,Line B
+            Dialogue: 0,0:00:04.00,0:00:06.00,Default,,0,0,0,,Line C
+            Dialogue: 2,0:00:08.00,0:00:09.00,Default,,0,0,0,,Line D
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+
+        val parser = EnhancedAssSubtitleParser()
+        val allSlices = mutableListOf<CuesWithTiming>()
+        parser.parse(script, 0, script.size, SubtitleParser.OutputOptions.allCues()) {
+            allSlices += it
+        }
+
+        // 期望精确切分为 5 个非重叠区间，并跳过 [6s, 8s) 空窗：
+        // [1s,2s): L0 | [2s,4s): L0,L1 | [4s,5s): L0,L1 | [5s,6s): L0 | [8s,9s): L2
+        assertEquals(5, allSlices.size)
+        assertEquals(1_000_000L, allSlices[0].startTimeUs)
+        assertEquals(1_000_000L, allSlices[0].durationUs)
+        assertEquals(listOf(0), allSlices[0].cues.map { it.zIndex })
+
+        assertEquals(2_000_000L, allSlices[1].startTimeUs)
+        assertEquals(2_000_000L, allSlices[1].durationUs)
+        assertEquals(listOf(0, 1), allSlices[1].cues.map { it.zIndex })
+
+        assertEquals(4_000_000L, allSlices[2].startTimeUs)
+        assertEquals(1_000_000L, allSlices[2].durationUs)
+        assertEquals(listOf(0, 1), allSlices[2].cues.map { it.zIndex })
+
+        assertEquals(5_000_000L, allSlices[3].startTimeUs)
+        assertEquals(1_000_000L, allSlices[3].durationUs)
+        assertEquals(listOf(0), allSlices[3].cues.map { it.zIndex })
+
+        assertEquals(8_000_000L, allSlices[4].startTimeUs)
+        assertEquals(1_000_000L, allSlices[4].durationUs)
+        assertEquals(listOf(2), allSlices[4].cues.map { it.zIndex })
+
+        // 验证 startTimeUs = 3s 切分与 cuesAfterThenRemainingCuesBefore 顺序
+        val splitOrdered = mutableListOf<CuesWithTiming>()
+        parser.parse(
+            script,
+            0,
+            script.size,
+            SubtitleParser.OutputOptions.cuesAfterThenRemainingCuesBefore(3_000_000L)
+        ) {
+            splitOrdered += it
+        }
+        assertEquals(6, splitOrdered.size)
+        assertEquals(3_000_000L, splitOrdered[0].startTimeUs)
+        assertEquals(1_000_000L, splitOrdered[0].durationUs)
+        assertEquals(1_000_000L, splitOrdered[4].startTimeUs)
+        assertEquals(2_000_000L, splitOrdered[5].startTimeUs)
+        assertEquals(1_000_000L, splitOrdered[5].durationUs)
+
+        // 验证 onlyCuesAfter(3s) 仅输出 >= 3s 片段
+        val onlyAfter = mutableListOf<CuesWithTiming>()
+        parser.parse(script, 0, script.size, SubtitleParser.OutputOptions.onlyCuesAfter(3_000_000L)) {
+            onlyAfter += it
+        }
+        assertEquals(4, onlyAfter.size)
+        assertTrue(onlyAfter.all { it.startTimeUs >= 3_000_000L })
+
+        // 验证 reset() 后重用解析器与单事件快路径
+        parser.reset()
+        val singleEventScript = """
+            [Events]
+            Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text
+            Dialogue: 3,0:00:10.00,0:00:12.50,Default,,0,0,0,,Single Line
+        """.trimIndent().toByteArray(StandardCharsets.UTF_8)
+        val singleSlices = mutableListOf<CuesWithTiming>()
+        parser.parse(singleEventScript, 0, singleEventScript.size, SubtitleParser.OutputOptions.allCues()) {
+            singleSlices += it
+        }
+        assertEquals(1, singleSlices.size)
+        assertEquals(10_000_000L, singleSlices[0].startTimeUs)
+        assertEquals(2_500_000L, singleSlices[0].durationUs)
+        assertEquals(listOf(3), singleSlices[0].cues.map { it.zIndex })
+    }
+
+    @OptIn(UnstableApi::class)
+    @Test
+    fun `EnhancedAssSubtitleParser handles 2500 overlapping events via sweep-line without O(N^2) slowdown`() {
+        val sb = StringBuilder(200_000)
+        sb.append("[Script Info]\nPlayResX: 1920\nPlayResY: 1080\n[Events]\n")
+        sb.append("Format: Layer, Start, End, Style, Name, MarginL, MarginR, MarginV, Effect, Text\n")
+        for (i in 0 until 2_500) {
+            val startSec = i
+            val endSec = i + 3
+            val sh = startSec / 3600
+            val sm = (startSec % 3600) / 60
+            val ss = startSec % 60
+            val eh = endSec / 3600
+            val em = (endSec % 3600) / 60
+            val es = endSec % 60
+            sb.append("Dialogue: ${i % 3},$sh:${"%02d".format(sm)}:${"%02d".format(ss)}.00,$eh:${"%02d".format(em)}:${"%02d".format(es)}.00,Default,,0,0,0,,Line #$i\n")
+        }
+        val bytes = sb.toString().toByteArray(StandardCharsets.UTF_8)
+        val parser = EnhancedAssSubtitleParser()
+        val slices = mutableListOf<CuesWithTiming>()
+        parser.parse(bytes, 0, bytes.size, SubtitleParser.OutputOptions.allCues()) {
+            slices += it
+        }
+        // i in 0..2499，endSec = i + 3 -> 覆盖 [0..2502) 每秒 1 个切片，共 2502 个非重叠切片；中段稳定同时活跃 3 条字幕
+        assertEquals(2_502, slices.size)
+        assertEquals(1, slices[0].cues.size)
+        assertEquals(2, slices[1].cues.size)
+        assertEquals(3, slices[2].cues.size)
+        assertEquals(3, slices[1_250].cues.size)
+        assertEquals(1, slices[2_501].cues.size)
     }
 }

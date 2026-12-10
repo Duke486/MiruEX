@@ -521,6 +521,16 @@ object AmbientGlowTextureSynthesizer {
 
     private val defaultLut64 = PrecomputedLut(TEXTURE_SIZE)
 
+    private class GridScratch {
+        val gR = FloatArray(9)
+        val gG = FloatArray(9)
+        val gB = FloatArray(9)
+    }
+
+    private val gridScratchLocal = object : ThreadLocal<GridScratch>() {
+        override fun initialValue(): GridScratch = GridScratch()
+    }
+
     /**
      * 热路径零分配：将 8 区域氛围调色板直接写入 `SceneTexture.update()` 所需的 Direct RGBA `ByteBuffer`。
      */
@@ -529,30 +539,56 @@ object AmbientGlowTextureSynthesizer {
         isVideoMode: Boolean,
         outRgba: ByteBuffer
     ) {
-        val lut = defaultLut64
+        renderIntoRgbaBuffer(palette, isVideoMode, outRgba, defaultLut64)
+    }
+
+    private fun renderIntoRgbaBuffer(
+        palette: AmbientGlowPalette,
+        isVideoMode: Boolean,
+        outRgba: ByteBuffer,
+        lut: PrecomputedLut
+    ) {
         // 对齐 YouTube 暗调克制辉光：低明度高色纯度柔和包裹银幕，绝不发亮抢戏
         val gain = if (isVideoMode) 0.44f else 0.48f
 
-        // 构造 3×3 方向色网格（中心格仅被银幕挖孔遮挡，取四边平滑均值以保过渡连续）
+        // 构造 3×3 方向色网格（中心格仅被银幕挖孔遮挡，取四边平滑均值以保过渡连续；复用线程局部缓冲零分配）
         val centerR = (palette.topCenter.r + palette.bottomCenter.r + palette.midLeft.r + palette.midRight.r) * 0.25f
         val centerG = (palette.topCenter.g + palette.bottomCenter.g + palette.midLeft.g + palette.midRight.g) * 0.25f
         val centerB = (palette.topCenter.b + palette.bottomCenter.b + palette.midLeft.b + palette.midRight.b) * 0.25f
 
-        val gR = floatArrayOf(
-            palette.topLeft.r, palette.topCenter.r, palette.topRight.r,
-            palette.midLeft.r, centerR, palette.midRight.r,
-            palette.bottomLeft.r, palette.bottomCenter.r, palette.bottomRight.r
-        )
-        val gG = floatArrayOf(
-            palette.topLeft.g, palette.topCenter.g, palette.topRight.g,
-            palette.midLeft.g, centerG, palette.midRight.g,
-            palette.bottomLeft.g, palette.bottomCenter.g, palette.bottomRight.g
-        )
-        val gB = floatArrayOf(
-            palette.topLeft.b, palette.topCenter.b, palette.topRight.b,
-            palette.midLeft.b, centerB, palette.midRight.b,
-            palette.bottomLeft.b, palette.bottomCenter.b, palette.bottomRight.b
-        )
+        val scratch = gridScratchLocal.get()!!
+        val gR = scratch.gR
+        gR[0] = palette.topLeft.r
+        gR[1] = palette.topCenter.r
+        gR[2] = palette.topRight.r
+        gR[3] = palette.midLeft.r
+        gR[4] = centerR
+        gR[5] = palette.midRight.r
+        gR[6] = palette.bottomLeft.r
+        gR[7] = palette.bottomCenter.r
+        gR[8] = palette.bottomRight.r
+
+        val gG = scratch.gG
+        gG[0] = palette.topLeft.g
+        gG[1] = palette.topCenter.g
+        gG[2] = palette.topRight.g
+        gG[3] = palette.midLeft.g
+        gG[4] = centerG
+        gG[5] = palette.midRight.g
+        gG[6] = palette.bottomLeft.g
+        gG[7] = palette.bottomCenter.g
+        gG[8] = palette.bottomRight.g
+
+        val gB = scratch.gB
+        gB[0] = palette.topLeft.b
+        gB[1] = palette.topCenter.b
+        gB[2] = palette.topRight.b
+        gB[3] = palette.midLeft.b
+        gB[4] = centerB
+        gB[5] = palette.midRight.b
+        gB[6] = palette.bottomLeft.b
+        gB[7] = palette.bottomCenter.b
+        gB[8] = palette.bottomRight.b
 
         outRgba.clear()
         val count = lut.count
@@ -599,11 +635,14 @@ object AmbientGlowTextureSynthesizer {
         isVideoMode: Boolean,
         size: Int = TEXTURE_SIZE
     ): IntArray {
-        val buf = ByteBuffer.allocate(TEXTURE_BYTE_COUNT)
-        renderIntoRgbaBuffer(palette, isVideoMode, buf)
-        val out = IntArray(TEXTURE_SIZE * TEXTURE_SIZE)
+        require(size >= 2) { "Glow texture size must be >= 2, got $size" }
+        val lut = if (size == TEXTURE_SIZE) defaultLut64 else PrecomputedLut(size)
+        val pixelCount = size * size
+        val buf = ByteBuffer.allocate(pixelCount * 4)
+        renderIntoRgbaBuffer(palette, isVideoMode, buf, lut)
+        val out = IntArray(pixelCount)
         var p = 0
-        for (i in out.indices) {
+        for (i in 0 until pixelCount) {
             val r = buf.get(p).toInt() and 0xFF
             val g = buf.get(p + 1).toInt() and 0xFF
             val b = buf.get(p + 2).toInt() and 0xFF
@@ -611,7 +650,7 @@ object AmbientGlowTextureSynthesizer {
             out[i] = (a shl 24) or (r shl 16) or (g shl 8) or b
             p += 4
         }
-        return if (size == TEXTURE_SIZE) out else out
+        return out
     }
 
     private fun smoothstep(edge0: Float, edge1: Float, x: Float): Float {
@@ -669,6 +708,7 @@ class SpatialEnvironment3DManager(
 ) {
     private var activeMode: EnvironmentMode? = null
     private var lastIsVrVideoPlaying: Boolean = false
+    private var hasOverriddenLighting: Boolean = false
     @Volatile
     private var ambientVisible: Boolean = false
     @Volatile
@@ -712,6 +752,7 @@ class SpatialEnvironment3DManager(
                     scene.setPassthroughLUT(null)
                     scene.enablePassthrough(true)
                     scene.setBackfillColor(Color4(0f, 0f, 0f, 0f))
+                    restoreDefaultLightingIfNeeded()
                 }
             }
             EnvironmentMode.MR_DIMMED_PASSTHROUGH -> {
@@ -724,6 +765,7 @@ class SpatialEnvironment3DManager(
                     scene.enablePassthrough(true)
                     scene.setPassthroughLUT(lut)
                     scene.setBackfillColor(Color4(0f, 0f, 0f, 0f))
+                    restoreDefaultLightingIfNeeded()
                 }
             }
             EnvironmentMode.VR_AMBIENT -> {
@@ -744,6 +786,7 @@ class SpatialEnvironment3DManager(
                         Vector3(0.0f, 1.0f, 0.0f),
                         0.0f
                     )
+                    hasOverriddenLighting = true
                 }
                 ambientVisible = shouldShowAmbient
                 if (shouldShowAmbient) {
@@ -891,6 +934,17 @@ class SpatialEnvironment3DManager(
         )
         rig.updateGlowTextureInPlace(uploadBuffer)
         return true
+    }
+
+    private fun restoreDefaultLightingIfNeeded() {
+        if (!hasOverriddenLighting) return
+        scene.setLightingEnvironment(
+            DEFAULT_MR_AMBIENT_COLOR,
+            DEFAULT_MR_SUN_COLOR,
+            DEFAULT_MR_SUN_DIRECTION,
+            DEFAULT_MR_ENV_INTENSITY
+        )
+        hasOverriddenLighting = false
     }
 
     fun destroy() {
@@ -1184,6 +1238,11 @@ class SpatialEnvironment3DManager(
 
     companion object {
         private const val VOID_DOME_RADIUS_M = 36.0f
+        // 切出 VR_AMBIENT 回到透视/暗化透视时恢复明亮中性环境光，防止 AvatarSystem 手柄与虚拟手被暗场光照锁死发黑
+        private val DEFAULT_MR_AMBIENT_COLOR = Vector3(0.45f, 0.45f, 0.45f)
+        private val DEFAULT_MR_SUN_COLOR = Vector3(0.95f, 0.95f, 0.95f)
+        private val DEFAULT_MR_SUN_DIRECTION = Vector3(0.25f, 0.90f, 0.35f)
+        private const val DEFAULT_MR_ENV_INTENSITY = 1.0f
         // 位于主银幕/微曲画廊后方 55cm 处：远离视频挖孔层（零深度冲突），同时在 36m 黑场球幕内拥有极大安全余量
         private const val BACKDROP_DEPTH_BEHIND_SCREEN_M = 0.55f
         // YouTube 氛围模式长缓动参数：

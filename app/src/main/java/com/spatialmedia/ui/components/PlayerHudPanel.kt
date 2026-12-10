@@ -1,7 +1,7 @@
 package com.spatialmedia.ui.components
 
 import androidx.compose.animation.animateColorAsState
-import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
@@ -92,6 +92,7 @@ import androidx.compose.ui.geometry.Offset
 import androidx.compose.ui.geometry.Size
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.StrokeCap
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.text.font.FontWeight
@@ -188,8 +189,21 @@ fun PlayerHudPanel(
         return
     }
 
-    var isScrubbing by remember { mutableStateOf(false) }
-    var scrubPositionMs by remember { mutableFloatStateOf(0f) }
+    val activePlaybackKey = playerState.activeSpec?.let {
+        "${it.itemId}:${it.mediaSourceId}:${it.playSessionId}"
+    }
+    var isScrubbing by remember(
+        activePlaybackKey,
+        cinemaState.playerHudVisible,
+        cinemaState.playerHudLocked,
+        cinemaState.microScrubState.isActive
+    ) { mutableStateOf(false) }
+    var scrubPositionMs by remember(
+        activePlaybackKey,
+        cinemaState.playerHudVisible,
+        cinemaState.playerHudLocked,
+        cinemaState.microScrubState.isActive
+    ) { mutableFloatStateOf(0f) }
     val handMode = cinemaState.isHandTrackingActive
 
     val durationMs = playerState.durationMs.coerceAtLeast(1L)
@@ -832,7 +846,16 @@ private fun AudioTrackColumn(
     val canScroll by remember {
         derivedStateOf { listState.canScrollForward || listState.canScrollBackward }
     }
-    LaunchedEffect(tracks.size) {
+    val selectedTrackId = tracks.firstOrNull { it.isSelected }?.id
+    val audioTrackKeys = remember(tracks) {
+        val seenCounts = HashMap<String, Int>(tracks.size)
+        tracks.map { track ->
+            val occ = seenCounts.getOrDefault(track.id, 0)
+            seenCounts[track.id] = occ + 1
+            if (occ == 0) "aud_${track.id}" else "aud_${track.id}#$occ"
+        }
+    }
+    LaunchedEffect(tracks.size, tracks.firstOrNull()?.id, selectedTrackId) {
         val selectedIdx = tracks.indexOfFirst { it.isSelected }
         if (selectedIdx > 2) {
             listState.scrollToItem((selectedIdx - 1).coerceAtLeast(0))
@@ -882,7 +905,7 @@ private fun AudioTrackColumn(
                 ) {
                     itemsIndexed(
                         items = tracks,
-                        key = { idx, track -> "aud_${idx}_${track.id}" }
+                        key = { idx, _ -> audioTrackKeys[idx] }
                     ) { idx, track ->
                         val formatted = remember(track) {
                             TrackDisplayFormatter.formatTrackForUi(
@@ -916,8 +939,17 @@ private fun SubtitleTrackColumn(
         derivedStateOf { listState.canScrollForward || listState.canScrollBackward }
     }
     val noneSelected = tracks.none { it.isSelected }
+    val selectedTrackId = tracks.firstOrNull { it.isSelected }?.id
+    val subtitleTrackKeys = remember(tracks) {
+        val seenCounts = HashMap<String, Int>(tracks.size)
+        tracks.map { track ->
+            val occ = seenCounts.getOrDefault(track.id, 0)
+            seenCounts[track.id] = occ + 1
+            if (occ == 0) "sub_${track.id}" else "sub_${track.id}#$occ"
+        }
+    }
 
-    LaunchedEffect(tracks.size) {
+    LaunchedEffect(tracks.size, tracks.firstOrNull()?.id, selectedTrackId) {
         val selectedIdx = tracks.indexOfFirst { it.isSelected }
         if (selectedIdx > 1) {
             listState.scrollToItem(selectedIdx.coerceAtLeast(0))
@@ -964,7 +996,7 @@ private fun SubtitleTrackColumn(
 
                 itemsIndexed(
                     items = tracks,
-                    key = { idx, track -> "sub_${idx}_${track.id}" }
+                    key = { idx, _ -> subtitleTrackKeys[idx] }
                 ) { idx, track ->
                     val formatted = remember(track) {
                         TrackDisplayFormatter.formatTrackForUi(
@@ -1310,9 +1342,10 @@ private fun DisplayInspectorSheet(
             selectedTab = clampedSelectedTab
         }
     }
+    val latestOnSetVrStereoCompareOriginal by rememberUpdatedState(onSetVrStereoCompareOriginal)
     DisposableEffect(Unit) {
         onDispose {
-            onSetVrStereoCompareOriginal(false)
+            latestOnSetVrStereoCompareOriginal(false)
         }
     }
 
@@ -2262,6 +2295,15 @@ private fun PlaybackQueueInspectorSheet(
         onClose = onClose
     ) {
         val gridState = rememberLazyGridState()
+        val queueItemKeys = remember(queue) {
+            val seenCounts = HashMap<String, Int>(queue.size)
+            queue.map { entry ->
+                val baseId = entry.item.id
+                val occ = seenCounts.getOrDefault(baseId, 0)
+                seenCounts[baseId] = occ + 1
+                if (occ == 0) "q_$baseId" else "q_${baseId}#$occ"
+            }
+        }
         if (usingUnifiedQueue) {
             LaunchedEffect(currentIndex, queue.size) {
                 if (currentIndex in queue.indices) {
@@ -2298,7 +2340,7 @@ private fun PlaybackQueueInspectorSheet(
                 if (usingUnifiedQueue) {
                     gridItemsIndexed(
                         items = queue,
-                        key = { idx, entry -> "q_${idx}_${entry.item.id}" }
+                        key = { idx, _ -> queueItemKeys[idx] }
                     ) { idx, entry ->
                         QueueGridItemCard(
                             indexNumber = idx + 1,
@@ -3061,10 +3103,10 @@ private fun HandTrackingProgressSlider(
     onValueChangeFinished: () -> Unit,
     modifier: Modifier = Modifier
 ) {
-    val thumbSize by animateDpAsState(
-        targetValue = if (isScrubbing) 28.dp else 24.dp,
+    val thumbScale by animateFloatAsState(
+        targetValue = if (isScrubbing) 1f else (24f / 28f),
         animationSpec = tween(110),
-        label = "handHudSliderThumbSize"
+        label = "handHudSliderThumbScale"
     )
     Slider(
         value = value,
@@ -3087,7 +3129,11 @@ private fun HandTrackingProgressSlider(
                 }
                 Box(
                     modifier = Modifier
-                        .size(thumbSize)
+                        .size(28.dp)
+                        .graphicsLayer {
+                            scaleX = thumbScale
+                            scaleY = thumbScale
+                        }
                         .clip(CircleShape)
                         .background(Color.White)
                         .border(1.2.dp, Color(0x520E121B), CircleShape)

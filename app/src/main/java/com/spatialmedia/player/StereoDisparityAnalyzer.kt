@@ -274,16 +274,26 @@ object VideoStereoShaderMath {
  */
 class StereoDisparityAnalyzer {
 
-    // 预分配复用缓冲区（128 KB），保证 10-12Hz 采样与匹配零逐帧堆分配
+    // 预分配复用缓冲区（零逐帧堆分配）：左右眼灰度、Sobel-X 梯度及 2D 积分图（Double 精确表示 34-bit 整数和，0-ULP 等价）
     private val leftLuma = FloatArray(ROI_EYE_PIXELS)
     private val rightLuma = FloatArray(ROI_EYE_PIXELS)
     private val leftGradX = FloatArray(ROI_EYE_PIXELS)
     private val rightGradX = FloatArray(ROI_EYE_PIXELS)
 
-    // 粗搜网格评分复用缓存（最大支持 512 候选点）
+    private val leftLumaSat = DoubleArray(SAT_SIZE)
+    private val leftLumaSqSat = DoubleArray(SAT_SIZE)
+    private val rightLumaSat = DoubleArray(SAT_SIZE)
+    private val rightLumaSqSat = DoubleArray(SAT_SIZE)
+    private val leftGradSat = DoubleArray(SAT_SIZE)
+    private val leftGradSqSat = DoubleArray(SAT_SIZE)
+    private val rightGradSat = DoubleArray(SAT_SIZE)
+    private val rightGradSqSat = DoubleArray(SAT_SIZE)
+
+    // 粗搜网格评分与 LRC 1D 扫描评分复用缓存
     private val coarseScores = FloatArray(MAX_COARSE_CELLS)
     private val coarseDisps = IntArray(MAX_COARSE_CELLS)
     private val coarseDys = IntArray(MAX_COARSE_CELLS)
+    private val lrcScores = FloatArray(ROI_EYE_WIDTH)
 
     // 3×4 自动对焦原始可靠区与中心走廊筛选后复用缓存（零逐帧堆分配）
     private val rawColScratch = IntArray(AUTOFOCUS_PATCH_COUNT)
@@ -354,7 +364,77 @@ class StereoDisparityAnalyzer {
                         (rightLuma[up + xm] + 2f * rightLuma[mid + xm] + rightLuma[dn + xm])
             }
         }
+
+        // 单趟构建 8 张 2D 积分图（L/R × {luma, luma^2, gradX, gradX^2}），使任意块均值/方差与低纹理剔除均为 O(1)
+        buildIntegralImages()
         return true
+    }
+
+    private fun buildIntegralImages() {
+        val llSrc = leftLuma
+        val rlSrc = rightLuma
+        val lgSrc = leftGradX
+        val rgSrc = rightGradX
+
+        val llSat = leftLumaSat
+        val llSqSat = leftLumaSqSat
+        val rlSat = rightLumaSat
+        val rlSqSat = rightLumaSqSat
+        val lgSat = leftGradSat
+        val lgSqSat = leftGradSqSat
+        val rgSat = rightGradSat
+        val rgSqSat = rightGradSqSat
+
+        for (y in 0 until ROI_EYE_HEIGHT) {
+            val srcRow = y * ROI_EYE_WIDTH
+            val prevSatRow = y * SAT_STRIDE
+            val curSatRow = (y + 1) * SAT_STRIDE
+
+            var runLL = 0.0
+            var runLL2 = 0.0
+            var runRL = 0.0
+            var runRL2 = 0.0
+            var runLG = 0.0
+            var runLG2 = 0.0
+            var runRG = 0.0
+            var runRG2 = 0.0
+
+            for (x in 0 until ROI_EYE_WIDTH) {
+                val srcIdx = srcRow + x
+                val prevCol = prevSatRow + x + 1
+                val curCol = curSatRow + x + 1
+
+                val ll = llSrc[srcIdx].toDouble()
+                runLL += ll
+                runLL2 += ll * ll
+                llSat[curCol] = llSat[prevCol] + runLL
+                llSqSat[curCol] = llSqSat[prevCol] + runLL2
+
+                val rl = rlSrc[srcIdx].toDouble()
+                runRL += rl
+                runRL2 += rl * rl
+                rlSat[curCol] = rlSat[prevCol] + runRL
+                rlSqSat[curCol] = rlSqSat[prevCol] + runRL2
+
+                val lg = lgSrc[srcIdx].toDouble()
+                runLG += lg
+                runLG2 += lg * lg
+                lgSat[curCol] = lgSat[prevCol] + runLG
+                lgSqSat[curCol] = lgSqSat[prevCol] + runLG2
+
+                val rg = rgSrc[srcIdx].toDouble()
+                runRG += rg
+                runRG2 += rg * rg
+                rgSat[curCol] = rgSat[prevCol] + runRG
+                rgSqSat[curCol] = rgSqSat[prevCol] + runRG2
+            }
+        }
+    }
+
+    private fun rectSum(sat: DoubleArray, x0: Int, y0: Int, x1: Int, y1: Int): Double {
+        val r0 = y0 * SAT_STRIDE
+        val r1 = y1 * SAT_STRIDE
+        return sat[r1 + x1] - sat[r1 + x0] - sat[r0 + x1] + sat[r0 + x0]
     }
 
     /**
@@ -748,6 +828,7 @@ class StereoDisparityAnalyzer {
 
     /**
      * 固定左眼模板 `(lx0, ly0)` 在右眼同一对齐行 `ry0` 上逐像素搜索最佳视差 `d_LR = lx0 - rx`。
+     * 左眼模板的亮度/梯度均值与方差仅在循环外计算一次，并复用扫描评分缓存完成亚像素拟合。
      */
     private fun searchFixedLeftDisparityPx(
         lx0: Int,
@@ -763,10 +844,54 @@ class StereoDisparityAnalyzer {
         val dHiBound = minOf(maxDispPx, lx0 - 1)
         if (dLoBound > dHiBound) return Float.NaN
 
+        val invN = 1.0 / (bw * bh).toDouble()
+        val lx1 = lx0 + bw
+        val ly1 = ly0 + bh
+        val meanLL = rectSum(leftLumaSat, lx0, ly0, lx1, ly1) * invN
+        val varLL = rectSum(leftLumaSqSat, lx0, ly0, lx1, ly1) * invN - meanLL * meanLL
+        if (varLL < MIN_BLOCK_LUMA_VAR) return Float.NaN
+
+        val meanLG = rectSum(leftGradSat, lx0, ly0, lx1, ly1) * invN
+        val varLG = rectSum(leftGradSqSat, lx0, ly0, lx1, ly1) * invN - meanLG * meanLG
+        if (varLG < MIN_BLOCK_GRAD_X_VAR) return Float.NaN
+
+        val ry1 = ry0 + bh
         var bestD = dLoBound
         var bestS = -2f
+        val scores = lrcScores
         for (d in dLoBound..dHiBound) {
-            val s = hybridZncc(lx0, ly0, lx0 - d, ry0, bw, bh)
+            val rx0 = lx0 - d
+            val rx1 = rx0 + bw
+            val meanRL = rectSum(rightLumaSat, rx0, ry0, rx1, ry1) * invN
+            val varRL = rectSum(rightLumaSqSat, rx0, ry0, rx1, ry1) * invN - meanRL * meanRL
+            val s = if (varRL < MIN_BLOCK_LUMA_VAR) {
+                INVALID_SCORE_SENTINEL
+            } else {
+                val meanRG = rectSum(rightGradSat, rx0, ry0, rx1, ry1) * invN
+                val varRG = rectSum(rightGradSqSat, rx0, ry0, rx1, ry1) * invN - meanRG * meanRG
+                if (varRG < MIN_BLOCK_GRAD_X_VAR) {
+                    INVALID_SCORE_SENTINEL
+                } else {
+                    hybridZnccWithPrecomputedStats(
+                        lx0 = lx0,
+                        ly0 = ly0,
+                        rx0 = rx0,
+                        ry0 = ry0,
+                        bw = bw,
+                        bh = bh,
+                        invN = invN,
+                        meanLL = meanLL,
+                        varLL = varLL,
+                        meanLG = meanLG,
+                        varLG = varLG,
+                        meanRL = meanRL,
+                        varRL = varRL,
+                        meanRG = meanRG,
+                        varRG = varRG
+                    )
+                }
+            }
+            scores[d - dLoBound] = s
             if (s > bestS) {
                 bestS = s
                 bestD = d
@@ -775,8 +900,8 @@ class StereoDisparityAnalyzer {
         if (bestS <= INVALID_SCORE_SENTINEL) return Float.NaN
 
         val sub = if (bestD - 1 >= dLoBound && bestD + 1 <= dHiBound) {
-            val sp = hybridZncc(lx0, ly0, lx0 - (bestD - 1), ry0, bw, bh)
-            val sn = hybridZncc(lx0, ly0, lx0 - (bestD + 1), ry0, bw, bh)
+            val sp = scores[bestD - 1 - dLoBound]
+            val sn = scores[bestD + 1 - dLoBound]
             if (sp > INVALID_SCORE_SENTINEL && sn > INVALID_SCORE_SENTINEL && bestS >= sp && bestS >= sn) {
                 parabolicOffset(sp, bestS, sn)
             } else {
@@ -791,6 +916,7 @@ class StereoDisparityAnalyzer {
     /**
      * 固定右眼模板 `(rx0, ry0)` 在左眼同一对齐行 `ly0` 上逐像素反向搜索最佳左眼位置，返回 `d_RL = rx0 - lx`
      * （与正向 `d_LR = lx - rx` 符号互反，完全一致时 `d_LR + d_RL == 0`）。
+     * 右眼模板的亮度/梯度均值与方差仅在循环外计算一次，并复用扫描评分缓存完成亚像素拟合。
      */
     private fun searchFixedRightReverseDisparityPx(
         rx0: Int,
@@ -806,10 +932,53 @@ class StereoDisparityAnalyzer {
         val lxHiBound = minOf(maxXLimit, rx0 + maxDispPx)
         if (lxLoBound > lxHiBound) return Float.NaN
 
+        val invN = 1.0 / (bw * bh).toDouble()
+        val rx1 = rx0 + bw
+        val ry1 = ry0 + bh
+        val meanRL = rectSum(rightLumaSat, rx0, ry0, rx1, ry1) * invN
+        val varRL = rectSum(rightLumaSqSat, rx0, ry0, rx1, ry1) * invN - meanRL * meanRL
+        if (varRL < MIN_BLOCK_LUMA_VAR) return Float.NaN
+
+        val meanRG = rectSum(rightGradSat, rx0, ry0, rx1, ry1) * invN
+        val varRG = rectSum(rightGradSqSat, rx0, ry0, rx1, ry1) * invN - meanRG * meanRG
+        if (varRG < MIN_BLOCK_GRAD_X_VAR) return Float.NaN
+
+        val ly1 = ly0 + bh
         var bestLx = lxLoBound
         var bestS = -2f
+        val scores = lrcScores
         for (lx in lxLoBound..lxHiBound) {
-            val s = hybridZncc(lx, ly0, rx0, ry0, bw, bh)
+            val lx1 = lx + bw
+            val meanLL = rectSum(leftLumaSat, lx, ly0, lx1, ly1) * invN
+            val varLL = rectSum(leftLumaSqSat, lx, ly0, lx1, ly1) * invN - meanLL * meanLL
+            val s = if (varLL < MIN_BLOCK_LUMA_VAR) {
+                INVALID_SCORE_SENTINEL
+            } else {
+                val meanLG = rectSum(leftGradSat, lx, ly0, lx1, ly1) * invN
+                val varLG = rectSum(leftGradSqSat, lx, ly0, lx1, ly1) * invN - meanLG * meanLG
+                if (varLG < MIN_BLOCK_GRAD_X_VAR) {
+                    INVALID_SCORE_SENTINEL
+                } else {
+                    hybridZnccWithPrecomputedStats(
+                        lx0 = lx,
+                        ly0 = ly0,
+                        rx0 = rx0,
+                        ry0 = ry0,
+                        bw = bw,
+                        bh = bh,
+                        invN = invN,
+                        meanLL = meanLL,
+                        varLL = varLL,
+                        meanLG = meanLG,
+                        varLG = varLG,
+                        meanRL = meanRL,
+                        varRL = varRL,
+                        meanRG = meanRG,
+                        varRG = varRG
+                    )
+                }
+            }
+            scores[lx - lxLoBound] = s
             if (s > bestS) {
                 bestS = s
                 bestLx = lx
@@ -818,8 +987,8 @@ class StereoDisparityAnalyzer {
         if (bestS <= INVALID_SCORE_SENTINEL) return Float.NaN
 
         val sub = if (bestLx - 1 >= lxLoBound && bestLx + 1 <= lxHiBound) {
-            val sp = hybridZncc(bestLx - 1, ly0, rx0, ry0, bw, bh)
-            val sn = hybridZncc(bestLx + 1, ly0, rx0, ry0, bw, bh)
+            val sp = scores[bestLx - 1 - lxLoBound]
+            val sn = scores[bestLx + 1 - lxLoBound]
             if (sp > INVALID_SCORE_SENTINEL && sn > INVALID_SCORE_SENTINEL && bestS >= sp && bestS >= sn) {
                 parabolicOffset(sp, bestS, sn)
             } else {
@@ -833,7 +1002,8 @@ class StereoDisparityAnalyzer {
 
     /**
      * 面向真实室内柔焦视频调优的动态权重 Luma + 水平 Sobel-X 梯度联合 ZNCC：
-     * - 全程 `Double` 标量累加，杜绝大块平方和单精度浮点抵消误差；
+     * - 通过 O(1) 2D 积分图即时校验左右块亮度与梯度方差并剔除低纹理块，仅在双侧均过门限时执行内层互相关累加；
+     * - 全程 `Double` 标量累加，与逐像素重算保持 0-ULP 数学等价；
      * - 亮度方差门限 `9.0`（std >= 3.0）与水平 Sobel-X 梯度方差门限 `16.0`（RMS >= 4.0），
      *   仍可稳定剔除纯白/纯黑墙面与纯横条纹孔径歧义，同时放行室内柔焦人脸皮肤；
      * - 动态权重：当 `varLG >= 36.0 && varRG >= 36.0` 使用 `0.65 * znccL + 0.35 * znccG`，
@@ -848,16 +1018,64 @@ class StereoDisparityAnalyzer {
         bw: Int,
         bh: Int
     ): Float {
-        var sumLL = 0.0
-        var sumRL = 0.0
-        var sumLL2 = 0.0
-        var sumRL2 = 0.0
-        var sumLRL = 0.0
+        val invN = 1.0 / (bw * bh).toDouble()
+        val lx1 = lx0 + bw
+        val ly1 = ly0 + bh
+        val meanLL = rectSum(leftLumaSat, lx0, ly0, lx1, ly1) * invN
+        val varLL = rectSum(leftLumaSqSat, lx0, ly0, lx1, ly1) * invN - meanLL * meanLL
+        if (varLL < MIN_BLOCK_LUMA_VAR) return INVALID_SCORE_SENTINEL
 
-        var sumLG = 0.0
-        var sumRG = 0.0
-        var sumLG2 = 0.0
-        var sumRG2 = 0.0
+        val rx1 = rx0 + bw
+        val ry1 = ry0 + bh
+        val meanRL = rectSum(rightLumaSat, rx0, ry0, rx1, ry1) * invN
+        val varRL = rectSum(rightLumaSqSat, rx0, ry0, rx1, ry1) * invN - meanRL * meanRL
+        if (varRL < MIN_BLOCK_LUMA_VAR) return INVALID_SCORE_SENTINEL
+
+        val meanLG = rectSum(leftGradSat, lx0, ly0, lx1, ly1) * invN
+        val varLG = rectSum(leftGradSqSat, lx0, ly0, lx1, ly1) * invN - meanLG * meanLG
+        if (varLG < MIN_BLOCK_GRAD_X_VAR) return INVALID_SCORE_SENTINEL
+
+        val meanRG = rectSum(rightGradSat, rx0, ry0, rx1, ry1) * invN
+        val varRG = rectSum(rightGradSqSat, rx0, ry0, rx1, ry1) * invN - meanRG * meanRG
+        if (varRG < MIN_BLOCK_GRAD_X_VAR) return INVALID_SCORE_SENTINEL
+
+        return hybridZnccWithPrecomputedStats(
+            lx0 = lx0,
+            ly0 = ly0,
+            rx0 = rx0,
+            ry0 = ry0,
+            bw = bw,
+            bh = bh,
+            invN = invN,
+            meanLL = meanLL,
+            varLL = varLL,
+            meanLG = meanLG,
+            varLG = varLG,
+            meanRL = meanRL,
+            varRL = varRL,
+            meanRG = meanRG,
+            varRG = varRG
+        )
+    }
+
+    private fun hybridZnccWithPrecomputedStats(
+        lx0: Int,
+        ly0: Int,
+        rx0: Int,
+        ry0: Int,
+        bw: Int,
+        bh: Int,
+        invN: Double,
+        meanLL: Double,
+        varLL: Double,
+        meanLG: Double,
+        varLG: Double,
+        meanRL: Double,
+        varRL: Double,
+        meanRG: Double,
+        varRG: Double
+    ): Float {
+        var sumLRL = 0.0
         var sumLRG = 0.0
 
         val lumaL = leftLuma
@@ -871,43 +1089,15 @@ class StereoDisparityAnalyzer {
             for (dx in 0 until bw) {
                 val iL = rowL + dx
                 val iR = rowR + dx
-
-                val ll = lumaL[iL].toDouble()
-                val rl = lumaR[iR].toDouble()
-                sumLL += ll
-                sumRL += rl
-                sumLL2 += ll * ll
-                sumRL2 += rl * rl
-                sumLRL += ll * rl
-
-                val lg = gradL[iL].toDouble()
-                val rg = gradR[iR].toDouble()
-                sumLG += lg
-                sumRG += rg
-                sumLG2 += lg * lg
-                sumRG2 += rg * rg
-                sumLRG += lg * rg
+                sumLRL += (lumaL[iL] * lumaR[iR]).toDouble()
+                sumLRG += (gradL[iL] * gradR[iR]).toDouble()
             }
         }
 
-        val invN = 1.0 / (bw * bh).toDouble()
-
-        val varLL = sumLL2 * invN - (sumLL * invN) * (sumLL * invN)
-        val varRL = sumRL2 * invN - (sumRL * invN) * (sumRL * invN)
-        if (varLL < MIN_BLOCK_LUMA_VAR || varRL < MIN_BLOCK_LUMA_VAR) {
-            return INVALID_SCORE_SENTINEL
-        }
-
-        val varLG = sumLG2 * invN - (sumLG * invN) * (sumLG * invN)
-        val varRG = sumRG2 * invN - (sumRG * invN) * (sumRG * invN)
-        if (varLG < MIN_BLOCK_GRAD_X_VAR || varRG < MIN_BLOCK_GRAD_X_VAR) {
-            return INVALID_SCORE_SENTINEL
-        }
-
-        val covL = sumLRL * invN - (sumLL * invN) * (sumRL * invN)
+        val covL = sumLRL * invN - meanLL * meanRL
         val znccL = (covL / sqrt(varLL * varRL)).coerceIn(-1.0, 1.0)
 
-        val covG = sumLRG * invN - (sumLG * invN) * (sumRG * invN)
+        val covG = sumLRG * invN - meanLG * meanRG
         val znccG = (covG / sqrt(varLG * varRG)).coerceIn(-1.0, 1.0)
 
         val wLuma: Double
@@ -970,6 +1160,9 @@ class StereoDisparityAnalyzer {
         const val DEG_PER_PX = DEG_PER_PX_X
 
         private const val ROI_EYE_PIXELS = ROI_EYE_WIDTH * ROI_EYE_HEIGHT
+        private const val SAT_STRIDE = ROI_EYE_WIDTH + 1
+        private const val SAT_HEIGHT = ROI_EYE_HEIGHT + 1
+        private const val SAT_SIZE = SAT_STRIDE * SAT_HEIGHT
 
         // 18 × 14 px（17.7° × 15.8°）特征区；收窄中心走廊 3×4=12 区（±9.8° 水平防贴耳误触，下探 -28° 锁近距）
         const val PATCH_WIDTH = 18

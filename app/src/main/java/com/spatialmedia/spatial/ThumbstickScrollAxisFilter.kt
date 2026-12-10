@@ -64,7 +64,7 @@ object ThumbstickScrollAxisFilter {
             deviceId = event.deviceId,
             rawH = rawH,
             rawV = rawV,
-            nowMs = System.currentTimeMillis()
+            nowMs = ControllerDriftFilter.monotonicNowMs()
         )
         val (cleanH, cleanV) = filterAxes(driftCleanH, driftCleanV)
 

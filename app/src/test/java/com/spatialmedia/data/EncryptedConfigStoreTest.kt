@@ -5,6 +5,7 @@ import com.spatialmedia.domain.ServerConfig
 import com.spatialmedia.domain.VrAutofocusConfig
 import com.spatialmedia.domain.VrAutofocusStrength
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
@@ -302,5 +303,66 @@ class EncryptedConfigStoreTest {
             (1..workerCount).map { "srv-$it" }.toSet(),
             finalConfig.servers.map { it.id }.toSet()
         )
+    }
+
+    @Test
+    fun `transient decrypt failure protects existing stored config from being overwritten`() {
+        val backing = linkedMapOf<String, String>()
+        var failDecrypt = false
+        val storage = object : KeyValueStorage {
+            override fun getString(key: String): String? {
+                val raw = backing[key] ?: return null
+                if (failDecrypt) {
+                    throw StorageDecryptException("Simulated transient AndroidKeyStore failure")
+                }
+                return raw
+            }
+
+            override fun putString(key: String, value: String) {
+                backing[key] = value
+            }
+        }
+
+        val initialStore = EncryptedConfigStore(storage)
+        initialStore.saveConfig(
+            AppSecretsConfig(
+                servers = listOf(
+                    ServerConfig(
+                        id = "srv-intact",
+                        name = "家庭 Emby",
+                        baseUrl = "http://192.168.1.50:8096",
+                        username = "owner"
+                    )
+                ),
+                activeServerId = "srv-intact",
+                tmdbApiKey = "keep-this-tmdb-key"
+            )
+        )
+
+        // 模拟冷启动遇到瞬时 Keystore 解密失败
+        failDecrypt = true
+        val coldStore = EncryptedConfigStore(storage)
+        val duringOutage = coldStore.loadConfig()
+        assertTrue(duringOutage.servers.isEmpty())
+        assertTrue(coldStore.isDecryptFailureActive)
+
+        // 解密失败期间触发局部更新与空白保存，均不得覆盖原有密文
+        coldStore.updateConfig { it.copy(hideControllersDuringPlayback = true) }
+        coldStore.setActiveServer("")
+        coldStore.saveConfig(AppSecretsConfig())
+
+        // Keystore 恢复后应能完整读取原有服务器与密钥
+        failDecrypt = false
+        val recovered = coldStore.loadConfig()
+        assertFalse(coldStore.isDecryptFailureActive)
+        assertEquals(1, recovered.servers.size)
+        assertEquals("srv-intact", recovered.activeServerId)
+        assertEquals("keep-this-tmdb-key", recovered.tmdbApiKey)
+
+        // 已成功加载后再发生瞬时解密失败，应返回最近一次有效配置缓存
+        failDecrypt = true
+        val cachedFallback = coldStore.loadConfig()
+        assertEquals("srv-intact", cachedFallback.activeServerId)
+        assertEquals("keep-this-tmdb-key", cachedFallback.tmdbApiKey)
     }
 }

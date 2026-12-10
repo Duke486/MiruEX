@@ -54,11 +54,18 @@ object ControllerDriftFilter {
     @Volatile
     private var config: ControllerAntiDriftConfig = ControllerAntiDriftConfig()
 
+    private val monotonicOriginNs: Long = System.nanoTime()
     private val entityHandMap = ConcurrentHashMap<Int, Boolean>() // entityId.toInt() -> isLeftHand
     private val latestAnalogSamples = ConcurrentHashMap<Int, AnalogStickSample>()
 
     private val leftPlaybackGuard = PlaybackHandGuard()
     private val rightPlaybackGuard = PlaybackHandGuard()
+
+    /**
+     * 严格单调递增毫秒时钟（基于 `System.nanoTime()`，免疫系统 NTP 校时回跳且 100% 兼容纯 JVM 单元测试）。
+     * 起始偏移 `+1_000_000L` 确保任意合法时间戳恒为正数，兼容以 `0L` 表示“未触发”的节流哨兵。
+     */
+    fun monotonicNowMs(): Long = (System.nanoTime() - monotonicOriginNs) / 1_000_000L + 1_000_000L
 
     fun updateConfig(newConfig: ControllerAntiDriftConfig) {
         config = newConfig.clamped()
@@ -76,21 +83,54 @@ object ControllerDriftFilter {
         entityId: Long,
         scrollX: Float,
         scrollY: Float,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = monotonicNowMs()
     ) {
         val sx = if (scrollX.isFinite()) scrollX.coerceIn(-1f, 1f) else 0f
         val sy = if (scrollY.isFinite()) scrollY.coerceIn(-1f, 1f) else 0f
         val mag = hypot(sx.toDouble(), sy.toDouble()).toFloat().coerceIn(0f, 1f)
-        latestAnalogSamples[entityId.toInt()] = AnalogStickSample(
+        val deviceId = entityId.toInt()
+        latestAnalogSamples[deviceId] = AnalogStickSample(
             x = sx,
             y = sy,
             magnitude = mag,
             timestampMs = nowMs
         )
+        val isLeft = entityHandMap[deviceId]
+        if (isLeft != null) {
+            val dzPercent = deadzonePercentForHand(isLeft)
+            if (mag <= 0.01f || (dzPercent in 1..99 && mag <= dzPercent / 100f)) {
+                notifyPlaybackStickObservedNeutral(isLeft)
+            }
+        }
     }
 
     fun clearAnalogScrollSample(entityId: Long) {
         latestAnalogSamples.remove(entityId.toInt())
+    }
+
+    /**
+     * Activity 销毁 / 空间会话关闭时清理实体句柄映射、模拟样本与播放态守卫，防止跨会话残留过期实体 ID。
+     */
+    fun resetSessionState() {
+        entityHandMap.clear()
+        latestAnalogSamples.clear()
+        resetPlaybackGuards(checkStuckOnEntry = false)
+    }
+
+    /**
+     * 当模拟摇杆路径观测到该手摇杆处于归中/死区内状态时，立即清除入场卡死检测（`needsEntryCheck`）
+     * 与卡死屏蔽（`stuckUntilNeutral`），防止随后射线离开视频面板回退至数字路径时误吞首次正常推杆。
+     */
+    fun notifyPlaybackStickObservedNeutral(isLeftHand: Boolean) {
+        synchronized(this) {
+            val guard = if (isLeftHand) leftPlaybackGuard else rightPlaybackGuard
+            if (guard.needsEntryCheck || guard.stuckUntilNeutral) {
+                guard.lastRawMask = 0
+                guard.activeSinceMs = 0L
+                guard.stuckUntilNeutral = false
+                guard.needsEntryCheck = false
+            }
+        }
     }
 
     /**
@@ -99,7 +139,7 @@ object ControllerDriftFilter {
      */
     fun readFreshAnalogStick(
         entityId: Long,
-        nowMs: Long = System.currentTimeMillis(),
+        nowMs: Long = monotonicNowMs(),
         ttlMs: Long = PLAYBACK_ANALOG_TTL_MS
     ): AnalogStickSample? {
         val sample = latestAnalogSamples[entityId.toInt()] ?: return null
@@ -132,7 +172,7 @@ object ControllerDriftFilter {
         deviceId: Int,
         rawH: Float,
         rawV: Float,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = monotonicNowMs()
     ): Pair<Float, Float> {
         val cfg = config
         if (!cfg.leftEnabled && !cfg.rightEnabled) return rawH to rawV
@@ -144,7 +184,7 @@ object ControllerDriftFilter {
 
         val deadzone = deadzonePercent / 100f
         val sample = latestAnalogSamples[deviceId]
-        val mag = if (sample != null && nowMs - sample.timestampMs <= ANALOG_SAMPLE_TTL_MS) {
+        val mag = if (sample != null && (nowMs - sample.timestampMs) in 0L..ANALOG_SAMPLE_TTL_MS) {
             sample.magnitude
         } else {
             val rawMag = hypot(rawH.toDouble(), rawV.toDouble()).toFloat()
@@ -167,7 +207,7 @@ object ControllerDriftFilter {
         hoveredEntityIds: Collection<Long>,
         deltaX: Float,
         deltaY: Float,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = monotonicNowMs()
     ): Boolean {
         val cfg = config
         if (!cfg.leftEnabled && !cfg.rightEnabled) return false
@@ -187,7 +227,7 @@ object ControllerDriftFilter {
                 continue
             }
             val sample = latestAnalogSamples[entityId.toInt()]
-            val mag = if (sample != null && nowMs - sample.timestampMs <= ANALOG_SAMPLE_TTL_MS) {
+            val mag = if (sample != null && (nowMs - sample.timestampMs) in 0L..ANALOG_SAMPLE_TTL_MS) {
                 sample.magnitude
             } else {
                 val rawMag = hypot(deltaX.toDouble(), deltaY.toDouble()).toFloat()
@@ -231,7 +271,7 @@ object ControllerDriftFilter {
         isLeftHand: Boolean,
         entityId: Long,
         rawDirMask: Int,
-        nowMs: Long = System.currentTimeMillis()
+        nowMs: Long = monotonicNowMs()
     ): Int {
         val deadzonePercent = deadzonePercentForHand(isLeftHand)
         if (deadzonePercent <= 0) return rawDirMask
@@ -262,7 +302,7 @@ object ControllerDriftFilter {
 
             // 若有近期模拟摇杆幅值样本，直接用精确死区比值裁决
             val sample = latestAnalogSamples[entityId.toInt()]
-            if (sample != null && nowMs - sample.timestampMs <= ANALOG_SAMPLE_TTL_MS) {
+            if (sample != null && (nowMs - sample.timestampMs) in 0L..ANALOG_SAMPLE_TTL_MS) {
                 if (sample.magnitude <= deadzonePercent / 100f) {
                     guard.lastRawMask = 0
                     guard.activeSinceMs = 0L

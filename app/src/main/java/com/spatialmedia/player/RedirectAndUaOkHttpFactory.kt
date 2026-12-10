@@ -341,7 +341,11 @@ object RedirectAndUaOkHttpFactory {
         }
     }
 
-    internal fun HttpUrl.toAuthority(): String = "${host.lowercase(Locale.US)}:$port"
+    internal fun HttpUrl.toAuthority(): String =
+        "${scheme.lowercase(Locale.US)}://${host.lowercase(Locale.US)}:$port"
+
+    private fun HttpUrl.toHostPort(): String =
+        "${host.lowercase(Locale.US)}:$port"
 
     internal fun isSensitiveHeader(name: String): Boolean =
         name.trim().lowercase(Locale.US) in SENSITIVE_HEADERS
@@ -692,6 +696,9 @@ object RedirectAndUaOkHttpFactory {
                     response
                 }
             } catch (io: IOException) {
+                if (chain.call().isCanceled()) {
+                    throw io
+                }
                 resolvedRedirects.remove(cacheKey, cached)
                 logger?.log(
                     TAG,
@@ -870,6 +877,7 @@ object RedirectAndUaOkHttpFactory {
 
             val credsForTarget = credentialsByAuthority[targetAuthority]
             val auxHeadersForTarget = auxiliaryOriginHeaders[targetAuthority]
+                ?: auxiliaryOriginHeaders[targetUrl.toHostPort()]
 
             // 跨域跳先彻底剥离所有入站敏感鉴权头，再按目标 authority 精确注入可信头
             if (!isSameOrigin) {

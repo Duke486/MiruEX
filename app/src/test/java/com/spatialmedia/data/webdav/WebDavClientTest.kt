@@ -406,4 +406,50 @@ class WebDavClientTest {
         assertEquals(6, results.size)
         assertTrue("并发数不应超过 2，实际观测峰值=${maxObservedInFlight.get()}", maxObservedInFlight.get() <= 2)
     }
+
+    @Test
+    fun `caps Digest stale=true retries and fails cleanly with 401 instead of looping forever`() = runTest {
+        mockServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return MockResponse()
+                    .setResponseCode(401)
+                    .addHeader(
+                        "WWW-Authenticate",
+                        """Digest realm="BrokenNAS", qop="auth", nonce="nonce-${System.nanoTime()}", stale=true, algorithm=MD5"""
+                    )
+            }
+        }
+
+        val client = WebDavClient(
+            server = serverConfig(username = "u", password = "p"),
+            okHttpClient = okHttpClient,
+            logger = logger
+        )
+
+        var thrown: WebDavException? = null
+        try {
+            client.propfind("/")
+        } catch (e: WebDavException) {
+            thrown = e
+        }
+
+        assertNotNull("持续返回 stale=true 时应终止并抛出 401 异常", thrown)
+        assertEquals(401, thrown!!.statusCode)
+        assertTrue(
+            "Digest stale=true 重试次数必须有上限（实际请求数=${mockServer.requestCount}）",
+            mockServer.requestCount in 2..4
+        )
+    }
+
+    @Test
+    fun `percentDecode preserves UTF-16 surrogate pairs such as emoji alongside percent-encoded bytes`() {
+        assertEquals(
+            "🎬 Movie 🚀+1.mkv",
+            WebDavClient.percentDecode("🎬%20Movie%20🚀+1.mkv")
+        )
+        assertEquals(
+            "/电影/🌌 星际 [4K].mkv",
+            WebDavClient.percentDecode("/%E7%94%B5%E5%BD%B1/🌌%20%E6%98%9F%E9%99%85%20%5B4K%5D.mkv")
+        )
+    }
 }

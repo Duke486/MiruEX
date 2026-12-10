@@ -35,6 +35,7 @@ import java.nio.FloatBuffer
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 
@@ -259,6 +260,9 @@ class VideoAmbientSurfaceTee private constructor(
 
     private val released = AtomicBoolean(false)
     private val fatalErrorNotified = AtomicBoolean(false)
+    private val mediaResetGeneration = AtomicLong(0L)
+    private var appliedResetGeneration: Long = 0L
+    private var consecutiveSwapFailures: Int = 0
     @Volatile
     private var hasLatchedFrame: Boolean = false
     @Volatile
@@ -366,6 +370,7 @@ class VideoAmbientSurfaceTee private constructor(
             pendingPostSeekInstantSnap.set(false)
             workerHandler.post {
                 if (released.get()) return@post
+                applyPendingMediaResetIfNeededLocked()
                 autofocusController.reset()
                 stereoPboPrimed = false
                 stereoPboWriteSlot = 0
@@ -401,6 +406,7 @@ class VideoAmbientSurfaceTee private constructor(
             pendingPostSeekInstantSnap.set(false)
             workerHandler.post {
                 if (released.get()) return@post
+                applyPendingMediaResetIfNeededLocked()
                 autofocusController.reset()
                 stereoPboPrimed = false
                 stereoPboWriteSlot = 0
@@ -414,19 +420,28 @@ class VideoAmbientSurfaceTee private constructor(
                 }
             }
         } else {
-            val shouldInstantSnap = !prev.enabled || prev.strength != config.strength
+            // 仅在首次开启近距自动对焦时同步瞬时归位；强度滑块切换走异步 PBO，彻底消除滑块每步同步 glReadPixels 导致的 GPU 管线停顿
+            val shouldInstantSnap = !prev.enabled
+            val needsResample = shouldInstantSnap || prev.strength != config.strength
             workerHandler.post {
                 if (released.get()) return@post
-                lastStereoSampleNs = 0L
-                stereoPboPrimed = false
-                stereoPboWriteSlot = 0
-                if (hasLatchedFrame) {
+                applyPendingMediaResetIfNeededLocked()
+                if (needsResample) {
+                    lastStereoSampleNs = 0L
+                    if (shouldInstantSnap) {
+                        stereoPboPrimed = false
+                        stereoPboWriteSlot = 0
+                    }
+                }
+                if (hasLatchedFrame && needsResample) {
                     renderCurrentTexToOutput(
                         forceAmbientSample = false,
                         forceInstantAutofocusSnap = shouldInstantSnap
                     )
                 } else if (shouldInstantSnap) {
                     pendingPostSeekInstantSnap.set(true)
+                } else if (prev.debugOverlayEnabled != config.debugOverlayEnabled) {
+                    emitStereoRuntimeSnapshotIfChanged(force = true)
                 }
             }
         }
@@ -467,9 +482,12 @@ class VideoAmbientSurfaceTee private constructor(
     /**
      * 同投影换片/切集复用现有 Tee 时立即清理上一片的帧级 DataSpace、锁存状态与自动对焦滤波器，
      * 并置位首帧瞬时归位标记，确保新播影片首帧立即对齐合理减压量、不受上一片残留状态污染。
+     * 通过递增 `mediaResetGeneration` 代次号保证：即便新视频首帧 `onVideoFrameAvailable()` 先于延迟 Runnable 到达，
+     * 也会在锁存新帧前先完成清理，后续延迟 Runnable 自动判为已应用并直接跳过，绝不反擦新片首帧状态。
      */
     fun resetForNewMedia(initialDetectedColor: DetectedVideoColorInfo) {
         engineColorRef.set(initialDetectedColor)
+        val targetGen = mediaResetGeneration.incrementAndGet()
         frameDetectedColor = null
         hasLatchedFrame = false
         lastSampleNs = 0L
@@ -477,20 +495,30 @@ class VideoAmbientSurfaceTee private constructor(
         if (released.get()) return
         workerHandler.post {
             if (released.get()) return@post
-            frameDetectedColor = null
-            lastRawDataSpace = 0
-            hasLatchedFrame = false
-            lastSampleNs = 0L
-            pboPrimed = false
-            pboWriteSlot = 0
-            lastStereoSampleNs = 0L
-            lastRenderFrameNs = 0L
-            stereoPboPrimed = false
-            stereoPboWriteSlot = 0
-            autofocusController.reset()
-            pendingPostSeekInstantSnap.set(true)
-            emitStereoRuntimeSnapshotIfChanged(force = true)
+            if (appliedResetGeneration < targetGen) {
+                applyPendingMediaResetIfNeededLocked()
+            }
         }
+    }
+
+    private fun applyPendingMediaResetIfNeededLocked() {
+        val targetGen = mediaResetGeneration.get()
+        if (appliedResetGeneration == targetGen) return
+        appliedResetGeneration = targetGen
+        frameDetectedColor = null
+        lastRawDataSpace = 0
+        hasLatchedFrame = false
+        lastSampleNs = 0L
+        pboPrimed = false
+        pboWriteSlot = 0
+        lastStereoSampleNs = 0L
+        lastRenderFrameNs = 0L
+        stereoPboPrimed = false
+        stereoPboWriteSlot = 0
+        consecutiveSwapFailures = 0
+        autofocusController.reset()
+        pendingPostSeekInstantSnap.set(true)
+        emitStereoRuntimeSnapshotIfChanged(force = true)
     }
 
     fun updateColorInputs(
@@ -510,7 +538,9 @@ class VideoAmbientSurfaceTee private constructor(
         if (!redrawPending.compareAndSet(false, true)) return
         workerHandler.post {
             redrawPending.set(false)
-            if (!released.get() && hasLatchedFrame) {
+            if (released.get()) return@post
+            applyPendingMediaResetIfNeededLocked()
+            if (hasLatchedFrame) {
                 renderCurrentTexToOutput(forceAmbientSample = ambientSamplingEnabled.get())
             }
         }
@@ -519,11 +549,12 @@ class VideoAmbientSurfaceTee private constructor(
     /**
      * 同步安全释放 EGL WindowSurface 与工作线程：
      * 必须先于 ExoPlayer 重新绑定原始 OpenXR `Surface` 调用，确保底层 `ANativeWindow` 生产者干净解绑。
+     * 通过 `postAtFrontOfQueue` 抢占队列头部，避免停在大量排队视频帧之后超时。
      */
-    fun releaseBlocking(timeoutMs: Long = 800L) {
+    fun releaseBlocking(timeoutMs: Long = 1_200L) {
         if (!released.compareAndSet(false, true)) return
         val latch = CountDownLatch(1)
-        val posted = workerHandler.post {
+        val posted = workerHandler.postAtFrontOfQueue {
             try {
                 teardownGlLocked(releaseSurfaceTexture = true)
             } finally {
@@ -531,7 +562,12 @@ class VideoAmbientSurfaceTee private constructor(
             }
         }
         if (posted) {
-            runCatching { latch.await(timeoutMs, TimeUnit.MILLISECONDS) }
+            val completed = runCatching { latch.await(timeoutMs, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+            if (!completed) {
+                Log.w(TAG, "releaseBlocking timed out after ${timeoutMs}ms waiting for GL teardown")
+            }
+        } else {
+            Log.w(TAG, "releaseBlocking failed to enqueue GL teardown on worker thread")
         }
         runCatching { workerThread.quitSafely() }
     }
@@ -749,6 +785,7 @@ class VideoAmbientSurfaceTee private constructor(
         GLES20.glDisable(GLES20.GL_BLEND)
         GLES20.glDisable(GLES20.GL_CULL_FACE)
         activeEglOutputMode = targetMode
+        consecutiveSwapFailures = 0
         return true
     }
 
@@ -895,8 +932,19 @@ class VideoAmbientSurfaceTee private constructor(
         }
     }
 
+    private fun handleFatalEglErrorLocked(stage: String, eglErr: Int) {
+        Log.e(
+            TAG,
+            "Fatal EGL error at $stage (err=0x${Integer.toHexString(eglErr)}); tearing down GL context for direct surface fallback"
+        )
+        destroyGlObjectsLocked()
+        destroyContextAndWindowLocked()
+        notifyFatalGlError()
+    }
+
     private fun onVideoFrameAvailable() {
         if (released.get()) return
+        applyPendingMediaResetIfNeededLocked()
         val st = surfaceTexture ?: return
         if (eglDisplay === EGL14.EGL_NO_DISPLAY || eglWindowSurface === EGL14.EGL_NO_SURFACE) return
 
@@ -951,11 +999,24 @@ class VideoAmbientSurfaceTee private constructor(
             if (eglWindowSurface === EGL14.EGL_NO_SURFACE) return
         }
 
-        // 查询 OpenXR MediaPanel Swapchain 精确像素宽高
-        EGL14.eglQuerySurface(eglDisplay, eglWindowSurface, EGL14.EGL_WIDTH, queryBuf, 0)
-        val surfaceW = queryBuf[0].coerceAtLeast(1)
-        EGL14.eglQuerySurface(eglDisplay, eglWindowSurface, EGL14.EGL_HEIGHT, queryBuf, 0)
-        val surfaceH = queryBuf[0].coerceAtLeast(1)
+        // 查询 OpenXR MediaPanel Swapchain 精确像素宽高并校验 EGL 表面有效性
+        val widthOk = EGL14.eglQuerySurface(eglDisplay, eglWindowSurface, EGL14.EGL_WIDTH, queryBuf, 0)
+        val rawSurfaceW = queryBuf[0]
+        val heightOk = widthOk && EGL14.eglQuerySurface(eglDisplay, eglWindowSurface, EGL14.EGL_HEIGHT, queryBuf, 0)
+        val rawSurfaceH = queryBuf[0]
+        if (!heightOk || rawSurfaceW <= 0 || rawSurfaceH <= 0) {
+            val err = EGL14.eglGetError()
+            Log.w(
+                TAG,
+                "eglQuerySurface invalid/failed (ok=$heightOk, w=$rawSurfaceW, h=$rawSurfaceH, err=0x${Integer.toHexString(err)})"
+            )
+            if (err == EGL14.EGL_BAD_SURFACE || err == EGL14.EGL_CONTEXT_LOST) {
+                handleFatalEglErrorLocked("eglQuerySurface", err)
+            }
+            return
+        }
+        val surfaceW = rawSurfaceW
+        val surfaceH = rawSurfaceH
 
         val screenParams = VideoColorPipelinePolicy.resolveRenderParams(
             detected = effectiveColor,
@@ -1058,7 +1119,22 @@ class VideoAmbientSurfaceTee private constructor(
             eyeHalfTexelX = eyeHalfTexelX,
             eyeHalfTexelY = eyeHalfTexelY
         )
-        EGL14.eglSwapBuffers(eglDisplay, eglWindowSurface)
+        if (!EGL14.eglSwapBuffers(eglDisplay, eglWindowSurface)) {
+            val err = EGL14.eglGetError()
+            consecutiveSwapFailures++
+            Log.e(
+                TAG,
+                "eglSwapBuffers failed (#$consecutiveSwapFailures, err=0x${Integer.toHexString(err)})"
+            )
+            if (err == EGL14.EGL_BAD_SURFACE ||
+                err == EGL14.EGL_CONTEXT_LOST ||
+                consecutiveSwapFailures >= MAX_CONSECUTIVE_SWAP_FAILURES
+            ) {
+                handleFatalEglErrorLocked("eglSwapBuffers", err)
+            }
+            return
+        }
+        consecutiveSwapFailures = 0
 
         // Pass 2A：仅在氛围模式下按 ~4Hz（每 250ms）采样 16×10 FBO，始终走 Rec.709 sRGB 色调映射，保证氛围光颜色鲜艳准确
         if (ambientSamplingEnabled.get()) {
@@ -1589,6 +1665,7 @@ class VideoAmbientSurfaceTee private constructor(
         const val STEREO_ROI_BYTES = StereoDisparityAnalyzer.ROI_RGBA_BYTES
         private const val EGL_WINDOW_ATTACH_MAX_ATTEMPTS = 4
         private const val EGL_WINDOW_ATTACH_RETRY_DELAY_MS = 35L
+        private const val MAX_CONSECUTIVE_SWAP_FAILURES = 3
         private const val SAMPLE_INTERVAL_NS = 250_000_000L
         private const val STEREO_AUTOFOCUS_INTERVAL_NS = 85_000_000L
         private const val STEREO_SNAPSHOT_INTERVAL_NS = 200_000_000L

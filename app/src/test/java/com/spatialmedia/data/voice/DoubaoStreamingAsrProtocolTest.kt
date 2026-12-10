@@ -192,6 +192,33 @@ class DoubaoStreamingAsrProtocolTest {
         assertEquals("volc.seedasr.sauc.duration", legacyConfig.alternateResourceId())
     }
 
+    @Test
+    fun `gzipDecompress enforces maximum decompressed size cap and parseServerFrame rejects oversized gzip frames`() {
+        val smallBomb = ByteArray(64 * 1024) { 'A'.code.toByte() }
+        val smallCompressed = DoubaoStreamingAsrProtocol.gzipCompress(smallBomb)
+        var threwLimitException = false
+        try {
+            DoubaoStreamingAsrProtocol.gzipDecompress(smallCompressed, maxBytes = 1024)
+        } catch (_: IllegalArgumentException) {
+            threwLimitException = true
+        }
+        assertTrue("gzipDecompress must throw IllegalArgumentException when cap is exceeded", threwLimitException)
+
+        // 构造超过 4MB 默认解压上限的高压缩比 GZIP 帧（零字节 4MB+4KB 压缩后仅约 4KB）
+        val hugePayload = ByteArray(DoubaoStreamingAsrProtocol.MAX_DECOMPRESSED_BYTES + 4096)
+        val hugeCompressed = DoubaoStreamingAsrProtocol.gzipCompress(hugePayload)
+        val buf = ByteBuffer.allocate(4 + 4 + hugeCompressed.size).order(ByteOrder.BIG_ENDIAN)
+        buf.put(0x11.toByte())
+        buf.put((DoubaoStreamingAsrProtocol.MSG_FULL_SERVER_RESPONSE shl 4).toByte())
+        buf.put(((DoubaoStreamingAsrProtocol.SERIALIZATION_JSON shl 4) or DoubaoStreamingAsrProtocol.COMPRESSION_GZIP).toByte())
+        buf.put(0x00.toByte())
+        buf.putInt(hugeCompressed.size)
+        buf.put(hugeCompressed)
+
+        val parsed = DoubaoStreamingAsrProtocol.parseServerFrame(buf.array())
+        assertTrue("Oversized GZIP response frame must yield Error instead of OOM", parsed is DoubaoStreamingAsrProtocol.ServerMessage.Error)
+    }
+
     private fun buildMockServerResponseFrame(
         flags: Int,
         sequence: Int?,

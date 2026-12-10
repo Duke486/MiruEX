@@ -27,6 +27,7 @@ import com.spatialmedia.domain.VideoFormatSpec
 import com.spatialmedia.domain.VideoProjection
 import com.spatialmedia.domain.WebDavEntryPreview
 import com.spatialmedia.player.RedirectAndUaOkHttpFactory
+import com.spatialmedia.player.RedirectAndUaOkHttpFactory.toAuthority
 import com.spatialmedia.player.VideoProjectionDetector
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
@@ -238,6 +239,18 @@ class WebDavRepository(
         ensureSnapshotLoaded(currentServer)
         return stateMutex.withLock {
             val result = LinkedHashMap<String, WebDavEntryPreview>(entries.size)
+            val assetIndexByParent = HashMap<String, WebDavLocalAssetMatcher.DirectoryAssetIndex?>()
+            fun assetIndexForParent(parentPath: String): WebDavLocalAssetMatcher.DirectoryAssetIndex? =
+                assetIndexByParent.getOrPut(parentPath) {
+                    val parentEntries = directorySnapshots[parentPath]?.entries
+                        ?.filterNot(WebDavLocalAssetMatcher::isHiddenOrSystemEntry)
+                        .orEmpty()
+                    if (parentEntries.isNotEmpty()) {
+                        WebDavLocalAssetMatcher.DirectoryAssetIndex(parentEntries)
+                    } else {
+                        null
+                    }
+                }
             for (entry in entries) {
                 val normalized = WebDavPathUtils.normalizePath(entry.path)
                 val videoItemId = WebDavPathUtils.stableId("item", normalized)
@@ -253,21 +266,23 @@ class WebDavRepository(
                 val savedProgress = playbackProgress[videoItemId]
                     ?: playbackProgress[episodeItemId]
 
-                val dirLocalPoster = if (entry.isDirectory) {
+                val existingPoster = enrichedItem?.primaryImageUrl
+                    ?: scrapedMeta?.posterUrl
+                    ?: enrichedEp?.primaryImageUrl
+                val dirLocalPoster = if (existingPoster != null) {
+                    null
+                } else if (entry.isDirectory) {
                     directorySnapshots[normalized]?.entries
                         ?.filter(WebDavLocalAssetMatcher::isImageFile)
                         ?.let { WebDavLocalAssetMatcher.findDirectoryPoster(it) }
                         ?.let { webDavClient.buildResourceUrl(it.path) }
                 } else {
-                    val parentEntries = directorySnapshots[entry.parentPath]?.entries
-                        ?.filterNot(WebDavLocalAssetMatcher::isHiddenOrSystemEntry)
-                        .orEmpty()
-                    if (parentEntries.isNotEmpty()) {
-                        val singleVideoInDir = parentEntries.count(WebDavLocalAssetMatcher::isVideoFile) == 1
-                        WebDavLocalAssetMatcher.matchAssetsForVideo(
+                    val parentIndex = assetIndexForParent(entry.parentPath)
+                    if (parentIndex != null) {
+                        WebDavLocalAssetMatcher.matchAssetsForVideoIndexed(
                             videoFile = entry,
-                            directoryEntries = parentEntries,
-                            allowDirectoryFallbackArtwork = singleVideoInDir,
+                            index = parentIndex,
+                            allowDirectoryFallbackArtwork = parentIndex.videoCount == 1,
                             allowMovieNfoFallback = false
                         ).posterFile?.let { webDavClient.buildResourceUrl(it.path) }
                     } else {
@@ -275,10 +290,7 @@ class WebDavRepository(
                     }
                 }
 
-                val resolvedPoster = enrichedItem?.primaryImageUrl
-                    ?: scrapedMeta?.posterUrl
-                    ?: enrichedEp?.primaryImageUrl
-                    ?: dirLocalPoster
+                val resolvedPoster = existingPoster ?: dirLocalPoster
                 val resolvedTitle = enrichedItem?.title
                     ?: scrapedMeta?.title?.takeIf { it.isNotBlank() }
                     ?: enrichedEp?.title?.takeIf { it.isNotBlank() }
@@ -788,6 +800,7 @@ class WebDavRepository(
             newEpisodesBySeason: Map<Pair<String, String>, List<Episode>>,
             newEpisodeEntries: Map<String, IndexedEpisodeEntry>
         ) {
+            var checkpointSnapshot: WebDavCatalogSnapshot? = null
             emitMutex.withLock {
                 scannedDirsCount++
                 dirsSinceCheckpoint++
@@ -797,7 +810,6 @@ class WebDavRepository(
 
                 val now = clock()
                 val shouldEmitUi = progressEmitThrottleMs <= 0L || (now - lastUiEmitMs) >= progressEmitThrottleMs
-                var checkpointSnapshot: WebDavCatalogSnapshot? = null
 
                 val liveItems: List<MediaItem>? = stateMutex.withLock {
                     if (newItems.isNotEmpty() || newSeasons.isNotEmpty() || newEpisodeEntries.isNotEmpty()) {
@@ -838,9 +850,6 @@ class WebDavRepository(
                     }
                 }
 
-                // 磁盘落盘严格在 stateMutex 之外执行，杜绝持锁序列化阻塞浏览/切服
-                checkpointSnapshot?.let { saveSnapshot(it) }
-
                 if (shouldEmitUi && liveItems != null) {
                     lastUiEmitMs = now
                     val pendingRemaining = (totalScheduledDirs.get() - scannedDirsCount).coerceAtLeast(0)
@@ -864,6 +873,9 @@ class WebDavRepository(
                     }
                 }
             }
+
+            // 磁盘落盘严格在 emitMutex 与 stateMutex 之外执行，杜绝持锁序列化阻塞其余 BFS 扫库协程与浏览/切服
+            checkpointSnapshot?.let { saveSnapshot(it) }
         }
 
         val isWholeDavRootFavorite = isWholeDavRootFavorite(currentServer)
@@ -880,11 +892,12 @@ class WebDavRepository(
             val visibleEntries = rootSnapshot.entries.filterNot(WebDavLocalAssetMatcher::isHiddenOrSystemEntry)
             val directVideos = visibleEntries.filter(WebDavLocalAssetMatcher::isVideoFile)
             val allowMovieFallback = directVideos.size == 1
+            val rootAssetIndex = WebDavLocalAssetMatcher.DirectoryAssetIndex(visibleEntries)
             val rootItems = directVideos.map { video ->
                 buildMovieOrVideoEntry(
                     video = video,
                     parentDirName = null,
-                    dirEntries = visibleEntries,
+                    assetIndex = rootAssetIndex,
                     libraryId = ROOT_VIDEOS_LIBRARY_ID,
                     allowDirectoryFallbackArtwork = allowMovieFallback,
                     allowMovieNfoFallback = allowMovieFallback
@@ -1009,11 +1022,12 @@ class WebDavRepository(
                                     } else {
                                         null
                                     }
+                                    val dirAssetIndex = WebDavLocalAssetMatcher.DirectoryAssetIndex(dirEntries)
                                     for (video in directVideos) {
                                         dirItems += buildMovieOrVideoEntry(
                                             video = video,
                                             parentDirName = parentFolderName,
-                                            dirEntries = dirEntries,
+                                            assetIndex = dirAssetIndex,
                                             libraryId = task.libraryId,
                                             allowDirectoryFallbackArtwork = isDedicatedMovieFolder,
                                             allowMovieNfoFallback = isDedicatedMovieFolder
@@ -1301,8 +1315,10 @@ class WebDavRepository(
             isDirectory = false,
             targetServer = currentServer
         )
-        val webDavAuthority = extractAuthority(webDavFileUrl)
-            ?: extractAuthority(currentServer.baseUrl)
+        val webDavOrigin = extractOrigin(webDavFileUrl)
+            ?: extractOrigin(currentServer.baseUrl)
+        val webDavAuthority = webDavFileUrl.toHttpUrlOrNull()?.toAuthority()
+            ?: currentServer.baseUrl.toHttpUrlOrNull()?.toAuthority()
         val webDavHeaders = webDavClient.buildRequestHeaders(
             method = "GET",
             url = webDavFileUrl,
@@ -1338,8 +1354,8 @@ class WebDavRepository(
             fallbackStreamUrls = parsedStrm.fallbackUrls
             userAgent = parsedStrm.userAgentOverride?.takeIf { it.isNotBlank() } ?: defaultUserAgent
 
-            val targetAuthority = extractAuthority(streamUrl)
-            val isSameOriginAsWebDav = webDavAuthority != null && targetAuthority == webDavAuthority
+            val targetOrigin = extractOrigin(streamUrl)
+            val isSameOriginAsWebDav = webDavOrigin != null && targetOrigin == webDavOrigin
             val mergedHeaders = LinkedHashMap<String, String>()
             if (isSameOriginAsWebDav) {
                 mergedHeaders.putAll(webDavHeaders)
@@ -1425,7 +1441,7 @@ class WebDavRepository(
         val currentServer = webDavClient.server
         val safePos = positionMs.coerceAtLeast(0L)
         ensureSnapshotLoaded(currentServer)
-        val snapshotToSave = stateMutex.withLock {
+        val progressToSave = stateMutex.withLock {
             val existing = playbackProgress[spec.itemId]
             val durationMs = existing?.durationMs?.takeIf { it > 0L }
                 ?: resolveKnownDurationMsLocked(spec.itemId)
@@ -1436,9 +1452,9 @@ class WebDavRepository(
                 played = false,
                 updatedAtEpochMs = clock()
             )
-            buildSnapshotLocked(currentServer)
+            LinkedHashMap(playbackProgress)
         }
-        saveSnapshot(snapshotToSave)
+        saveProgressSnapshot(currentServer.id, progressToSave)
     }
 
     override suspend fun reportPlaybackProgress(
@@ -1449,7 +1465,7 @@ class WebDavRepository(
         val currentServer = webDavClient.server
         val safePos = positionMs.coerceAtLeast(0L)
         ensureSnapshotLoaded(currentServer)
-        val snapshotToSave = stateMutex.withLock {
+        val progressToSave = stateMutex.withLock {
             val existing = playbackProgress[spec.itemId]
             val durationMs = existing?.durationMs?.takeIf { it > 0L }
                 ?: resolveKnownDurationMsLocked(spec.itemId)
@@ -1461,16 +1477,16 @@ class WebDavRepository(
                 played = isCompleted,
                 updatedAtEpochMs = clock()
             )
-            buildSnapshotLocked(currentServer)
+            LinkedHashMap(playbackProgress)
         }
-        saveSnapshot(snapshotToSave)
+        saveProgressSnapshot(currentServer.id, progressToSave)
     }
 
     override suspend fun reportPlaybackStopped(spec: PlaybackSpec, positionMs: Long): Result<Unit> = safeCall {
         val currentServer = webDavClient.server
         val safePos = positionMs.coerceAtLeast(0L)
         ensureSnapshotLoaded(currentServer)
-        val snapshotToSave = stateMutex.withLock {
+        val progressToSave = stateMutex.withLock {
             val existing = playbackProgress[spec.itemId]
             val durationMs = existing?.durationMs?.takeIf { it > 0L }
                 ?: resolveKnownDurationMsLocked(spec.itemId)
@@ -1482,9 +1498,9 @@ class WebDavRepository(
                 played = isCompleted,
                 updatedAtEpochMs = clock()
             )
-            buildSnapshotLocked(currentServer)
+            LinkedHashMap(playbackProgress)
         }
-        saveSnapshot(snapshotToSave)
+        saveProgressSnapshot(currentServer.id, progressToSave)
     }
 
     /**
@@ -1500,7 +1516,9 @@ class WebDavRepository(
             for (dir in targetDirs) {
                 indexedLibraries.remove(dir)
                 scannedInSession.remove(dir)
-                if (dir != ROOT_VIDEOS_LIBRARY_ID) {
+                if (dir == ROOT_VIDEOS_LIBRARY_ID) {
+                    scannedInSession.clear()
+                } else {
                     scannedInSession.removeAll { it.startsWith("$dir/") }
                 }
             }
@@ -1861,7 +1879,7 @@ class WebDavRepository(
     suspend fun clearMetadataAndIndexCache(): Result<Unit> = safeCall {
         val currentServer = webDavClient.server
         ensureSnapshotLoaded(currentServer)
-        val snapshotToPreserve = stateMutex.withLock {
+        val (snapshotToPreserve, progressToPreserve) = stateMutex.withLock {
             directorySnapshots.clear()
             nfoByPath.clear()
             nfoFingerprints.clear()
@@ -1879,13 +1897,20 @@ class WebDavRepository(
             lastFullScanEpochMs = 0L
             loadedServerId = currentServer.id
             snapshotLoaded = true
-            if (playbackProgress.isNotEmpty()) buildSnapshotLocked(currentServer) else null
+            if (playbackProgress.isNotEmpty()) {
+                buildSnapshotLocked(currentServer) to LinkedHashMap(playbackProgress)
+            } else {
+                null to null
+            }
         }
         withContext(Dispatchers.IO) {
             catalogCache.clear(currentServer.id)
         }
         if (snapshotToPreserve != null) {
             saveSnapshot(snapshotToPreserve)
+        }
+        if (progressToPreserve != null) {
+            saveProgressSnapshot(currentServer.id, progressToPreserve)
         }
     }
 
@@ -2065,12 +2090,13 @@ class WebDavRepository(
             val seasonVideos = visibleSeasonEntries
                 .filter(WebDavLocalAssetMatcher::isVideoFile)
                 .sortedBy { it.name.lowercase(Locale.ROOT) }
+            val seasonAssetIndex = WebDavLocalAssetMatcher.DirectoryAssetIndex(visibleSeasonEntries)
 
             val seasonId = WebDavPathUtils.stableId("season", "$seriesDirPath#S$seasonNum")
             seasonVideos.forEachIndexed { idx, video ->
                 val epEntry = buildEpisodeEntry(
                     video = video,
-                    dirEntries = visibleSeasonEntries,
+                    assetIndex = seasonAssetIndex,
                     seriesId = seriesId,
                     seriesName = seriesTitle,
                     seriesBackdropUrl = seriesBackdropUrl,
@@ -2092,13 +2118,18 @@ class WebDavRepository(
         val directVideos = seriesDirEntries
             .filter(WebDavLocalAssetMatcher::isVideoFile)
             .sortedBy { it.name.lowercase(Locale.ROOT) }
+        val seriesAssetIndex = if (directVideos.isNotEmpty()) {
+            WebDavLocalAssetMatcher.DirectoryAssetIndex(seriesDirEntries)
+        } else {
+            null
+        }
         directVideos.forEachIndexed { idx, video ->
             val parsedEp = WebDavLocalAssetMatcher.parseEpisodeInfo(video.name, fallbackSeasonNumber = 1)
             val seasonNum = parsedEp?.seasonNumber ?: 1
             val seasonId = WebDavPathUtils.stableId("season", "$seriesDirPath#S$seasonNum")
             val epEntry = buildEpisodeEntry(
                 video = video,
-                dirEntries = seriesDirEntries,
+                assetIndex = seriesAssetIndex!!,
                 seriesId = seriesId,
                 seriesName = seriesTitle,
                 seriesBackdropUrl = seriesBackdropUrl,
@@ -2176,7 +2207,7 @@ class WebDavRepository(
 
     private suspend fun buildEpisodeEntry(
         video: WebDavResource,
-        dirEntries: List<WebDavResource>,
+        assetIndex: WebDavLocalAssetMatcher.DirectoryAssetIndex,
         seriesId: String,
         seriesName: String,
         seriesBackdropUrl: String?,
@@ -2189,9 +2220,9 @@ class WebDavRepository(
             fileName = video.name,
             fallbackSeasonNumber = defaultSeasonNum
         )
-        val assets = WebDavLocalAssetMatcher.matchAssetsForVideo(
+        val assets = WebDavLocalAssetMatcher.matchAssetsForVideoIndexed(
             videoFile = video,
-            directoryEntries = dirEntries,
+            index = assetIndex,
             allowDirectoryFallbackArtwork = false,
             allowMovieNfoFallback = false
         )
@@ -2234,14 +2265,14 @@ class WebDavRepository(
     private suspend fun buildMovieOrVideoEntry(
         video: WebDavResource,
         parentDirName: String?,
-        dirEntries: List<WebDavResource>,
+        assetIndex: WebDavLocalAssetMatcher.DirectoryAssetIndex,
         libraryId: String,
         allowDirectoryFallbackArtwork: Boolean,
         allowMovieNfoFallback: Boolean
     ): IndexedMediaEntry {
-        val assets = WebDavLocalAssetMatcher.matchAssetsForVideo(
+        val assets = WebDavLocalAssetMatcher.matchAssetsForVideoIndexed(
             videoFile = video,
-            directoryEntries = dirEntries,
+            index = assetIndex,
             allowDirectoryFallbackArtwork = allowDirectoryFallbackArtwork,
             allowMovieNfoFallback = allowMovieNfoFallback
         )
@@ -3161,8 +3192,10 @@ class WebDavRepository(
         }
     }
 
-    private fun extractAuthority(url: String?): String? =
-        url?.toHttpUrlOrNull()?.let { "${it.host.lowercase(Locale.ROOT)}:${it.port}" }
+    private fun extractOrigin(url: String?): String? =
+        url?.toHttpUrlOrNull()?.let {
+            "${it.scheme.lowercase(Locale.ROOT)}://${it.host.lowercase(Locale.ROOT)}:${it.port}"
+        }
 
     private fun resolveKnownDurationMsLocked(itemId: String): Long {
         itemsById[itemId]?.item?.durationMs?.takeIf { it > 0L }?.let { return it }
@@ -3174,15 +3207,23 @@ class WebDavRepository(
         if (stateMutex.withLock { snapshotLoaded && loadedServerId == server.id }) return
         snapshotLoadMutex.withLock {
             if (stateMutex.withLock { snapshotLoaded && loadedServerId == server.id }) return
-            val loaded = withContext(Dispatchers.IO) {
-                runCatching { catalogCache.load(server.id) }.getOrNull()
+            val (loaded, loadedProgress) = withContext(Dispatchers.IO) {
+                val snap = runCatching { catalogCache.load(server.id) }
+                    .onFailure { if (it is CancellationException) throw it }
+                    .getOrNull()
+                val prog = runCatching { catalogCache.loadProgress(server.id) }
+                    .onFailure { if (it is CancellationException) throw it }
+                    .getOrNull()
+                snap to prog
             }
             stateMutex.withLock {
                 if (snapshotLoaded && loadedServerId == server.id) return@withLock
                 if (webDavClient.server.id != server.id) return@withLock
-                if (loaded != null && loaded.rootUrl.equals(server.baseUrl.trim().trimEnd('/'), ignoreCase = true)) {
+                val expectedRoot = server.baseUrl.trim().trimEnd('/')
+                val snapshotMatchesRoot = loaded != null && loaded.rootUrl.equals(expectedRoot, ignoreCase = true)
+                if (snapshotMatchesRoot) {
                     directorySnapshots.clear()
-                    directorySnapshots.putAll(loaded.directories)
+                    directorySnapshots.putAll(loaded!!.directories)
                     rebuiltFromCacheLibraries.clear()
                     nfoByPath.clear()
                     nfoByPath.putAll(loaded.nfoByPath)
@@ -3199,6 +3240,14 @@ class WebDavRepository(
                     lastFullScanEpochMs = loaded.lastFullScanEpochMs
                 } else {
                     lastFullScanEpochMs = 0L
+                }
+                if (loadedProgress != null && (loaded == null || snapshotMatchesRoot)) {
+                    for ((itemId, sidecar) in loadedProgress) {
+                        val existing = playbackProgress[itemId]
+                        if (existing == null || sidecar.updatedAtEpochMs >= existing.updatedAtEpochMs) {
+                            playbackProgress[itemId] = sidecar
+                        }
+                    }
                 }
                 loadedServerId = server.id
                 snapshotLoaded = true
@@ -3228,6 +3277,20 @@ class WebDavRepository(
         }.onFailure { err ->
             if (err is CancellationException) throw err
             logger.log(TAG, "保存 WebDAV 目录缓存失败：${err::class.java.simpleName}")
+        }
+    }
+
+    private suspend fun saveProgressSnapshot(
+        serverId: String,
+        progress: Map<String, WebDavPlaybackProgress>
+    ) {
+        runCatching {
+            withContext(Dispatchers.IO) {
+                catalogCache.saveProgress(serverId, progress)
+            }
+        }.onFailure { err ->
+            if (err is CancellationException) throw err
+            logger.log(TAG, "保存 WebDAV 观看进度缓存失败：${err::class.java.simpleName}")
         }
     }
 

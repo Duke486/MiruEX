@@ -183,4 +183,50 @@ class LogRedactorTest {
         assertTrue(redacted.contains("library=${RedactingDiagnosticLogger.hashItemToken("/我的私人库/子目录")}"))
         assertTrue(redacted.contains("library=${RedactingDiagnosticLogger.hashItemToken("/UnquotedFolder/Sub")}"))
     }
+
+    @Test
+    fun `redact scrubs JSON secrets, unquoted Emby Token, extra headers and query params, Bearer Basic and sk keys`() {
+        val raw = """
+            {"password":"json_pwd_1","accessToken":"json_acc_2","apiKey":"json_api_3","aiApiKey":"json_ai_4","tmdbApiKey":"json_tmdb_5","volcAsrAccessToken":"json_volc_6","token":"json_tok_7"}
+            X-Emby-Authorization: MediaBrowser Client="SpatialCinemaVR", Token=unquoted_emby_tok_8, Device="Quest3"
+            Proxy-Authorization: Basic cHJveHk6c2VjcmV0
+            X-Auth-Token: auth_hdr_9
+            Api-Key: apikey_hdr_10
+            GET https://srv.example.com/v?pwd=qp_pwd&auth=qp_auth&key=qp_key&x-emby-token=qp_emby&client_secret=qp_csec
+            Using Bearer eyJhbGciOiJIUzI1NiJ9.payload.sig and Basic dXNlcjpwYXNz with sk-proj-abcdef1234567890
+            Basic playback failed due to network reset
+        """.trimIndent()
+
+        val redacted = RedactingDiagnosticLogger.redact(raw)
+
+        listOf(
+            "json_pwd_1", "json_acc_2", "json_api_3", "json_ai_4", "json_tmdb_5",
+            "json_volc_6", "json_tok_7", "unquoted_emby_tok_8", "cHJveHk6c2VjcmV0",
+            "auth_hdr_9", "apikey_hdr_10", "qp_pwd", "qp_auth", "qp_key", "qp_emby",
+            "qp_csec", "eyJhbGciOiJIUzI1NiJ9", "dXNlcjpwYXNz", "sk-proj-abcdef1234567890"
+        ).forEach { secret ->
+            assertFalse("Expected secret '$secret' to be redacted", redacted.contains(secret))
+        }
+
+        assertTrue(redacted.contains("Proxy-Authorization: [REDACTED]"))
+        assertTrue(redacted.contains("X-Auth-Token: [REDACTED]"))
+        assertTrue(redacted.contains("Api-Key: [REDACTED]"))
+        assertTrue(redacted.contains("Token=[REDACTED]"))
+        assertTrue(redacted.contains("Using Bearer [REDACTED] and Basic [REDACTED] with [REDACTED]"))
+        assertTrue("Normal prose must not be corrupted", redacted.contains("Basic playback failed"))
+    }
+
+    @Test
+    fun `hostAliases map stays bounded under high cardinality hosts`() {
+        val logger = RedactingDiagnosticLogger(maxEntries = 400)
+        repeat(320) { idx ->
+            logger.log("Net", "connect https://host$idx.example.com:8096/ping")
+        }
+        assertTrue(
+            "hostAliases must stay bounded at <= ${RedactingDiagnosticLogger.MAX_HOST_ALIASES}",
+            logger.hostAliasCount() <= RedactingDiagnosticLogger.MAX_HOST_ALIASES
+        )
+        val report = logger.exportRedactedReport()
+        assertFalse(report.contains("example.com"))
+    }
 }

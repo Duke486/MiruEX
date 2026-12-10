@@ -198,6 +198,15 @@ internal class AssSubtitleDocumentParser(
         }
     }
 
+    fun resetDynamicState() {
+        if (!hasInitData) {
+            styles.clear()
+            defaultDialogueMap = null
+            playResX = 0f
+            playResY = 0f
+        }
+    }
+
     fun parseBytes(bytes: ByteArray, offset: Int = 0, length: Int = bytes.size - offset): List<ParsedAssEvent> {
         val text = AssTextDecoder.decode(bytes, offset, length)
         return parseText(text)
@@ -1167,9 +1176,21 @@ class EnhancedAssSubtitleParser(
     initializationData: List<ByteArray>? = null
 ) : SubtitleParser {
 
+    private class PreparedAssEvent(
+        val startTimeUs: Long,
+        val endTimeUs: Long,
+        val layer: Int,
+        val order: Int,
+        val media3Cue: Cue
+    )
+
     private val docParser = AssSubtitleDocumentParser(initializationData)
 
     override fun getCueReplacementBehavior(): Int = Format.CUE_REPLACEMENT_BEHAVIOR_MERGE
+
+    override fun reset() {
+        docParser.resetDynamicState()
+    }
 
     override fun parse(
         data: ByteArray,
@@ -1181,50 +1202,99 @@ class EnhancedAssSubtitleParser(
         val events = docParser.parseBytes(data, offset, length)
         if (events.isEmpty()) return
 
-        // 将可能重叠的多条 ASS Dialogue 切分为不重叠时间段切片
-        val timePoints = sortedSetOf<Long>()
-        for (ev in events) {
-            timePoints += ev.startTimeUs
-            timePoints += ev.endTimeUs
-        }
-        val sortedTimes = timePoints.toList()
-        if (sortedTimes.size < 2) return
-
         val beforeStartSlices = if (outputOptions.startTimeUs != C.TIME_UNSET && outputOptions.outputAllCues) {
             mutableListOf<CuesWithTiming>()
         } else {
             null
         }
 
-        for (i in 0 until sortedTimes.size - 1) {
-            val sliceStart = sortedTimes[i]
-            val sliceEnd = sortedTimes[i + 1]
-            if (sliceEnd <= sliceStart) continue
-
-            val activeCues = events
-                .filter { it.startTimeUs <= sliceStart && it.endTimeUs >= sliceEnd }
-                .sortedBy { it.cue.layer }
-                .map { SubtitleCueMapper.toMedia3Cue(it.cue) }
-
-            if (activeCues.isEmpty()) continue
-
-            val slice = CuesWithTiming(activeCues, sliceStart, sliceEnd - sliceStart)
-            if (outputOptions.startTimeUs == C.TIME_UNSET || sliceStart >= outputOptions.startTimeUs) {
-                output.accept(slice)
-            } else if (sliceEnd > outputOptions.startTimeUs) {
-                output.accept(
-                    CuesWithTiming(
-                        activeCues,
-                        outputOptions.startTimeUs,
-                        sliceEnd - outputOptions.startTimeUs
-                    )
-                )
-                beforeStartSlices?.add(
-                    CuesWithTiming(activeCues, sliceStart, outputOptions.startTimeUs - sliceStart)
-                )
+        fun emitSlice(activeCues: List<Cue>, sliceStart: Long, sliceEnd: Long) {
+            if (sliceEnd <= sliceStart || activeCues.isEmpty()) return
+            val startFilter = outputOptions.startTimeUs
+            if (startFilter == C.TIME_UNSET || sliceStart >= startFilter) {
+                output.accept(CuesWithTiming(activeCues, sliceStart, sliceEnd - sliceStart))
+            } else if (sliceEnd > startFilter) {
+                output.accept(CuesWithTiming(activeCues, startFilter, sliceEnd - startFilter))
+                beforeStartSlices?.add(CuesWithTiming(activeCues, sliceStart, startFilter - sliceStart))
             } else {
-                beforeStartSlices?.add(slice)
+                beforeStartSlices?.add(CuesWithTiming(activeCues, sliceStart, sliceEnd - sliceStart))
             }
+        }
+
+        // 单条事件快路径（Matroska 内封 S_TEXT/ASS 逐包解码零排序开销）
+        if (events.size == 1) {
+            val single = events[0]
+            if (single.endTimeUs > single.startTimeUs) {
+                emitSlice(
+                    activeCues = listOf(SubtitleCueMapper.toMedia3Cue(single.cue)),
+                    sliceStart = single.startTimeUs,
+                    sliceEnd = single.endTimeUs
+                )
+            }
+            beforeStartSlices?.forEach { output.accept(it) }
+            return
+        }
+
+        // 1. 每条事件仅转换一次 Media3 Cue（消除重叠切片中的重复 Spannable/Cue 构建）
+        val n = events.size
+        val prepared = ArrayList<PreparedAssEvent>(n)
+        for (i in 0 until n) {
+            val ev = events[i]
+            prepared.add(
+                PreparedAssEvent(
+                    startTimeUs = ev.startTimeUs,
+                    endTimeUs = ev.endTimeUs,
+                    layer = ev.cue.layer,
+                    order = i,
+                    media3Cue = SubtitleCueMapper.toMedia3Cue(ev.cue)
+                )
+            )
+        }
+
+        // 2. O(N log N + active) 扫描线：按起止时间戳推进活跃事件集，避免 O(N^2) 全表扫描
+        val byStart = ArrayList(prepared).apply { sortBy { it.startTimeUs } }
+        val byEnd = ArrayList(prepared).apply { sortBy { it.endTimeUs } }
+        val activeSet = LinkedHashSet<PreparedAssEvent>()
+        val activeSortComparator = Comparator<PreparedAssEvent> { a, b ->
+            val layerCmp = a.layer.compareTo(b.layer)
+            if (layerCmp != 0) layerCmp else a.order.compareTo(b.order)
+        }
+
+        var startIdx = 0
+        var endIdx = 0
+        var prevTime = C.TIME_UNSET
+
+        while (startIdx < n || endIdx < n) {
+            val t = when {
+                startIdx < n && endIdx < n -> minOf(byStart[startIdx].startTimeUs, byEnd[endIdx].endTimeUs)
+                startIdx < n -> byStart[startIdx].startTimeUs
+                else -> byEnd[endIdx].endTimeUs
+            }
+
+            if (prevTime != C.TIME_UNSET && t > prevTime && activeSet.isNotEmpty()) {
+                val activeCues: List<Cue> = if (activeSet.size == 1) {
+                    listOf(activeSet.first().media3Cue)
+                } else {
+                    val ordered = ArrayList<PreparedAssEvent>(activeSet)
+                    ordered.sortWith(activeSortComparator)
+                    val cues = ArrayList<Cue>(ordered.size)
+                    for (j in 0 until ordered.size) {
+                        cues.add(ordered[j].media3Cue)
+                    }
+                    cues
+                }
+                emitSlice(activeCues, prevTime, t)
+            }
+
+            while (endIdx < n && byEnd[endIdx].endTimeUs == t) {
+                activeSet.remove(byEnd[endIdx])
+                endIdx++
+            }
+            while (startIdx < n && byStart[startIdx].startTimeUs == t) {
+                activeSet.add(byStart[startIdx])
+                startIdx++
+            }
+            prevTime = t
         }
 
         beforeStartSlices?.forEach { output.accept(it) }
@@ -1488,7 +1558,8 @@ class EncodingSafeAssFullSubtitleParser(
  */
 @OptIn(UnstableApi::class)
 class EnhancedSubtitleParserFactory(
-    private val assHandler: AssHandler? = null
+    private val assHandler: AssHandler? = null,
+    private val onLibassTrackCreated: ((AssTrack) -> Unit)? = null
 ) : SubtitleParser.Factory {
 
     private val delegate = DefaultSubtitleParserFactory()
@@ -1523,6 +1594,7 @@ class EnhancedSubtitleParserFactory(
             if (handler != null && canUseNativeLibass(format)) {
                 val isEmbeddedMkv = MimeTypes.VIDEO_MATROSKA.contentEquals(format.containerMimeType)
                 val track = handler.createTrack(format)
+                onLibassTrackCreated?.invoke(track)
                 if (isEmbeddedMkv && handler.renderType != AssRenderType.CUES) {
                     AssNoOpSubtitleParser()
                 } else {

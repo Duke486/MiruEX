@@ -48,6 +48,7 @@ import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
+import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.sqrt
@@ -1426,5 +1427,93 @@ class NavigationAndCacheLogicTest {
                 userExplicitlySelectedSeason = true
             )
         )
+    }
+
+    // -------------------------------------------------------------------------
+    // 11. ServerSessionCache LRU 容量上限与首页三书架就地进度同步（零冗余分配）
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `ServerSessionCache enforces LRU size bounds for library pages, details, and webDavDirCache`() {
+        val cache = CinemaSessionCacheManager().forServer("srv-lru")
+
+        // 1) itemsByLibrary LRU bound (max 48)
+        for (i in 1..60) {
+            cache.putLibraryPage(
+                libraryId = "lib-$i",
+                sortBy = MediaSortBy.DATE_CREATED,
+                searchQuery = "",
+                items = listOf(sampleItem("m-$i", "影片 $i")),
+                totalCount = 1,
+                loadedAtMs = i.toLong()
+            )
+            // Touch lib-1 right before it would be evicted so LRU keeps it alive
+            if (i == 40) {
+                assertNotNull(cache.getLibraryPage("lib-1", MediaSortBy.DATE_CREATED, ""))
+            }
+        }
+        assertEquals(com.spatialmedia.ui.state.ServerSessionCache.MAX_CACHED_LIBRARY_PAGES, cache.itemsByLibrary.size)
+        assertNotNull("Recently accessed lib-1 should survive LRU eviction", cache.getLibraryPage("lib-1", MediaSortBy.DATE_CREATED, ""))
+        assertNull("Oldest untouched lib-2 should be evicted", cache.getLibraryPage("lib-2", MediaSortBy.DATE_CREATED, ""))
+
+        // 2) detailByItemId LRU bound (max 160) also cleans detailLoadedAtByItemId
+        for (i in 1..180) {
+            cache.putDetail(sampleItem("d-$i", "详情 $i"), loadedAtMs = 1_000L + i)
+        }
+        assertEquals(com.spatialmedia.ui.state.ServerSessionCache.MAX_CACHED_DETAILS, cache.detailByItemId.size)
+        assertEquals(com.spatialmedia.ui.state.ServerSessionCache.MAX_CACHED_DETAILS, cache.detailLoadedAtByItemId.size)
+        assertNull(cache.getDetail("d-1"))
+        assertNotNull(cache.getDetail("d-180"))
+
+        // 3) webDavDirCache LRU bound (max 80)
+        for (i in 1..95) {
+            cache.putWebDavDirectory("/dir-$i", listOf(WebDavResource(path = "/dir-$i/a.mkv", isDirectory = false)))
+        }
+        assertEquals(com.spatialmedia.ui.state.ServerSessionCache.MAX_CACHED_WEBDAV_DIRS, cache.webDavDirCache.size)
+        assertNull(cache.getWebDavDirectory("/dir-1"))
+        assertNotNull(cache.getWebDavDirectory("/dir-95"))
+    }
+
+    @Test
+    fun `homeRandomPicks, homeLatestMovies, and homeLatestShows sync in place without reallocating unrelated lists`() {
+        val cache = CinemaSessionCacheManager().forServer("srv-home-sync")
+        val pick = sampleItem("pick-1", "随机推荐片")
+        val movie = sampleItem("mov-1", "最新电影")
+        val show = sampleItem("show-1", "最新剧集", MediaType.SERIES)
+
+        val picksList = listOf(pick)
+        val moviesList = listOf(movie)
+        val showsList = listOf(show)
+        cache.homeRandomPicks = picksList
+        cache.homeLatestMovies = moviesList
+        cache.homeLatestShows = showsList
+
+        // Updating movie only patches homeLatestMovies; unrelated shelves retain exact list reference
+        cache.updatePlaybackProgressLocally("mov-1", positionMs = 900_000L, durationMs = 7_200_000L, played = false)
+        assertEquals(900_000L, cache.homeLatestMovies.single().positionMs)
+        assertSame(picksList, cache.homeRandomPicks)
+        assertSame(showsList, cache.homeLatestShows)
+
+        // updateItemInPlace patches matching home shelf and leaves unrelated shelves untouched
+        cache.updateItemInPlace(pick.copy(primaryImageUrl = "https://img.example/pick.jpg"))
+        assertEquals("https://img.example/pick.jpg", cache.homeRandomPicks.single().primaryImageUrl)
+        assertSame(showsList, cache.homeLatestShows)
+
+        // applyLocalPlaybackProgress on CinemaUiState behaves identically
+        val uiState = CinemaUiState(
+            homeRandomPicks = picksList,
+            homeLatestMovies = moviesList,
+            homeLatestShows = showsList
+        )
+        val patchedState = applyLocalPlaybackProgress(
+            state = uiState,
+            itemId = "pick-1",
+            positionMs = 1_200_000L,
+            durationMs = 7_200_000L,
+            played = false
+        )
+        assertEquals(1_200_000L, patchedState.homeRandomPicks.single().positionMs)
+        assertSame(moviesList, patchedState.homeLatestMovies)
+        assertSame(showsList, patchedState.homeLatestShows)
     }
 }

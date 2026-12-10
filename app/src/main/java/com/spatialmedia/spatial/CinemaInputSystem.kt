@@ -105,7 +105,7 @@ class CinemaInputSystem(
             }
         }
         val controllerCount = localControllers.size
-        val now = System.currentTimeMillis()
+        val now = ControllerDriftFilter.monotonicNowMs()
         val playing = isPlayerActive()
         val hudVisible = isHudVisible()
 
@@ -565,6 +565,10 @@ class CinemaInputSystem(
             if (analogMask != 0) {
                 // 模拟量已通过精确死区裁决，直接透传（零额外确认延迟）
                 return analogMask
+            }
+            if (isLeftHand != null && analog.magnitude <= maxOf(dz, 0.01f)) {
+                // 模拟路径已观测到摇杆归中/死区内：同步清除入场卡死标记，避免射线离开面板回退数字路径时误吞首次推杆
+                ControllerDriftFilter.notifyPlaybackStickObservedNeutral(isLeftHand)
             }
             // 若模拟量仍在中心死区内，而数字位意外触发，则优先尊重精确模拟量（拦截漂移毛刺）；
             // 仅当模拟量为零且数字位有效时（例如部分系统版本仅发数字位）才交给数字回退。

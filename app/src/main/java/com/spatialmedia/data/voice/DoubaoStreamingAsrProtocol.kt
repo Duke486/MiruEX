@@ -51,6 +51,8 @@ object DoubaoStreamingAsrProtocol {
     const val ENDPOINT_BIGMODEL_ASYNC = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel_async"
     const val ENDPOINT_BIGMODEL = "wss://openspeech.bytedance.com/api/v3/sauc/bigmodel"
 
+    internal const val MAX_DECOMPRESSED_BYTES = 4 * 1024 * 1024
+
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = true
@@ -267,7 +269,13 @@ object DoubaoStreamingAsrProtocol {
         val actualSize = payloadSize.coerceAtMost(bytes.size - offset)
         val rawPayload = bytes.copyOfRange(offset, offset + actualSize)
         val payloadBytes = if (compression == COMPRESSION_GZIP) {
-            runCatching { gzipDecompress(rawPayload) }.getOrElse { rawPayload }
+            try {
+                gzipDecompress(rawPayload)
+            } catch (_: IllegalArgumentException) {
+                return ServerMessage.Error(-3, "语音响应数据过大，已拒绝解压")
+            } catch (_: Exception) {
+                rawPayload
+            }
         } else {
             rawPayload
         }
@@ -329,7 +337,13 @@ object DoubaoStreamingAsrProtocol {
         val actualSize = msgSize.coerceAtMost((bytes.size - offset).coerceAtLeast(0))
         val rawMsg = if (actualSize > 0) bytes.copyOfRange(offset, offset + actualSize) else ByteArray(0)
         val decodedMsg = if (compression == COMPRESSION_GZIP && rawMsg.isNotEmpty()) {
-            runCatching { gzipDecompress(rawMsg) }.getOrElse { rawMsg }
+            try {
+                gzipDecompress(rawMsg)
+            } catch (_: IllegalArgumentException) {
+                return ServerMessage.Error(code = errorCode, message = "错误码 $errorCode（响应数据过大）")
+            } catch (_: Exception) {
+                rawMsg
+            }
         } else {
             rawMsg
         }
@@ -410,9 +424,28 @@ object DoubaoStreamingAsrProtocol {
         return bos.toByteArray()
     }
 
-    internal fun gzipDecompress(compressed: ByteArray): ByteArray {
+    internal fun gzipDecompress(
+        compressed: ByteArray,
+        maxBytes: Int = MAX_DECOMPRESSED_BYTES
+    ): ByteArray {
+        val limit = maxBytes.coerceAtLeast(1)
         return GZIPInputStream(ByteArrayInputStream(compressed)).use { gzip ->
-            gzip.readBytes()
+            val initialCap = minOf(compressed.size.toLong() * 2L, limit.toLong()).toInt().coerceAtLeast(64)
+            val out = ByteArrayOutputStream(initialCap)
+            val buffer = ByteArray(4096)
+            var total = 0
+            while (true) {
+                val read = gzip.read(buffer)
+                if (read == -1) break
+                total += read
+                if (total > limit) {
+                    throw IllegalArgumentException(
+                        "GZIP payload exceeds maximum allowed size ($limit bytes)"
+                    )
+                }
+                out.write(buffer, 0, read)
+            }
+            out.toByteArray()
         }
     }
 

@@ -11,6 +11,7 @@ import kotlinx.serialization.json.Json
 import java.security.KeyStore
 import java.security.SecureRandom
 import java.util.Base64
+import java.util.concurrent.ConcurrentHashMap
 import javax.crypto.Cipher
 import javax.crypto.KeyGenerator
 import javax.crypto.SecretKey
@@ -22,14 +23,48 @@ interface KeyValueStorage {
 }
 
 /**
+ * Thrown when non-empty encrypted storage cannot be decrypted (e.g. transient AndroidKeyStore error),
+ * distinguishing decryption failure from an empty/uninitialized store so callers never silently
+ * overwrite intact ciphertext with an empty default configuration.
+ */
+class StorageDecryptException(
+    message: String,
+    cause: Throwable? = null
+) : RuntimeException(message, cause)
+
+/**
  * AES-256-GCM cipher backed by AndroidKeyStore.
  * Encodes ciphertext as Base64(12-byte IV || ciphertext+GCM tag).
  */
 class AndroidKeystoreCipher(
     private val keyAlias: String = DEFAULT_KEY_ALIAS
 ) {
+    private val keyLock = Any()
+
+    @Volatile
+    private var cachedKey: SecretKey? = null
+
     fun encrypt(plaintext: String): String {
-        val secretKey = getOrCreateKey()
+        return try {
+            encryptWithAndroidKey(plaintext, getOrCreateKey())
+        } catch (_: Exception) {
+            invalidateCachedKey()
+            encryptWithAndroidKey(plaintext, getOrCreateKey())
+        }
+    }
+
+    fun decrypt(encoded: String): String {
+        return try {
+            decryptWithKey(encoded, getOrCreateKey())
+        } catch (e: IllegalArgumentException) {
+            throw e
+        } catch (_: Exception) {
+            invalidateCachedKey()
+            decryptWithKey(encoded, getOrCreateKey())
+        }
+    }
+
+    private fun encryptWithAndroidKey(plaintext: String, secretKey: SecretKey): String {
         val cipher = Cipher.getInstance(TRANSFORMATION)
         // AndroidKeyStore enforces randomized encryption; let Cipher generate the 12-byte GCM IV.
         cipher.init(Cipher.ENCRYPT_MODE, secretKey)
@@ -44,31 +79,40 @@ class AndroidKeystoreCipher(
         return Base64.getEncoder().encodeToString(combined)
     }
 
-    fun decrypt(encoded: String): String {
-        val secretKey = getOrCreateKey()
-        return decryptWithKey(encoded, secretKey)
+    private fun invalidateCachedKey() {
+        synchronized(keyLock) {
+            cachedKey = null
+        }
     }
 
     private fun getOrCreateKey(): SecretKey {
-        val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
-        val existing = keyStore.getKey(keyAlias, null) as? SecretKey
-        if (existing != null) return existing
-
-        val keyGenerator = KeyGenerator.getInstance(
-            KeyProperties.KEY_ALGORITHM_AES,
-            ANDROID_KEYSTORE
-        )
-        val spec = KeyGenParameterSpec.Builder(
-            keyAlias,
-            KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
-        )
-            .setKeySize(KEY_SIZE_BITS)
-            .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
-            .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
-            .setRandomizedEncryptionRequired(true)
-            .build()
-        keyGenerator.init(spec)
-        return keyGenerator.generateKey()
+        cachedKey?.let { return it }
+        return synchronized(keyLock) {
+            cachedKey?.let { return@synchronized it }
+            val keyStore = KeyStore.getInstance(ANDROID_KEYSTORE).apply { load(null) }
+            val existing = keyStore.getKey(keyAlias, null) as? SecretKey
+            val resolved = if (existing != null) {
+                existing
+            } else {
+                val keyGenerator = KeyGenerator.getInstance(
+                    KeyProperties.KEY_ALGORITHM_AES,
+                    ANDROID_KEYSTORE
+                )
+                val spec = KeyGenParameterSpec.Builder(
+                    keyAlias,
+                    KeyProperties.PURPOSE_ENCRYPT or KeyProperties.PURPOSE_DECRYPT
+                )
+                    .setKeySize(KEY_SIZE_BITS)
+                    .setBlockModes(KeyProperties.BLOCK_MODE_GCM)
+                    .setEncryptionPaddings(KeyProperties.ENCRYPTION_PADDING_NONE)
+                    .setRandomizedEncryptionRequired(true)
+                    .build()
+                keyGenerator.init(spec)
+                keyGenerator.generateKey()
+            }
+            cachedKey = resolved
+            resolved
+        }
     }
 
     companion object {
@@ -122,19 +166,49 @@ class EncryptedPrefsStorage(
         prefsName,
         Context.MODE_PRIVATE
     )
+    private val decryptFailedKeys = ConcurrentHashMap.newKeySet<String>()
+
+    fun hasDecryptFailure(key: String): Boolean = decryptFailedKeys.contains(key)
 
     override fun getString(key: String): String? {
-        val encrypted = prefs.getString(key, null) ?: return null
-        return runCatching { cipher.decrypt(encrypted) }.getOrNull()
+        val encrypted = prefs.getString(key, null)
+        if (encrypted.isNullOrBlank()) {
+            decryptFailedKeys.remove(key)
+            return null
+        }
+        return try {
+            val decrypted = cipher.decrypt(encrypted)
+            decryptFailedKeys.remove(key)
+            decrypted
+        } catch (e: Exception) {
+            decryptFailedKeys.add(key)
+            logKeystoreWarning("Failed to decrypt stored preferences entry; preserving ciphertext", e)
+            throw StorageDecryptException("Failed to decrypt stored preferences entry", e)
+        }
     }
 
     override fun putString(key: String, value: String) {
-        val encrypted = cipher.encrypt(value)
-        prefs.edit().putString(key, encrypted).apply()
+        try {
+            val encrypted = cipher.encrypt(value)
+            prefs.edit().putString(key, encrypted).apply()
+            decryptFailedKeys.remove(key)
+        } catch (e: Exception) {
+            logKeystoreWarning("Failed to encrypt or persist preferences entry", e)
+        }
+    }
+
+    private fun logKeystoreWarning(message: String, throwable: Throwable) {
+        val redactedError = RedactingDiagnosticLogger.redact(
+            "${throwable::class.java.simpleName}: ${throwable.message.orEmpty()}"
+        )
+        runCatching {
+            android.util.Log.w(TAG, "$message ($redactedError)")
+        }
     }
 
     companion object {
         const val DEFAULT_PREFS_NAME = "spatial_cinema_encrypted_config"
+        private const val TAG = "EncryptedPrefsStorage"
     }
 }
 
@@ -152,31 +226,53 @@ class EncryptedConfigStore(
         encodeDefaults = true
     }
 
+    @Volatile
+    private var lastKnownGoodConfig: AppSecretsConfig? = null
+
+    @Volatile
+    private var decryptFailureActive: Boolean = false
+
+    val isDecryptFailureActive: Boolean
+        get() = decryptFailureActive
+
     override fun loadConfig(): AppSecretsConfig = synchronized(lock) {
-        val raw = storage.getString(CONFIG_STORAGE_KEY) ?: return@synchronized AppSecretsConfig()
-        runCatching {
-            json.decodeFromString<AppSecretsConfig>(raw)
-        }.getOrElse {
-            AppSecretsConfig()
+        when (val result = loadConfigInternalLocked()) {
+            is LoadResult.Ok -> result.config
+            is LoadResult.DecryptFailed -> lastKnownGoodConfig ?: AppSecretsConfig()
         }
     }
 
     override fun saveConfig(config: AppSecretsConfig) {
         synchronized(lock) {
+            if (decryptFailureActive && lastKnownGoodConfig == null && isEffectivelyEmpty(config)) {
+                return
+            }
             val encoded = json.encodeToString(config)
             storage.putString(CONFIG_STORAGE_KEY, encoded)
+            lastKnownGoodConfig = config
+            decryptFailureActive = false
         }
     }
 
     override fun updateConfig(transform: (AppSecretsConfig) -> AppSecretsConfig): AppSecretsConfig =
         synchronized(lock) {
-            val updated = transform(loadConfig())
+            val base = when (val result = loadConfigInternalLocked()) {
+                is LoadResult.Ok -> result.config
+                is LoadResult.DecryptFailed -> {
+                    val cached = lastKnownGoodConfig
+                    if (cached == null) {
+                        // 拒绝在无法解密现有密文时用空白默认配置覆盖磁盘，防止瞬时 Keystore 异常抹掉全部片源
+                        return@synchronized transform(AppSecretsConfig())
+                    }
+                    cached
+                }
+            }
+            val updated = transform(base)
             saveConfig(updated)
             updated
         }
 
-    override fun upsertServer(server: ServerConfig): AppSecretsConfig = synchronized(lock) {
-        val current = loadConfig()
+    override fun upsertServer(server: ServerConfig): AppSecretsConfig = updateConfig { current ->
         val updatedServers = current.servers.toMutableList()
         val existingIndex = updatedServers.indexOfFirst { it.id == server.id }
         if (existingIndex >= 0) {
@@ -187,40 +283,65 @@ class EncryptedConfigStore(
         val activeId = current.activeServerId?.takeIf { id ->
             updatedServers.any { it.id == id }
         } ?: server.id
-        val updated = current.copy(
+        current.copy(
             servers = updatedServers,
             activeServerId = activeId
         )
-        saveConfig(updated)
-        updated
     }
 
-    override fun setActiveServer(serverId: String): AppSecretsConfig = synchronized(lock) {
-        val current = loadConfig()
+    override fun setActiveServer(serverId: String): AppSecretsConfig = updateConfig { current ->
         val newActiveId = when {
             serverId.isBlank() -> null
             current.servers.any { it.id == serverId } -> serverId
             else -> current.activeServerId
         }
-        val updated = current.copy(activeServerId = newActiveId)
-        saveConfig(updated)
-        updated
+        current.copy(activeServerId = newActiveId)
     }
 
-    override fun removeServer(serverId: String): AppSecretsConfig = synchronized(lock) {
-        val current = loadConfig()
+    override fun removeServer(serverId: String): AppSecretsConfig = updateConfig { current ->
         val remaining = current.servers.filterNot { it.id == serverId }
         val newActiveId = if (current.activeServerId == serverId) {
             remaining.firstOrNull()?.id
         } else {
             current.activeServerId?.takeIf { id -> remaining.any { it.id == id } }
         }
-        val updated = current.copy(
+        current.copy(
             servers = remaining,
             activeServerId = newActiveId
         )
-        saveConfig(updated)
-        updated
+    }
+
+    private fun loadConfigInternalLocked(): LoadResult {
+        val raw = try {
+            storage.getString(CONFIG_STORAGE_KEY)
+        } catch (_: StorageDecryptException) {
+            decryptFailureActive = true
+            return LoadResult.DecryptFailed
+        }
+        if (raw == null) {
+            decryptFailureActive = false
+            return LoadResult.Ok(AppSecretsConfig())
+        }
+        val decoded = runCatching {
+            json.decodeFromString<AppSecretsConfig>(raw)
+        }.getOrElse {
+            AppSecretsConfig()
+        }
+        decryptFailureActive = false
+        lastKnownGoodConfig = decoded
+        return LoadResult.Ok(decoded)
+    }
+
+    private fun isEffectivelyEmpty(config: AppSecretsConfig): Boolean =
+        config.servers.isEmpty() &&
+            config.tmdbApiKey.isBlank() &&
+            config.aiApiKey.isBlank() &&
+            config.volcAsrAccessToken.isBlank() &&
+            config.privacyPinHash.isBlank()
+
+    private sealed interface LoadResult {
+        data class Ok(val config: AppSecretsConfig) : LoadResult
+        data object DecryptFailed : LoadResult
     }
 
     companion object {

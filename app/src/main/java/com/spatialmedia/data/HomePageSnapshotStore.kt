@@ -14,6 +14,8 @@ import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.io.File
 import java.nio.charset.StandardCharsets
+import java.nio.file.Files
+import java.nio.file.StandardCopyOption
 import java.security.MessageDigest
 import java.util.Locale
 import java.util.concurrent.ExecutorService
@@ -64,6 +66,9 @@ class HomePageSnapshotStore(
 ) {
     private val lock = Any()
     private val cacheDir = File(filesDir, SNAPSHOT_DIR_NAME)
+    private var nextMutationSeq: Long = 0L
+    private val latestMutationSeq = HashMap<String, Long>()
+    private val deletedSeq = HashMap<String, Long>()
     private val json = Json {
         ignoreUnknownKeys = true
         encodeDefaults = false
@@ -83,7 +88,13 @@ class HomePageSnapshotStore(
         }
         val file = snapshotFileFor(server.id)
         val raw = synchronized(lock) {
+            val latestSeq = latestMutationSeq[server.id]
+            if (latestSeq != null && deletedSeq[server.id] == latestSeq) {
+                return null
+            }
             if (!file.isFile) return null
+            val fileLength = file.length()
+            if (fileLength <= 0L || fileLength > MAX_SNAPSHOT_FILE_BYTES) return null
             runCatching {
                 json.decodeFromString<HomePageSnapshot>(file.readText(StandardCharsets.UTF_8))
             }.getOrNull()
@@ -184,8 +195,11 @@ class HomePageSnapshotStore(
             return
         }
 
+        val expectedSeq = synchronized(lock) {
+            recordMutationLocked(server.id, isDelete = false)
+        }
         val writeAction = Runnable {
-            writeAtomicallyLocked(server.id, sanitizedSnapshot)
+            writeAtomicallyLocked(server.id, sanitizedSnapshot, expectedSeq)
         }
         if (blocking || !persistAsync || ioExecutor.isShutdown) {
             writeAction.run()
@@ -196,18 +210,17 @@ class HomePageSnapshotStore(
 
     fun delete(serverId: String) {
         if (serverId.isBlank()) return
+        val expectedSeq = synchronized(lock) {
+            recordMutationLocked(serverId, isDelete = true)
+        }
         val action = Runnable {
-            synchronized(lock) {
-                val target = snapshotFileFor(serverId)
-                val tmp = File(target.parentFile, "${target.name}.tmp")
-                runCatching { if (target.exists()) target.delete() }
-                runCatching { if (tmp.exists()) tmp.delete() }
-            }
+            deleteLocked(serverId, expectedSeq)
         }
         if (!persistAsync || ioExecutor.isShutdown) {
             action.run()
         } else {
             runCatching { ioExecutor.execute(action) }
+                .onFailure { action.run() }
         }
     }
 
@@ -223,23 +236,68 @@ class HomePageSnapshotStore(
         ioExecutor.shutdown()
     }
 
-    private fun writeAtomicallyLocked(serverId: String, snapshot: HomePageSnapshot) {
+    private fun recordMutationLocked(serverId: String, isDelete: Boolean): Long {
+        val seq = ++nextMutationSeq
+        latestMutationSeq[serverId] = seq
+        if (isDelete) {
+            deletedSeq[serverId] = seq
+        } else {
+            deletedSeq.remove(serverId)
+        }
+        return seq
+    }
+
+    private fun deleteLocked(serverId: String, expectedSeq: Long) {
         synchronized(lock) {
+            if (latestMutationSeq[serverId] != expectedSeq) {
+                return
+            }
+            val target = snapshotFileFor(serverId)
+            val tmp = File(target.parentFile, "${target.name}.tmp")
+            runCatching { if (target.exists()) target.delete() }
+            runCatching { if (tmp.exists()) tmp.delete() }
+        }
+    }
+
+    private fun writeAtomicallyLocked(
+        serverId: String,
+        snapshot: HomePageSnapshot,
+        expectedSeq: Long
+    ) {
+        synchronized(lock) {
+            if (latestMutationSeq[serverId] != expectedSeq) {
+                return
+            }
+            val target = snapshotFileFor(serverId)
+            val tmp = File(cacheDir, "${target.name}.tmp")
             runCatching {
                 if (!cacheDir.exists()) {
                     cacheDir.mkdirs()
                 }
-                val target = snapshotFileFor(serverId)
-                val tmp = File(cacheDir, "${target.name}.tmp")
                 val payload = json.encodeToString(snapshot)
                 tmp.writeText(payload, StandardCharsets.UTF_8)
-                if (target.exists() && !target.delete()) {
-                    target.writeText(payload, StandardCharsets.UTF_8)
-                    tmp.delete()
-                } else if (!tmp.renameTo(target)) {
-                    target.writeText(payload, StandardCharsets.UTF_8)
-                    tmp.delete()
+                // 优先直接原子 rename 替换目标文件（不预先删除 target，防止强杀丢失快照）
+                if (!tmp.renameTo(target)) {
+                    val moved = runCatching {
+                        Files.move(
+                            tmp.toPath(),
+                            target.toPath(),
+                            StandardCopyOption.REPLACE_EXISTING
+                        )
+                        true
+                    }.getOrDefault(false)
+                    if (!moved) {
+                        if (target.exists()) {
+                            target.delete()
+                        }
+                        if (!tmp.renameTo(target)) {
+                            target.writeText(payload, StandardCharsets.UTF_8)
+                        }
+                    }
                 }
+            }
+            if (tmp.exists()) {
+                runCatching { tmp.delete() }
             }
         }
     }
@@ -321,6 +379,7 @@ class HomePageSnapshotStore(
         private const val MAX_SHELF_ITEMS = 16
         private const val MAX_EMBY_SHELVES = 24
         private const val MAX_OVERVIEW_CHARS = 240
+        internal const val MAX_SNAPSHOT_FILE_BYTES = 16L * 1024L * 1024L
 
         private val SENSITIVE_QUERY_KEYS = setOf(
             "api_key",

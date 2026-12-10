@@ -6,18 +6,35 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.TransferListener
 import com.spatialmedia.domain.DiagnosticLogger
+import com.spatialmedia.player.RedirectAndUaOkHttpFactory.toAuthority
+import okhttp3.Call
+import okhttp3.Connection
+import okhttp3.HttpUrl.Companion.toHttpUrl
+import okhttp3.Interceptor
+import okhttp3.OkHttpClient
+import okhttp3.Protocol
 import okhttp3.Request
+import okhttp3.Response
+import okhttp3.ResponseBody.Companion.toResponseBody
+import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
+import okhttp3.mockwebserver.RecordedRequest
 import org.junit.After
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertNull
 import org.junit.Assert.assertSame
 import org.junit.Assert.assertTrue
+import org.junit.Assert.fail
 import org.junit.Before
 import org.junit.Test
+import java.io.IOException
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
 
 class RedirectAndUaInterceptorTest {
 
@@ -339,5 +356,167 @@ class RedirectAndUaInterceptorTest {
         )
 
         assertNotNull(factory)
+    }
+
+    @Test
+    fun `toAuthority includes scheme so https and http on same host and port are isolated origins`() {
+        val httpsUrl = "https://media.example.test:8096/Videos/1/stream".toHttpUrl()
+        val httpUrl = "http://media.example.test:8096/Videos/1/stream".toHttpUrl()
+        assertEquals("https://media.example.test:8096", httpsUrl.toAuthority())
+        assertEquals("http://media.example.test:8096", httpUrl.toAuthority())
+        assertNotEquals(httpsUrl.toAuthority(), httpUrl.toAuthority())
+    }
+
+    @Test
+    fun `https to http downgrade redirect strips Authorization X-Emby-Token Cookie and embedded credentials`() {
+        val originHttpsWithCreds = "https://alice:topsecret@media.example.test:8096/Videos/7/stream"
+        val downgradedHttpTarget = "http://media.example.test:8096/Videos/7/direct.mkv"
+        val customUa = "DowngradeGuardUA/1.0"
+        val observedRequests = mutableListOf<Request>()
+
+        val interceptor = RedirectAndUaOkHttpFactory.UrlCredentialAndRedirectInterceptor(
+            initialOriginAuthority = "https://media.example.test:8096",
+            userAgent = customUa,
+            customHeaders = mapOf(
+                "X-Emby-Token" to "emby-secret-token",
+                "Cookie" to "sid=secret-cookie",
+                "Referer" to "https://referer.example.test/watch"
+            ),
+            logger = RecordingLogger()
+        )
+
+        val initialRequest = Request.Builder()
+            .url(originHttpsWithCreds)
+            .header("Authorization", "Bearer bearer-secret")
+            .header("Range", "bytes=0-1023")
+            .build()
+        val dummyCall = OkHttpClient().newCall(initialRequest)
+
+        val fakeChain = object : Interceptor.Chain {
+            override fun request(): Request = initialRequest
+            override fun call(): Call = dummyCall
+            override fun connection(): Connection? = null
+            override fun connectTimeoutMillis(): Int = 10_000
+            override fun withConnectTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain = this
+            override fun readTimeoutMillis(): Int = 10_000
+            override fun withReadTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain = this
+            override fun writeTimeoutMillis(): Int = 10_000
+            override fun withWriteTimeout(timeout: Int, unit: TimeUnit): Interceptor.Chain = this
+
+            override fun proceed(request: Request): Response {
+                observedRequests += request
+                return if (observedRequests.size == 1) {
+                    Response.Builder()
+                        .request(request)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(302)
+                        .message("Found")
+                        .header("Location", downgradedHttpTarget)
+                        .body("".toResponseBody(null))
+                        .build()
+                } else {
+                    Response.Builder()
+                        .request(request)
+                        .protocol(Protocol.HTTP_1_1)
+                        .code(206)
+                        .message("Partial Content")
+                        .body("ok".toResponseBody(null))
+                        .build()
+                }
+            }
+        }
+
+        interceptor.intercept(fakeChain).use { resp ->
+            assertEquals(206, resp.code)
+            assertEquals("ok", resp.body?.string())
+        }
+
+        assertEquals(2, observedRequests.size)
+        val httpsHop = observedRequests[0]
+        assertEquals("https", httpsHop.url.scheme)
+        assertNotNull("HTTPS origin should receive Authorization", httpsHop.header("Authorization"))
+        assertEquals("emby-secret-token", httpsHop.header("X-Emby-Token"))
+        assertEquals("sid=secret-cookie", httpsHop.header("Cookie"))
+
+        val httpDowngradeHop = observedRequests[1]
+        assertEquals("http", httpDowngradeHop.url.scheme)
+        assertNull("HTTPS->HTTP downgrade must strip Authorization", httpDowngradeHop.header("Authorization"))
+        assertNull("HTTPS->HTTP downgrade must strip X-Emby-Token", httpDowngradeHop.header("X-Emby-Token"))
+        assertNull("HTTPS->HTTP downgrade must strip Cookie", httpDowngradeHop.header("Cookie"))
+        assertEquals(customUa, httpDowngradeHop.header("User-Agent"))
+        assertEquals("bytes=0-1023", httpDowngradeHop.header("Range"))
+        assertEquals("https://referer.example.test/watch", httpDowngradeHop.header("Referer"))
+    }
+
+    @Test
+    fun `canceled request on cached 302 target rethrows IOException without evicting cache or retrying entry`() {
+        val cdnUrl = cdnServer.url("/cdn/movie.mkv").toString()
+        val originUrl = originServer.url("/Videos/88/stream?static=true").toString()
+
+        originServer.enqueue(
+            MockResponse()
+                .setResponseCode(302)
+                .addHeader("Location", cdnUrl)
+        )
+
+        val cdnHits = AtomicInteger(0)
+        val secondHitStarted = CountDownLatch(1)
+        val releaseSecondHit = CountDownLatch(1)
+        cdnServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                return when (cdnHits.incrementAndGet()) {
+                    1 -> MockResponse().setResponseCode(200).setBody("hit-1")
+                    2 -> {
+                        secondHitStarted.countDown()
+                        releaseSecondHit.await(3, TimeUnit.SECONDS)
+                        MockResponse().setResponseCode(200).setBody("hit-2-aborted")
+                    }
+                    else -> MockResponse().setResponseCode(200).setBody("hit-3-cached")
+                }
+            }
+        }
+
+        val client = RedirectAndUaOkHttpFactory.createClient(
+            originUrl = originUrl,
+            userAgent = "SeekCancelUA/1.0"
+        )
+
+        // 1. 首次请求走 302 入口并写入缓存
+        client.newCall(Request.Builder().url(originUrl).build()).execute().use { resp ->
+            assertEquals(200, resp.code)
+            assertEquals("hit-1", resp.body?.string())
+        }
+        assertEquals(1, originServer.requestCount)
+        assertEquals(1, cdnHits.get())
+
+        // 2. 第二次请求直连缓存 CDN，模拟快速拖动 seek 触发 Call.cancel()
+        val callToCancel = client.newCall(Request.Builder().url(originUrl).header("Range", "bytes=1024-2047").build())
+        val cancelThread = Thread {
+            if (secondHitStarted.await(3, TimeUnit.SECONDS)) {
+                callToCancel.cancel()
+            }
+        }
+        cancelThread.start()
+        try {
+            callToCancel.execute().use {
+                fail("Expected IOException when canceled during cached 302 request")
+            }
+        } catch (_: IOException) {
+            assertTrue("Call should report canceled", callToCancel.isCanceled())
+        } finally {
+            releaseSecondHit.countDown()
+            cancelThread.join(3_000L)
+        }
+
+        // 取消绝不可触发回退重走 originServer 302，也不可驱逐缓存
+        assertEquals("Canceled seek must not retry origin entry", 1, originServer.requestCount)
+
+        // 3. 第三次请求仍直接命中缓存 CDN，originServer 计数保持 1
+        client.newCall(Request.Builder().url(originUrl).header("Range", "bytes=4096-8191").build()).execute().use { resp ->
+            assertEquals(200, resp.code)
+            assertEquals("hit-3-cached", resp.body?.string())
+        }
+        assertEquals("Cached 302 target must remain valid after cancel", 1, originServer.requestCount)
+        assertEquals(3, cdnHits.get())
     }
 }

@@ -72,6 +72,7 @@ import com.spatialmedia.domain.EnvironmentMode
 import com.spatialmedia.domain.StereoLayout
 import com.spatialmedia.domain.VideoFormatSpec
 import com.spatialmedia.domain.VideoProjection
+import com.spatialmedia.domain.VrStereoRuntimeSnapshot
 import com.spatialmedia.player.DEFAULT_VIDEO_ASPECT_RATIO
 import com.spatialmedia.player.HandMicrogestureAction
 import com.spatialmedia.player.HandMicrogestureController
@@ -194,6 +195,8 @@ class MainActivity : AppSystemActivity() {
     private var lastSampledAmbientUrl: String? = null
     private var ambientPaletteJob: Job? = null
     private var wasPlayingBeforeMenu: Boolean = false
+    private var wasPausedBySystemMenu: Boolean = false
+    private var spatialResourcesTornDown: Boolean = false
 
     // Quest 3 手势追踪微手势与空间输入系统句柄（随生命周期注册与释放）
     private val handMicrogestureController = HandMicrogestureController()
@@ -279,10 +282,25 @@ class MainActivity : AppSystemActivity() {
     override fun onSessionStateChanged(state: SessionState) {
         super.onSessionStateChanged(state)
         when (state) {
-            SessionState.VISIBLE -> {
-                val playing = viewModel.playerState.value.isPlaying
-                wasPlayingBeforeMenu = playing
-                if (playing) viewModel.togglePlayPause()
+            SessionState.VISIBLE,
+            SessionState.SYNCHRONIZED -> {
+                if (!wasPausedBySystemMenu) {
+                    val playing = viewModel.playerState.value.isPlaying
+                    wasPlayingBeforeMenu = playing
+                    if (playing) {
+                        wasPausedBySystemMenu = true
+                        viewModel.togglePlayPause()
+                    }
+                }
+            }
+            SessionState.STOPPING,
+            SessionState.EXITING,
+            SessionState.LOSS_PENDING -> {
+                if (viewModel.playerState.value.isPlaying) {
+                    viewModel.togglePlayPause()
+                }
+                wasPlayingBeforeMenu = false
+                wasPausedBySystemMenu = false
             }
             SessionState.FOCUSED -> {
                 syncAvatarVisibility(
@@ -305,10 +323,12 @@ class MainActivity : AppSystemActivity() {
                         }
                     }
                 }
-                if (wasPlayingBeforeMenu && !viewModel.playerState.value.isPlaying && viewModel.playerState.value.isActive) {
+                val shouldResume = wasPlayingBeforeMenu
+                wasPlayingBeforeMenu = false
+                wasPausedBySystemMenu = false
+                if (shouldResume && !viewModel.playerState.value.isPlaying && viewModel.playerState.value.isActive) {
                     viewModel.togglePlayPause()
                 }
-                wasPlayingBeforeMenu = false
             }
             else -> Unit
         }
@@ -360,7 +380,10 @@ class MainActivity : AppSystemActivity() {
                     ComposeView(context).apply {
                         setContent {
                             SpatialCinemaTheme {
-                                val uiState by viewModel.uiState.collectAsState()
+                                val initialNavUiState = remember { viewModel.uiState.value }
+                                val uiState by remember {
+                                    viewModel.uiState.distinctUntilChanged(SpatialOverlayPolicy::navRailUiStateEquivalent)
+                                }.collectAsState(initial = initialNavUiState)
                                 CompositionLocalProvider(LocalHandTrackingActive provides uiState.isHandTrackingActive) {
                                     NavRailPanel(
                                         state = uiState,
@@ -408,8 +431,22 @@ class MainActivity : AppSystemActivity() {
                     ComposeView(context).apply {
                         setContent {
                             SpatialCinemaTheme {
-                                val uiState by viewModel.uiState.collectAsState()
-                                val playerState by viewModel.playerState.collectAsState()
+                                val initialHudPair = remember {
+                                    val initUi = viewModel.uiState.value
+                                    val initPlayer = viewModel.playerState.value
+                                    initUi to SpatialOverlayPolicy.normalizeHudPlayerState(initUi, initPlayer)
+                                }
+                                val hudPair by remember {
+                                    combine(
+                                        viewModel.uiState.distinctUntilChanged(SpatialOverlayPolicy::playerHudUiStateEquivalent),
+                                        viewModel.playerState
+                                    ) { ui, player ->
+                                        ui to SpatialOverlayPolicy.normalizeHudPlayerState(ui, player)
+                                    }.distinctUntilChanged { (uiA, playerA), (uiB, playerB) ->
+                                        SpatialOverlayPolicy.playerHudUiStateEquivalent(uiA, uiB) && playerA == playerB
+                                    }
+                                }.collectAsState(initial = initialHudPair)
+                                val (uiState, playerState) = hudPair
                                 CompositionLocalProvider(LocalHandTrackingActive provides uiState.isHandTrackingActive) {
                                     PlayerHudPanel(
                                         cinemaState = uiState,
@@ -466,12 +503,17 @@ class MainActivity : AppSystemActivity() {
                     ComposeView(context).apply {
                         setContent {
                             SpatialCinemaTheme {
-                                val uiState by viewModel.uiState.collectAsState()
+                                val initialDrawerUiState = remember { viewModel.uiState.value }
+                                val uiState by remember {
+                                    viewModel.uiState.distinctUntilChanged(SpatialOverlayPolicy::playerDrawerUiStateEquivalent)
+                                }.collectAsState(initial = initialDrawerUiState)
                                 val initialDrawerPlayerState = remember {
                                     viewModel.playerState.value.copy(
                                         positionMs = 0L,
                                         durationMs = 0L,
-                                        bufferingSpeedBytesPerSec = 0L
+                                        bufferingSpeedBytesPerSec = 0L,
+                                        currentSubtitleText = "",
+                                        subtitleCues = emptyList()
                                     )
                                 }
                                 val playerState by remember {
@@ -480,7 +522,9 @@ class MainActivity : AppSystemActivity() {
                                             it.copy(
                                                 positionMs = 0L,
                                                 durationMs = 0L,
-                                                bufferingSpeedBytesPerSec = 0L
+                                                bufferingSpeedBytesPerSec = 0L,
+                                                currentSubtitleText = "",
+                                                subtitleCues = emptyList()
                                             )
                                         }
                                         .distinctUntilChanged()
@@ -560,7 +604,10 @@ class MainActivity : AppSystemActivity() {
                     ComposeView(context).apply {
                         setContent {
                             SpatialCinemaTheme {
-                                val uiState by viewModel.uiState.collectAsState()
+                                val initialSubUiState = remember { viewModel.uiState.value }
+                                val uiState by remember {
+                                    viewModel.uiState.distinctUntilChanged(SpatialOverlayPolicy::subtitlesUiStateEquivalent)
+                                }.collectAsState(initial = initialSubUiState)
                                 val initialSubPlayerState = remember {
                                     viewModel.playerState.value.copy(
                                         positionMs = 0L,
@@ -824,7 +871,7 @@ class MainActivity : AppSystemActivity() {
                 liveScreenYawDeg = yawDeg
                 liveScreenPitchDeg = pitchDeg
                 applyLiveCinemaOrbitTransforms()
-                val now = System.currentTimeMillis()
+                val now = ControllerDriftFilter.monotonicNowMs()
                 if (now - lastOrbitUiSyncMs >= ORBIT_UI_FEEDBACK_INTERVAL_MS) {
                     lastOrbitUiSyncMs = now
                     activityScope.launch {
@@ -903,7 +950,7 @@ class MainActivity : AppSystemActivity() {
                     val action = handMicrogestureController.onMicrogesture(
                         gesture = gesture,
                         isActive = isActive,
-                        nowMs = System.currentTimeMillis(),
+                        nowMs = ControllerDriftFilter.monotonicNowMs(),
                         enabled = ui.handMicrogesturesEnabled,
                         isPlaying = player.isActive,
                         isSuppressed = !ui.isHandTrackingActive ||
@@ -936,7 +983,13 @@ class MainActivity : AppSystemActivity() {
 
     private fun observeSpatialState() {
         activityScope.launch {
-            combine(viewModel.uiState, viewModel.playerState) { cinema, player ->
+            val spatialUiFlow = viewModel.uiState
+                .map(SpatialOverlayPolicy::normalizeSpatialUiState)
+                .distinctUntilChanged()
+            val spatialPlayerFlow = viewModel.playerState
+                .map(SpatialOverlayPolicy::normalizeSpatialPlayerState)
+                .distinctUntilChanged()
+            combine(spatialUiFlow, spatialPlayerFlow) { cinema, player ->
                 cinema to player
             }.collect { (cinemaState, playerState) ->
                 syncSceneWithState(cinemaState, playerState)
@@ -1619,9 +1672,9 @@ class MainActivity : AppSystemActivity() {
             if (playerState.isActive) {
                 viewModel.attachVideoSurface(rawSurface)
                 // 暂停态从 GPU Tee 退回原始 OpenXR Surface 时，MediaCodec.setOutputSurface 不会主动重绘，
-                // 立即轻寻当前位点刷新原画，防止关闭自动对焦后仍残留旧减压帧
+                // 立即轻寻当前真实位点刷新原画，防止关闭自动对焦后仍残留旧减压帧（注意从 live playerState 读取真实 positionMs）
                 if (hadTee && !playerState.isPlaying) {
-                    viewModel.seekTo(playerState.positionMs)
+                    viewModel.seekTo(viewModel.playerState.value.positionMs)
                 }
             }
         }
@@ -1825,7 +1878,12 @@ class MainActivity : AppSystemActivity() {
         val videoAspect = playerState.videoAspectRatio
         val projection = activeVideoFormat?.projection ?: playerState.activeFormat.projection
 
+        val expectedCurved = projection == VideoProjection.CURVED_2D
+        val pendingCurvatureReshape = subtitlesPanelSceneObject != null &&
+            expectedCurved != lastAppliedSubIsCurved
+
         if (!forceUpdate &&
+            !pendingCurvatureReshape &&
             yaw == lastAppliedSubYawDeg &&
             pitch == lastAppliedSubPitchDeg &&
             dist == lastAppliedSubDistanceMeters &&
@@ -1864,7 +1922,7 @@ class MainActivity : AppSystemActivity() {
         )
 
         // CURVED_2D 下动态将字幕 Compositor 层重塑为与曲面银幕严格同心同弧度的 SceneCylinderLayer，
-        // 切回 FLAT_2D / VR180 / VR360 时自动恢复平面 SceneQuadLayer；仅在曲率显著变化时调用 reshape，零拖拽掉帧。
+        // 切回 FLAT_2D / VR180 / VR360 时自动恢复平面 SceneQuadLayer；仅在曲率显著变化且 reshape 成功后更新缓存。
         val panelObj = subtitlesPanelSceneObject
         if (panelObj != null) {
             val needReshape = placement.isCurved != lastAppliedSubIsCurved ||
@@ -1873,16 +1931,18 @@ class MainActivity : AppSystemActivity() {
                         abs(placement.baseCylinderRadiusMeters - lastAppliedSubBaseCylinderRadiusM) > SUBTITLE_CYLINDER_RADIUS_RESHAPE_EPSILON_M
                     ))
             if (needReshape) {
-                runCatching {
+                val reshaped = runCatching {
                     val config = buildSubtitlesPanelSettings(
                         isCurved = placement.isCurved,
                         baseCylinderRadiusMeters = placement.baseCylinderRadiusMeters
                     ).toPanelConfigOptions()
                     panelObj.reshape(config)
                     panelObj.layer?.setZIndex(1)
+                }.isSuccess
+                if (reshaped) {
+                    lastAppliedSubIsCurved = placement.isCurved
+                    lastAppliedSubBaseCylinderRadiusM = if (placement.isCurved) placement.baseCylinderRadiusMeters else Float.NaN
                 }
-                lastAppliedSubIsCurved = placement.isCurved
-                lastAppliedSubBaseCylinderRadiusM = if (placement.isCurved) placement.baseCylinderRadiusMeters else Float.NaN
             }
         }
 
@@ -2124,13 +2184,32 @@ class MainActivity : AppSystemActivity() {
         super.onStop()
     }
 
-    override fun onDestroy() {
+    /**
+     * 幂等释放所有空间/原生/GPU 资源：
+     * Meta Spatial SDK 0.15.0 `VrActivity.onPause()` 在 Activity 退出时会先于 `onDestroy()` 触发 `onSpatialShutdown()`
+     * 并销毁底层 OpenXR/Scene 原生对象；提前在此释放视频实体、EGL Tee、3D 氛围球幕、协程与微手势监听，
+     * 并在 `onDestroy()` 保留幂等兜底，彻底杜绝原生 Use-After-Free。
+     */
+    private fun teardownSpatialResources() {
+        if (spatialResourcesTornDown) return
+        spatialResourcesTornDown = true
+
         viewModel.flushHomeSnapshot(blocking = false)
+        if (isFinishing && viewModel.playerState.value.isActive && viewModel.playerState.value.isPlaying) {
+            viewModel.togglePlayPause()
+        }
+        wasPlayingBeforeMenu = false
+        wasPausedBySystemMenu = false
         isGripDraggingBrowser = false
         isGripDraggingScreen = false
         cachedShowControllers = null
         cachedShowHands = null
         ThumbstickScrollAxisFilter.suppressScrollForBrowserDrag = false
+        hoveredBrowserPointers.clear()
+        hoveredNavRailPointers.clear()
+        hoveredHudPointers.clear()
+        hoveredDrawerPointers.clear()
+        subtitlesPanelSceneObject = null
         microgestureListenerHandle?.let { handle ->
             runCatching { systemManager.tryFindSystem<MicrogesturesSystem>()?.removeListener(handle) }
         }
@@ -2146,6 +2225,16 @@ class MainActivity : AppSystemActivity() {
         teardownActiveVideoEntity()
         environment3DManager?.destroy()
         environment3DManager = null
+        ControllerDriftFilter.resetSessionState()
+    }
+
+    override fun onSpatialShutdown() {
+        teardownSpatialResources()
+        super.onSpatialShutdown()
+    }
+
+    override fun onDestroy() {
+        teardownSpatialResources()
         super.onDestroy()
     }
 
@@ -2391,6 +2480,162 @@ internal object SpatialOverlayPolicy {
     private const val SUBTITLE_MIN_IN_FRONT_GAP_M = 0.14f
     private const val MIN_SAFE_SUBTITLE_DISTANCE_M = 1.05f
     private const val VR_SPHERE_RADIUS_M = 12.0f
+    private val DEFAULT_VR_STEREO_SNAPSHOT = VrStereoRuntimeSnapshot()
+
+    /**
+     * 90Hz 空间同步层专用的 `PlayerUiState` 裁剪：剥离每 500ms 跳动的播放时钟与缓冲速率，
+     * 避免 `syncSceneWithState()` 在稳态播放期间每秒空转。
+     */
+    fun normalizeSpatialPlayerState(state: PlayerUiState): PlayerUiState = state.copy(
+        positionMs = 0L,
+        durationMs = 0L,
+        bufferingSpeedBytesPerSec = 0L
+    )
+
+    /**
+     * 90Hz 空间同步层专用的 `CinemaUiState` 裁剪：剥离高频语音音量波形与 5Hz VR 立体对焦遥测快照。
+     */
+    fun normalizeSpatialUiState(state: CinemaUiState): CinemaUiState = state.copy(
+        voiceSearch = if (state.voiceSearch.audioLevel != 0f) {
+            state.voiceSearch.copy(audioLevel = 0f)
+        } else {
+            state.voiceSearch
+        },
+        vrStereoRuntimeSnapshot = DEFAULT_VR_STEREO_SNAPSHOT
+    )
+
+    /**
+     * 左侧导航栏 Compose 订阅等价判断：仅追踪导航栏实际渲染字段，
+     * 彻底避免播放态、VR 对焦遥测或语音波形变化触发隐藏导航栏重组。
+     */
+    fun navRailUiStateEquivalent(a: CinemaUiState, b: CinemaUiState): Boolean =
+        a.activeCollection == b.activeCollection &&
+            a.activeServer == b.activeServer &&
+            a.destination == b.destination &&
+            a.embyFolderStack == b.embyFolderStack &&
+            a.environmentMode == b.environmentMode &&
+            a.hasPrivacyPin == b.hasPrivacyPin &&
+            a.isHandTrackingActive == b.isHandTrackingActive &&
+            a.isPrivacyUnlocked == b.isPrivacyUnlocked &&
+            a.isTestingServer == b.isTestingServer &&
+            a.lanServerUrl == b.lanServerUrl &&
+            a.libraries == b.libraries &&
+            a.libraryViewMode == b.libraryViewMode &&
+            a.selectedItem == b.selectedItem &&
+            a.serverConnectionStatus == b.serverConnectionStatus &&
+            a.servers == b.servers &&
+            a.showPinUnlockModal == b.showPinUnlockModal &&
+            a.showScrapeDetailSheet == b.showScrapeDetailSheet &&
+            a.showSettings == b.showSettings &&
+            a.voiceSearch.isActive == b.voiceSearch.isActive &&
+            a.webDavCurrentDir == b.webDavCurrentDir
+
+    /**
+     * 底部播控栏 Compose 订阅等价判断：剥离 VR 遥测、语音状态与浏览态字段。
+     */
+    fun playerHudUiStateEquivalent(a: CinemaUiState, b: CinemaUiState): Boolean =
+        a.detailParts == b.detailParts &&
+            a.environmentMode == b.environmentMode &&
+            a.episodes == b.episodes &&
+            a.isHandTrackingActive == b.isHandTrackingActive &&
+            a.microScrubState == b.microScrubState &&
+            a.playbackQueue == b.playbackQueue &&
+            a.playerHudDrawer == b.playerHudDrawer &&
+            a.playerHudLocked == b.playerHudLocked &&
+            a.playerHudVisible == b.playerHudVisible &&
+            a.playerQuickFeedback == b.playerQuickFeedback
+
+    /**
+     * 底部播控栏 `PlayerUiState` 裁剪：
+     * - 播控栏隐藏且无快捷反馈（或处于锁屏/微进度预览）时剥离 `positionMs` 与 `bufferingSpeedBytesPerSec`，
+     *   消除隐藏状态下每秒 2 次的无效 Compose 重组；
+     * - 始终剥离字幕 Cue 文本，避免每句字幕切换触发播控栏重组。
+     */
+    fun normalizeHudPlayerState(cinemaState: CinemaUiState, playerState: PlayerUiState): PlayerUiState {
+        val needsLiveClock = playerState.isActive &&
+            !cinemaState.microScrubState.isActive &&
+            ((cinemaState.playerHudVisible && !cinemaState.playerHudLocked) ||
+                !cinemaState.playerQuickFeedback.isNullOrBlank())
+        return if (needsLiveClock) {
+            playerState.copy(
+                currentSubtitleText = "",
+                subtitleCues = emptyList()
+            )
+        } else {
+            playerState.copy(
+                positionMs = 0L,
+                durationMs = 0L,
+                bufferingSpeedBytesPerSec = 0L,
+                currentSubtitleText = "",
+                subtitleCues = emptyList()
+            )
+        }
+    }
+
+    /**
+     * 独立播控抽屉面板 Compose 订阅等价判断：
+     * - 抽屉与连播倒计时均关闭时零重组；
+     * - 忽略语音搜索波形与微进度预览；仅在打开「画面设置」抽屉时追踪 `vrStereoRuntimeSnapshot`。
+     */
+    fun playerDrawerUiStateEquivalent(a: CinemaUiState, b: CinemaUiState): Boolean {
+        if (a.isHandTrackingActive != b.isHandTrackingActive ||
+            a.playerHudVisible != b.playerHudVisible ||
+            a.playerHudLocked != b.playerHudLocked ||
+            a.playerHudDrawer != b.playerHudDrawer ||
+            a.nextEpisodeCountdownSec != b.nextEpisodeCountdownSec
+        ) {
+            return false
+        }
+        val drawerVisible = a.nextEpisodeCountdownSec != null ||
+            (a.playerHudVisible && !a.playerHudLocked && a.playerHudDrawer != PlayerHudDrawer.NONE)
+        if (!drawerVisible) {
+            return true
+        }
+        val needVrSnapshot = a.playerHudVisible &&
+            !a.playerHudLocked &&
+            a.playerHudDrawer == PlayerHudDrawer.DISPLAY
+        return a.activeEpisodeId == b.activeEpisodeId &&
+            a.autoPlayNextEnabled == b.autoPlayNextEnabled &&
+            a.environmentMode == b.environmentMode &&
+            a.episodes == b.episodes &&
+            a.nextEpisodeCandidate == b.nextEpisodeCandidate &&
+            a.nextQueueCandidate == b.nextQueueCandidate &&
+            a.playbackQueue == b.playbackQueue &&
+            a.playbackQueueIndex == b.playbackQueueIndex &&
+            a.screenDistanceMeters == b.screenDistanceMeters &&
+            a.screenPitchDeg == b.screenPitchDeg &&
+            a.screenScale == b.screenScale &&
+            a.screenYawDeg == b.screenYawDeg &&
+            a.subtitleBgAlpha == b.subtitleBgAlpha &&
+            a.subtitleDistanceMeters == b.subtitleDistanceMeters &&
+            a.subtitleFontSizeSp == b.subtitleFontSizeSp &&
+            a.subtitleScale == b.subtitleScale &&
+            a.subtitleVerticalOffsetDeg == b.subtitleVerticalOffsetDeg &&
+            a.videoColorConfig == b.videoColorConfig &&
+            a.vrAutofocusConfig == b.vrAutofocusConfig &&
+            a.vrStereoCompareOriginal == b.vrStereoCompareOriginal &&
+            (!needVrSnapshot || a.vrStereoRuntimeSnapshot == b.vrStereoRuntimeSnapshot)
+    }
+
+    /**
+     * 独立字幕面板 Compose 订阅等价判断：
+     * 剥离语音波形、微进度与 HUD 状态；仅在开启 VR 自动对焦调试浮层时响应 `vrStereoRuntimeSnapshot`，
+     * 彻底杜绝 VR180 播放期间字幕面板 5Hz 无效重组。
+     */
+    fun subtitlesUiStateEquivalent(a: CinemaUiState, b: CinemaUiState): Boolean {
+        if (a.subtitleBgAlpha != b.subtitleBgAlpha ||
+            a.subtitleFontSizeSp != b.subtitleFontSizeSp ||
+            a.subtitleVerticalOffsetDeg != b.subtitleVerticalOffsetDeg ||
+            a.vrAutofocusConfig.debugOverlayEnabled != b.vrAutofocusConfig.debugOverlayEnabled
+        ) {
+            return false
+        }
+        return if (a.vrAutofocusConfig.debugOverlayEnabled) {
+            a.vrStereoRuntimeSnapshot == b.vrStereoRuntimeSnapshot
+        } else {
+            true
+        }
+    }
 
     /**
      * 计算主界面曲面屏与左翼导航栏在任意球面环绕角 `(yawDeg, pitchDeg)`、视距与缩放比例下的严格共弧刚体位姿：

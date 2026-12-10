@@ -113,6 +113,9 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
 import kotlin.random.Random
 
 enum class PlayerHudDrawer {
@@ -383,13 +386,30 @@ class ServerSessionCache(
         get() = synchronized(lock) { field }
         set(value) = synchronized(lock) { field = value }
 
-    val itemsByLibrary: MutableMap<String, CachedLibraryPage> = LinkedHashMap()
-    val detailByItemId: MutableMap<String, MediaItem> = LinkedHashMap()
+    val itemsByLibrary: MutableMap<String, CachedLibraryPage> =
+        object : LinkedHashMap<String, CachedLibraryPage>(16, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, CachedLibraryPage>?): Boolean =
+                size > MAX_CACHED_LIBRARY_PAGES
+        }
+    val detailByItemId: MutableMap<String, MediaItem> =
+        object : LinkedHashMap<String, MediaItem>(32, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, MediaItem>?): Boolean {
+                if (size > MAX_CACHED_DETAILS) {
+                    eldest?.key?.let { detailLoadedAtByItemId.remove(it) }
+                    return true
+                }
+                return false
+            }
+        }
     val seasonsBySeriesId: MutableMap<String, List<Season>> = LinkedHashMap()
     val episodesBySeasonKey: MutableMap<String, List<Episode>> = LinkedHashMap()
     val episodesLoadedAtBySeason: MutableMap<Pair<String, String>, Long> = LinkedHashMap()
     val detailLoadedAtByItemId: MutableMap<String, Long> = LinkedHashMap()
-    val webDavDirCache: MutableMap<String, List<WebDavResource>> = LinkedHashMap()
+    val webDavDirCache: MutableMap<String, List<WebDavResource>> =
+        object : LinkedHashMap<String, List<WebDavResource>>(16, 0.75f, true) {
+            override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, List<WebDavResource>>?): Boolean =
+                size > MAX_CACHED_WEBDAV_DIRS
+        }
     val scrollPositions: MutableMap<String, ScrollAnchor> = LinkedHashMap()
     private val indexedWebDavLibraries: MutableSet<String> = HashSet()
 
@@ -591,6 +611,15 @@ class ServerSessionCache(
         if (continueWatching.any { it.id == updated.id }) {
             continueWatching = continueWatching.map { if (it.id == updated.id) updated else it }
         }
+        if (homeRandomPicks.any { it.id == updated.id }) {
+            homeRandomPicks = homeRandomPicks.map { if (it.id == updated.id) updated else it }
+        }
+        if (homeLatestMovies.any { it.id == updated.id }) {
+            homeLatestMovies = homeLatestMovies.map { if (it.id == updated.id) updated else it }
+        }
+        if (homeLatestShows.any { it.id == updated.id }) {
+            homeLatestShows = homeLatestShows.map { if (it.id == updated.id) updated else it }
+        }
         if (latestShelves.any { shelf -> shelf.items.any { it.id == updated.id } }) {
             latestShelves = latestShelves.map { shelf ->
                 if (shelf.items.any { it.id == updated.id }) {
@@ -639,6 +668,15 @@ class ServerSessionCache(
 
         if (continueWatching.any { it.id == itemId }) {
             continueWatching = continueWatching.map { it.withUpdatedProgress() }
+        }
+        if (homeRandomPicks.any { it.id == itemId }) {
+            homeRandomPicks = homeRandomPicks.map { it.withUpdatedProgress() }
+        }
+        if (homeLatestMovies.any { it.id == itemId }) {
+            homeLatestMovies = homeLatestMovies.map { it.withUpdatedProgress() }
+        }
+        if (homeLatestShows.any { it.id == itemId }) {
+            homeLatestShows = homeLatestShows.map { it.withUpdatedProgress() }
         }
 
         if (latestShelves.any { shelf -> shelf.items.any { it.id == itemId } }) {
@@ -692,6 +730,9 @@ class ServerSessionCache(
     companion object {
         private const val TICKS_PER_MS = 10_000L
         const val EMBY_EPISODE_CACHE_TTL_MS = 10L * 60L * 1000L
+        const val MAX_CACHED_LIBRARY_PAGES = 48
+        const val MAX_CACHED_DETAILS = 160
+        const val MAX_CACHED_WEBDAV_DIRS = 80
     }
 }
 
@@ -1385,43 +1426,55 @@ internal fun filterAndSortMediaItems(
     val asc = sortDirection == SortDirection.ASCENDING
     return when (sortBy) {
         MediaSortBy.DATE_CREATED -> if (asc) filtered.reversed() else filtered
-        MediaSortBy.NAME -> filtered.sortedWith(
-            if (asc) compareBy<MediaItem> { it.title.lowercase(Locale.ROOT) }
-            else compareByDescending<MediaItem> { it.title.lowercase(Locale.ROOT) }
-        )
-        MediaSortBy.RATING -> filtered.sortedWith(
-            if (asc) {
-                compareBy<MediaItem> { it.rating == null }
-                    .thenBy { it.rating ?: Float.POSITIVE_INFINITY }
-                    .thenBy { it.title.lowercase(Locale.ROOT) }
-            } else {
-                compareBy<MediaItem> { it.rating == null }
-                    .thenByDescending { it.rating ?: Float.NEGATIVE_INFINITY }
-                    .thenBy { it.title.lowercase(Locale.ROOT) }
-            }
-        )
-        MediaSortBy.YEAR -> filtered.sortedWith(
-            if (asc) {
-                compareBy<MediaItem> { it.year == null }
-                    .thenBy { it.year ?: Int.MAX_VALUE }
-                    .thenBy { it.title.lowercase(Locale.ROOT) }
-            } else {
-                compareBy<MediaItem> { it.year == null }
-                    .thenByDescending { it.year ?: Int.MIN_VALUE }
-                    .thenBy { it.title.lowercase(Locale.ROOT) }
-            }
-        )
-        MediaSortBy.DURATION -> filtered.sortedWith(
-            if (asc) {
-                compareBy<MediaItem> { it.runtimeTicks <= 0L }
-                    .thenBy { it.runtimeTicks }
-                    .thenBy { it.title.lowercase(Locale.ROOT) }
-            } else {
-                compareBy<MediaItem> { it.runtimeTicks <= 0L }
-                    .thenByDescending { it.runtimeTicks }
-                    .thenBy { it.title.lowercase(Locale.ROOT) }
-            }
-        )
+        MediaSortBy.NAME -> filtered
+            .map { it to it.title.lowercase(Locale.ROOT) }
+            .sortedWith(
+                if (asc) compareBy { it.second }
+                else compareByDescending { it.second }
+            )
+            .map { it.first }
+        MediaSortBy.RATING -> filtered
+            .map { it to it.title.lowercase(Locale.ROOT) }
+            .sortedWith(
+                if (asc) {
+                    compareBy<Pair<MediaItem, String>> { it.first.rating == null }
+                        .thenBy { it.first.rating ?: Float.POSITIVE_INFINITY }
+                        .thenBy { it.second }
+                } else {
+                    compareBy<Pair<MediaItem, String>> { it.first.rating == null }
+                        .thenByDescending { it.first.rating ?: Float.NEGATIVE_INFINITY }
+                        .thenBy { it.second }
+                }
+            )
+            .map { it.first }
+        MediaSortBy.YEAR -> filtered
+            .map { it to it.title.lowercase(Locale.ROOT) }
+            .sortedWith(
+                if (asc) {
+                    compareBy<Pair<MediaItem, String>> { it.first.year == null }
+                        .thenBy { it.first.year ?: Int.MAX_VALUE }
+                        .thenBy { it.second }
+                } else {
+                    compareBy<Pair<MediaItem, String>> { it.first.year == null }
+                        .thenByDescending { it.first.year ?: Int.MIN_VALUE }
+                        .thenBy { it.second }
+                }
+            )
+            .map { it.first }
+        MediaSortBy.DURATION -> filtered
+            .map { it to it.title.lowercase(Locale.ROOT) }
+            .sortedWith(
+                if (asc) {
+                    compareBy<Pair<MediaItem, String>> { it.first.runtimeTicks <= 0L }
+                        .thenBy { it.first.runtimeTicks }
+                        .thenBy { it.second }
+                } else {
+                    compareBy<Pair<MediaItem, String>> { it.first.runtimeTicks <= 0L }
+                        .thenByDescending { it.first.runtimeTicks }
+                        .thenBy { it.second }
+                }
+            )
+            .map { it.first }
         MediaSortBy.RANDOM -> filtered.shuffled()
     }
 }
@@ -1492,6 +1545,21 @@ internal fun applyLocalPlaybackProgress(
             state.items.map { it.patched() }
         } else {
             state.items
+        },
+        homeRandomPicks = if (state.homeRandomPicks.any { it.id == itemId }) {
+            state.homeRandomPicks.map { it.patched() }
+        } else {
+            state.homeRandomPicks
+        },
+        homeLatestMovies = if (state.homeLatestMovies.any { it.id == itemId }) {
+            state.homeLatestMovies.map { it.patched() }
+        } else {
+            state.homeLatestMovies
+        },
+        homeLatestShows = if (state.homeLatestShows.any { it.id == itemId }) {
+            state.homeLatestShows.map { it.patched() }
+        } else {
+            state.homeLatestShows
         },
         latestShelves = if (state.latestShelves.any { shelf -> shelf.items.any { it.id == itemId } }) {
             state.latestShelves.map { shelf ->
@@ -1648,17 +1716,37 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
     private val folderFormatPreferenceStore = FolderFormatPreferenceStore(appContext.filesDir)
     private val sessionCacheManager = CinemaSessionCacheManager()
     private val fallbackScrollPositions = ConcurrentHashMap<String, ScrollAnchor>()
+    private val repositoryPoolLock = Any()
     private val repositoryByServerId = LinkedHashMap<String, MediaRepository>()
     private val repositoryConfigByServerId = LinkedHashMap<String, ServerConfig>()
 
     private var activeRepository: MediaRepository? = null
     private var lanConfigServer: LanConfigServer? = null
+    private val isTogglingLanServer = AtomicBoolean(false)
 
     @Volatile
     private var sessionGeneration: Long = 0L
 
     @Volatile
     private var catalogReadyServerId: String? = null
+
+    @Volatile
+    private var activeScanServerId: String? = null
+
+    @Volatile
+    private var activeScrapeServerId: String? = null
+
+    @Volatile
+    private var lastVoiceAudioLevel: Float = 0f
+
+    @Volatile
+    private var lastVoiceAudioLevelEmitMs: Long = 0L
+
+    @Volatile
+    private var latestVrStereoRuntimeSnapshot: VrStereoRuntimeSnapshot = VrStereoRuntimeSnapshot()
+
+    @Volatile
+    private var lastVrStereoSnapshotEmitMs: Long = 0L
 
     @Volatile
     private var recordAudioPermissionRequester: (() -> Unit)? = null
@@ -1674,6 +1762,10 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
     private var detailExtrasLoadJob: Job? = null
     private var collectionLoadJob: Job? = null
     private var episodeDetailHydrateJob: Job? = null
+    private var webDavDirJob: Job? = null
+    private var playbackStartJob: Job? = null
+    private var playbackCompletedJob: Job? = null
+    private val playbackLaunchToken = AtomicLong(0L)
 
     private sealed interface DetailOverlaySnapshot {
         data class ItemSnapshot(
@@ -1831,6 +1923,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
         ControllerDriftFilter.updateConfig(clampedAntiDrift)
         val hasPin = PrivacyLockHelper.hasConfiguredPin(config.privacyPinHash)
         val effectiveVoice = resolveEffectiveVolcAsrConfig(config)
+        val preserveActiveVideoColor = playbackEngine.state.value.isActive
         _uiState.update { state ->
             state.copy(
                 localSubnetPrefix = subnet ?: state.localSubnetPrefix,
@@ -1847,8 +1940,8 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                 handMicrogesturesEnabled = if (preservePendingPrefs) state.handMicrogesturesEnabled else effectiveHandMicrogestures,
                 hideControllersDuringPlayback = if (preservePendingPrefs) state.hideControllersDuringPlayback else effectiveHideControllersDuringPlayback,
                 embyPosterAspect = config.embyPosterAspect,
-                // HDR 亮度/色调映射不持久化记忆，每次启动保持干净默认
-                videoColorConfig = VideoColorConfig(),
+                // HDR 亮度/色调映射不持久化记忆，但播放期间保存其他设置时绝不清空用户当前调校
+                videoColorConfig = if (preserveActiveVideoColor) state.videoColorConfig else VideoColorConfig(),
                 vrAutofocusConfig = if (preservePendingPrefs) state.vrAutofocusConfig else effectiveVrAutofocus,
                 screenDistanceMeters = if (preservePendingPrefs) state.screenDistanceMeters else clampedDisplay.screenDistanceMeters,
                 screenScale = if (preservePendingPrefs) state.screenScale else clampedDisplay.screenScale,
@@ -1880,7 +1973,34 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
         )
     }
 
-    private fun getOrCreateRepository(server: ServerConfig): MediaRepository {
+    private inline fun <T> runCatchingCancellable(block: () -> T): Result<T> =
+        try {
+            Result.success(block())
+        } catch (ce: CancellationException) {
+            throw ce
+        } catch (t: Throwable) {
+            Result.failure(t)
+        }
+
+    private fun isServerPrivacyBlocked(server: ServerConfig?): Boolean {
+        if (server == null || !server.isLocked) return false
+        val state = _uiState.value
+        val hasPin = state.hasPrivacyPin || PrivacyLockHelper.hasConfiguredPin(latestSecretsConfig.privacyPinHash)
+        return PrivacyLockHelper.isServerAccessBlocked(
+            server = server,
+            hasPin = hasPin,
+            isPrivacyUnlocked = state.isPrivacyUnlocked
+        )
+    }
+
+    private fun pushDetailNavSnapshot(snapshot: DetailOverlaySnapshot) {
+        while (detailNavStack.size >= MAX_DETAIL_NAV_STACK_DEPTH) {
+            detailNavStack.removeFirst()
+        }
+        detailNavStack.addLast(snapshot)
+    }
+
+    private fun getOrCreateRepository(server: ServerConfig): MediaRepository = synchronized(repositoryPoolLock) {
         val existingConfig = repositoryConfigByServerId[server.id]
         val existingRepo = repositoryByServerId[server.id]
         if (existingRepo != null && existingConfig == server) {
@@ -1889,12 +2009,25 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
         val created = createRepository(server)
         repositoryByServerId[server.id] = created
         repositoryConfigByServerId[server.id] = server
-        return created
+        created
     }
 
-    private fun registerRepository(server: ServerConfig, repo: MediaRepository) {
+    private fun registerRepository(server: ServerConfig, repo: MediaRepository) = synchronized(repositoryPoolLock) {
         repositoryByServerId[server.id] = repo
         repositoryConfigByServerId[server.id] = server
+    }
+
+    private fun updateCachedRepositoryConfig(server: ServerConfig) = synchronized(repositoryPoolLock) {
+        repositoryConfigByServerId[server.id] = server
+    }
+
+    private fun removeCachedRepository(serverId: String) = synchronized(repositoryPoolLock) {
+        repositoryByServerId.remove(serverId)
+        repositoryConfigByServerId.remove(serverId)
+    }
+
+    private fun getCachedRepository(serverId: String): MediaRepository? = synchronized(repositoryPoolLock) {
+        repositoryByServerId[serverId]
     }
 
     private fun syncActiveSourceAuth(server: ServerConfig?) {
@@ -1921,10 +2054,14 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
         detailNavStack.clear()
         episodeDetailHydrateJob?.cancel()
         episodeDetailHydrateJob = null
+        webDavDirJob?.cancel()
+        webDavDirJob = null
         webDavScanJob?.cancel()
         webDavScanJob = null
+        activeScanServerId = null
         scrapeJob?.cancel()
         scrapeJob = null
+        activeScrapeServerId = null
         searchDebounceJob?.cancel()
         searchDebounceJob = null
     }
@@ -2560,7 +2697,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
             ) {
                 // 仅在 HTTP 401/403 令牌失效时重新登录，网络/超时/TLS 错误立即快速失败
                 val reAuthResult = withContext(Dispatchers.IO) {
-                    runCatching {
+                    runCatchingCancellable {
                         val reAuthed = effectiveRepo.authenticate(effectiveServer).getOrThrow()
                         val updatedCfg = configStore.upsertServer(reAuthed)
                         latestSecretsConfig = updatedCfg
@@ -2963,7 +3100,8 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
         viewMode: LibraryViewMode = LibraryViewMode.ALL,
         folderId: String? = null,
         userInitiatedScan: Boolean = forceRefresh,
-        sortDirection: SortDirection = _uiState.value.sortDirection
+        sortDirection: SortDirection = _uiState.value.sortDirection,
+        onScanCompleted: (() -> Unit)? = null
     ) {
         val virtualTypes = mediaTypesForVirtualLibrary(libraryId)
         val effectiveViewMode = if (repo is WebDavRepository || virtualTypes != null) LibraryViewMode.ALL else viewMode
@@ -3021,7 +3159,8 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                 expectedGen = expectedGen,
                 forceRefresh = forceRefresh,
                 preserveExistingOnScreen = preserveExistingOnScreen,
-                userInitiatedScan = userInitiatedScan
+                userInitiatedScan = userInitiatedScan,
+                onScanCompleted = onScanCompleted
             )
         } else {
             launchEmbyLibraryFetch(
@@ -3075,7 +3214,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
         catalogLoadJob = viewModelScope.launch {
             val result = withContext(Dispatchers.IO) {
                 if (repo is WebDavRepository) {
-                    runCatching {
+                    runCatchingCancellable {
                         val all = repo.getCachedItemsByMediaTypesImmediate(
                             mediaTypes = mediaTypes,
                             searchQuery = query.takeIf { it.isNotBlank() },
@@ -3278,11 +3417,13 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
         expectedGen: Long,
         forceRefresh: Boolean,
         preserveExistingOnScreen: Boolean,
-        userInitiatedScan: Boolean = forceRefresh
+        userInitiatedScan: Boolean = forceRefresh,
+        onScanCompleted: (() -> Unit)? = null
     ) {
         webDavScanJob?.cancel()
         loadMoreJob?.cancel()
         loadMoreJob = null
+        activeScanServerId = serverId
 
         val cache = sessionCacheManager.forServer(serverId)
         val alreadyIndexedInSession = cache.isWebDavLibraryIndexed(libraryId)
@@ -3321,6 +3462,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         webDavScanJob = viewModelScope.launch {
+            try {
             // 第一步：毫秒级校验持久化索引新鲜度（遵循 Infuse 扫库策略）并读取本地缓存立即上屏
             val maxAgeMs = WebDavScanDecisionPolicy.maxAgeMsForPolicy(policy)
             val (hasFreshPersisted, lastScanMs, immediate) = withContext(Dispatchers.IO) {
@@ -3423,6 +3565,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                         webDavLastScanEpochMs = lastScanMs
                     )
                 }
+                onScanCompleted?.invoke()
                 return@launch
             }
 
@@ -3442,71 +3585,111 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                 )
             }
 
-            // 第二步：后台流式扫描目录，每批新发现的影片实时合入上屏
+            // 第二步：后台流式扫描目录，每批新发现的影片按节流间隔在计算线程排序后合入上屏
             val discoveredMap = LinkedHashMap<String, MediaItem>()
             for (item in immediate) {
                 discoveredMap[item.id] = item
             }
+            val batchUiFlushLock = Any()
+            var lastBatchFlushMs = 0L
+            var batchFlushScheduled = false
+            var batchUiFlushJob: Job? = null
+            val scanScope = this
 
-            val scanResult = withContext(Dispatchers.IO) {
-                repo.indexLibraryProgressive(
-                    libraryId = libraryId,
-                    forceRefresh = forceRefresh,
-                    onProgress = { progress ->
-                        if (sessionGeneration != expectedGen) return@indexLibraryProgressive
-                        val banner = buildWebDavScanBanner(progress)
-                        _uiState.update { state ->
-                            if (state.activeServer?.id != serverId) state
-                            else state.copy(activeTaskBanner = banner)
-                        }
-                    },
-                    onItemsBatch = { batchItems ->
-                        if (sessionGeneration != expectedGen) return@indexLibraryProgressive
-                        synchronized(discoveredMap) {
-                            for (item in batchItems) {
-                                discoveredMap[item.id] = item
-                            }
-                            val currentState = _uiState.value
-                            val liveQuery = currentState.searchQuery
-                            val liveSort = currentState.sortBy
-                            val liveSortDir = currentState.sortDirection
-                            val filteredSorted = filterAndSortMediaItems(
-                                items = discoveredMap.values.toList(),
-                                searchQuery = liveQuery,
-                                sortBy = liveSort,
-                                sortDirection = liveSortDir
-                            )
-                            val targetCount = maxOf(PAGE_SIZE, currentState.items.size)
-                            val visibleSlice = filteredSorted.take(targetCount)
-                            val cached = cache.putLibraryPage(
-                                libraryId = libraryId,
-                                sortBy = liveSort,
-                                searchQuery = liveQuery,
-                                items = visibleSlice,
-                                totalCount = filteredSorted.size,
-                                loadedAtMs = System.currentTimeMillis(),
-                                sortDirection = liveSortDir
-                            )
+            val scanResult = try {
+                withContext(Dispatchers.IO) {
+                    repo.indexLibraryProgressive(
+                        libraryId = libraryId,
+                        forceRefresh = forceRefresh,
+                        onProgress = { progress ->
+                            if (sessionGeneration != expectedGen) return@indexLibraryProgressive
+                            val banner = buildWebDavScanBanner(progress)
                             _uiState.update { state ->
-                                if (state.activeServer?.id != serverId ||
-                                    state.selectedLibraryId != libraryId ||
-                                    state.sortBy != liveSort ||
-                                    state.sortDirection != liveSortDir ||
-                                    state.searchQuery != liveQuery
-                                ) {
-                                    state
-                                } else {
-                                    state.copy(
-                                        items = cached.items,
-                                        totalItemsCount = cached.totalCount,
-                                        hasMoreItems = cached.hasMore,
-                                        isLoading = false
-                                    )
+                                if (state.activeServer?.id != serverId) state
+                                else state.copy(activeTaskBanner = banner)
+                            }
+                        },
+                        onItemsBatch = { batchItems ->
+                            if (sessionGeneration != expectedGen) return@indexLibraryProgressive
+                            synchronized(discoveredMap) {
+                                for (item in batchItems) {
+                                    discoveredMap[item.id] = item
+                                }
+                            }
+                            synchronized(batchUiFlushLock) {
+                                if (!batchFlushScheduled) {
+                                    batchFlushScheduled = true
+                                    val nowMs = System.currentTimeMillis()
+                                    val elapsed = nowMs - lastBatchFlushMs
+                                    val waitMs = if (lastBatchFlushMs == 0L || elapsed >= WEBDAV_BATCH_UI_THROTTLE_MS) {
+                                        0L
+                                    } else {
+                                        WEBDAV_BATCH_UI_THROTTLE_MS - elapsed
+                                    }
+                                    batchUiFlushJob = scanScope.launch(Dispatchers.Default) {
+                                        if (waitMs > 0L) delay(waitMs)
+                                        synchronized(batchUiFlushLock) {
+                                            lastBatchFlushMs = System.currentTimeMillis()
+                                            batchFlushScheduled = false
+                                        }
+                                        if (sessionGeneration != expectedGen) return@launch
+                                        val snapshotItems = synchronized(discoveredMap) {
+                                            ArrayList(discoveredMap.values)
+                                        }
+                                        val currentState = _uiState.value
+                                        val liveQuery = currentState.searchQuery
+                                        val liveSort = currentState.sortBy
+                                        val liveSortDir = currentState.sortDirection
+                                        val targetCount = maxOf(PAGE_SIZE, currentState.items.size)
+                                        val filteredSorted = filterAndSortMediaItems(
+                                            items = snapshotItems,
+                                            searchQuery = liveQuery,
+                                            sortBy = liveSort,
+                                            sortDirection = liveSortDir
+                                        )
+                                        if (sessionGeneration != expectedGen) return@launch
+                                        val visibleSlice = filteredSorted.take(targetCount)
+                                        val cached = cache.putLibraryPage(
+                                            libraryId = libraryId,
+                                            sortBy = liveSort,
+                                            searchQuery = liveQuery,
+                                            items = visibleSlice,
+                                            totalCount = filteredSorted.size,
+                                            loadedAtMs = System.currentTimeMillis(),
+                                            sortDirection = liveSortDir
+                                        )
+                                        _uiState.update { state ->
+                                            if (state.activeServer?.id != serverId ||
+                                                state.selectedLibraryId != libraryId ||
+                                                state.sortBy != liveSort ||
+                                                state.sortDirection != liveSortDir ||
+                                                state.searchQuery != liveQuery
+                                            ) {
+                                                state
+                                            } else {
+                                                state.copy(
+                                                    items = cached.items,
+                                                    totalItemsCount = cached.totalCount,
+                                                    hasMoreItems = cached.hasMore,
+                                                    isLoading = false
+                                                )
+                                            }
+                                        }
+                                    }
                                 }
                             }
                         }
-                    }
-                )
+                    )
+                }
+            } finally {
+                val pendingFlush = synchronized(batchUiFlushLock) {
+                    val j = batchUiFlushJob
+                    batchUiFlushJob = null
+                    batchFlushScheduled = false
+                    j
+                }
+                pendingFlush?.cancel()
+                pendingFlush?.join()
             }
             if (sessionGeneration != expectedGen) return@launch
 
@@ -3608,6 +3791,8 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
 
+                onScanCompleted?.invoke()
+
                 if (liveQuery.isBlank() && tmdbApiClient.isConfigured()) {
                     launchWebDavScrape(
                         libraryId = libraryId,
@@ -3628,6 +3813,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
             }.onFailure { error ->
+                if (error is CancellationException) return@onFailure
                 val reason = ServerAddressHelper.describeConnectionError(error)
                 logger.log(TAG, "Progressive WebDAV scan failed for library=${RedactingDiagnosticLogger.hashItemToken(libraryId)}", error)
                 _uiState.update { state ->
@@ -3650,6 +3836,11 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                         },
                         statusMessage = "无法连接「$targetName」：$reason"
                     )
+                }
+            }
+            } finally {
+                if (activeScanServerId == serverId) {
+                    activeScanServerId = null
                 }
             }
         }
@@ -4447,7 +4638,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
             null
         }
 
-        // WebDAV 在「电影/剧集」页点击更新片库时，同时对聚合库执行一次全量增量扫描，扫描完成后刷新当前分页
+        // WebDAV 在「电影/剧集」页点击更新片库时，先对聚合库执行增量扫描，扫描完成后再重载当前虚拟库分页
         if (repo is WebDavRepository && (targetLibId == VIRTUAL_MOVIES_LIBRARY_ID || targetLibId == VIRTUAL_SHOWS_LIBRARY_ID)) {
             val aggId = state.libraries.firstOrNull { it.id == WebDavRepository.AGGREGATED_LIBRARY_ID }?.id
                 ?: state.libraries.firstOrNull()?.id
@@ -4464,8 +4655,35 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                     preserveExistingOnScreen = true,
                     viewMode = LibraryViewMode.ALL,
                     folderId = null,
-                    userInitiatedScan = true
+                    userInitiatedScan = true,
+                    onScanCompleted = {
+                        if (sessionGeneration != expectedGen) return@loadLibraryContent
+                        val live = _uiState.value
+                        if (live.activeServer?.id != server.id) return@loadLibraryContent
+                        val cache = sessionCacheManager.forServer(server.id)
+                        cache.clearLibraryPages(VIRTUAL_MOVIES_LIBRARY_ID)
+                        cache.clearLibraryPages(VIRTUAL_SHOWS_LIBRARY_ID)
+                        val liveStillMatches = (targetLibId == VIRTUAL_MOVIES_LIBRARY_ID && live.destination is AppDestination.Movies) ||
+                            (targetLibId == VIRTUAL_SHOWS_LIBRARY_ID && live.destination is AppDestination.Shows)
+                        if (liveStillMatches) {
+                            loadLibraryContent(
+                                server = server,
+                                repo = repo,
+                                libraryId = targetLibId,
+                                query = live.searchQuery,
+                                sortBy = live.sortBy,
+                                sortDirection = live.sortDirection,
+                                expectedGen = expectedGen,
+                                forceRefresh = true,
+                                preserveExistingOnScreen = true,
+                                viewMode = currentViewMode,
+                                folderId = currentFolderId,
+                                userInitiatedScan = true
+                            )
+                        }
+                    }
                 )
+                return
             }
         }
 
@@ -4524,7 +4742,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
             val result = withContext(Dispatchers.IO) {
                 if (virtualTypes != null) {
                     if (repo is WebDavRepository) {
-                        runCatching {
+                        runCatchingCancellable {
                             val allCached = repo.getCachedItemsByMediaTypesImmediate(
                                 mediaTypes = virtualTypes,
                                 searchQuery = expectedQuery.takeIf { it.isNotBlank() },
@@ -4549,7 +4767,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                         )
                     }
                 } else if (repo is WebDavRepository && webDavScanJob?.isActive == true) {
-                    runCatching {
+                    runCatchingCancellable {
                         val allCached = repo.getCachedItemsImmediate(
                             libraryId = effectiveLibraryId,
                             searchQuery = expectedQuery.takeIf { it.isNotBlank() },
@@ -4743,8 +4961,10 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
 
+        webDavDirJob?.cancel()
+        webDavDirJob = null
         if (cachedEntries == null) {
-            viewModelScope.launch {
+            webDavDirJob = viewModelScope.launch {
                 loadWebDavDirectoryInternal(
                     serverId = server.id,
                     repo = repo,
@@ -4776,30 +4996,41 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
         val expectedGen = sessionGeneration
 
         viewModelScope.launch {
-            val (nextPins, added) = WebDavPinnedShortcutPolicy.togglePinnedDir(
-                existing = server.pinnedDirs,
-                dirPath = normalizedPath
-            )
-            if (nextPins == WebDavPinnedShortcutPolicy.normalizePinnedDirs(server.pinnedDirs)) {
-                return@launch
-            }
-            val updatedServer = server.copy(pinnedDirs = nextPins)
+            var updatedServer: ServerConfig? = null
+            var added = false
+            var changed = false
             val savedConfig = withContext(Dispatchers.IO) {
-                configStore.upsertServer(updatedServer)
+                configStore.updateConfig { cfg ->
+                    val latest = cfg.servers.firstOrNull { it.id == server.id } ?: return@updateConfig cfg
+                    val (nextPins, wasAdded) = WebDavPinnedShortcutPolicy.togglePinnedDir(
+                        existing = latest.pinnedDirs,
+                        dirPath = normalizedPath
+                    )
+                    if (nextPins == WebDavPinnedShortcutPolicy.normalizePinnedDirs(latest.pinnedDirs)) {
+                        return@updateConfig cfg
+                    }
+                    val patched = latest.copy(pinnedDirs = nextPins)
+                    updatedServer = patched
+                    added = wasAdded
+                    changed = true
+                    cfg.copy(servers = cfg.servers.map { if (it.id == server.id) patched else it })
+                }
             }
+            if (!changed) return@launch
+            val finalServer = updatedServer ?: return@launch
+            latestSecretsConfig = savedConfig
+            updateCachedRepositoryConfig(finalServer)
             if (sessionGeneration != expectedGen) return@launch
 
-            latestSecretsConfig = savedConfig
-            repositoryConfigByServerId[updatedServer.id] = updatedServer
-            (activeRepository as? WebDavRepository)?.updateServerConfig(updatedServer)
-            syncActiveSourceAuth(updatedServer)
+            (activeRepository as? WebDavRepository)?.updateServerConfig(finalServer)
+            syncActiveSourceAuth(finalServer)
 
             val dirName = normalizedPath.substringAfterLast('/').ifBlank { normalizedPath }
             _uiState.update { state ->
-                if (state.activeServer?.id != updatedServer.id) state
+                if (state.activeServer?.id != finalServer.id) state
                 else state.copy(
                     servers = savedConfig.servers,
-                    activeServer = updatedServer,
+                    activeServer = finalServer,
                     statusMessage = if (added) {
                         "已固定捷径「$dirName」（仅直达浏览，不入库、不刮削）"
                     } else {
@@ -4844,7 +5075,9 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     private fun refreshAllWebDavLastScanTimestamps() {
-        val webDavServers = _uiState.value.servers.filter { it.type == SourceType.WEBDAV }
+        val webDavServers = _uiState.value.servers.filter {
+            it.type == SourceType.WEBDAV && !isServerPrivacyBlocked(it)
+        }
         if (webDavServers.isEmpty()) return
         viewModelScope.launch {
             val loadedMap = withContext(Dispatchers.IO) {
@@ -4863,19 +5096,37 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
 
     fun updateWebDavScanPolicy(policy: WebDavScanPolicy, serverId: String? = null) {
         val server = resolveTargetWebDavServer(serverId) ?: return
+        if (isServerPrivacyBlocked(server)) {
+            val msg = "媒体源「${server.name}」已上锁，请先解锁隐私锁后再修改扫库策略"
+            _uiState.update {
+                it.copy(
+                    scraperNotice = msg,
+                    serverFormNotice = msg,
+                    serverFormIsError = true,
+                    statusMessage = msg
+                )
+            }
+            return
+        }
         if (server.webDavScanPolicy == policy) return
-        val updatedServer = server.copy(webDavScanPolicy = policy)
 
         viewModelScope.launch {
+            var updatedServer: ServerConfig? = null
             val savedConfig = withContext(Dispatchers.IO) {
-                configStore.upsertServer(updatedServer)
+                configStore.updateConfig { cfg ->
+                    val latest = cfg.servers.firstOrNull { it.id == server.id } ?: return@updateConfig cfg
+                    val patched = latest.copy(webDavScanPolicy = policy)
+                    updatedServer = patched
+                    cfg.copy(servers = cfg.servers.map { if (it.id == server.id) patched else it })
+                }
             }
+            val finalServer = updatedServer ?: return@launch
             latestSecretsConfig = savedConfig
-            repositoryConfigByServerId[updatedServer.id] = updatedServer
-            (getOrCreateRepository(updatedServer) as? WebDavRepository)?.updateServerConfig(updatedServer)
-            val isActive = _uiState.value.activeServer?.id == updatedServer.id
+            updateCachedRepositoryConfig(finalServer)
+            (getOrCreateRepository(finalServer) as? WebDavRepository)?.updateServerConfig(finalServer)
+            val isActive = _uiState.value.activeServer?.id == finalServer.id
             if (isActive) {
-                syncActiveSourceAuth(updatedServer)
+                syncActiveSourceAuth(finalServer)
             }
             val policyLabel = when (policy) {
                 WebDavScanPolicy.SMART_INCREMENTAL -> "智能增量（24 小时内免重扫）"
@@ -4884,9 +5135,9 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.update { state ->
                 state.copy(
                     servers = savedConfig.servers,
-                    activeServer = if (state.activeServer?.id == updatedServer.id) updatedServer else state.activeServer,
-                    scraperNotice = "「${updatedServer.name}」扫库策略已设为：$policyLabel",
-                    statusMessage = "「${updatedServer.name}」扫库策略已设为：$policyLabel"
+                    activeServer = if (state.activeServer?.id == finalServer.id) finalServer else state.activeServer,
+                    scraperNotice = "「${finalServer.name}」扫库策略已设为：$policyLabel",
+                    statusMessage = "「${finalServer.name}」扫库策略已设为：$policyLabel"
                 )
             }
         }
@@ -4896,6 +5147,19 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
      * 一键将指定 WebDAV 整盘（`/`）设为/取消设为媒体库（可在设置页或文件根目录直接调用，支持任意已保存 DAV）。
      */
     fun toggleWholeWebDavAsLibrary(serverId: String? = null) {
+        val server = resolveTargetWebDavServer(serverId)
+        if (isServerPrivacyBlocked(server)) {
+            val msg = "媒体源「${server!!.name}」已上锁，请先解锁隐私锁后再修改媒体库目录"
+            _uiState.update {
+                it.copy(
+                    scraperNotice = msg,
+                    serverFormNotice = msg,
+                    serverFormIsError = true,
+                    statusMessage = msg
+                )
+            }
+            return
+        }
         toggleFavoriteWebDavDirForServer(serverId = serverId, dirPath = WebDavRepository.ROOT_VIDEOS_LIBRARY_ID)
     }
 
@@ -4917,6 +5181,18 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                 it.copy(
                     scraperNotice = "尚未配置任何 WebDAV 服务器，请先在「媒体源」页添加 WebDAV。",
                     statusMessage = "请先添加 WebDAV 媒体源"
+                )
+            }
+            return
+        }
+        if (isServerPrivacyBlocked(server)) {
+            val msg = "媒体源「${server.name}」已上锁，请先解锁隐私锁后再执行扫描"
+            _uiState.update {
+                it.copy(
+                    scraperNotice = msg,
+                    serverFormNotice = msg,
+                    serverFormIsError = true,
+                    statusMessage = msg
                 )
             }
             return
@@ -4985,6 +5261,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
         forceRefresh: Boolean
     ) {
         webDavScanJob?.cancel()
+        activeScanServerId = server.id
         val scopeLabel = if (libraryId == WebDavRepository.AGGREGATED_LIBRARY_ID) {
             "全部已入库目录"
         } else if (libraryId == WebDavRepository.ROOT_VIDEOS_LIBRARY_ID) {
@@ -5009,6 +5286,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         webDavScanJob = viewModelScope.launch {
+            try {
             val scanResult = withContext(Dispatchers.IO) {
                 repo.indexLibraryProgressive(
                     libraryId = libraryId,
@@ -5075,6 +5353,11 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
             }
+            } finally {
+                if (activeScanServerId == server.id) {
+                    activeScanServerId = null
+                }
+            }
         }
     }
 
@@ -5107,8 +5390,10 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
             _uiState.value.activeTaskBanner?.isActive == true
         webDavScanJob?.cancel()
         webDavScanJob = null
+        activeScanServerId = null
         scrapeJob?.cancel()
         scrapeJob = null
+        activeScrapeServerId = null
 
         _uiState.update { state ->
             val updatedProgress = state.scrapeProgress?.let { progress ->
@@ -5133,6 +5418,18 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
 
     fun clearWebDavMetadataCache(serverId: String? = null) {
         val server = resolveTargetWebDavServer(serverId)
+        if (isServerPrivacyBlocked(server)) {
+            val msg = "媒体源「${server!!.name}」已上锁，请先解锁隐私锁后再清除缓存"
+            _uiState.update {
+                it.copy(
+                    scraperNotice = msg,
+                    serverFormNotice = msg,
+                    serverFormIsError = true,
+                    statusMessage = msg
+                )
+            }
+            return
+        }
         val repo = if (server != null) getOrCreateRepository(server) as? WebDavRepository else null
         if (server == null || repo == null) {
             _uiState.update {
@@ -5144,11 +5441,18 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         val isActiveServer = _uiState.value.activeServer?.id == server.id
-        if (isActiveServer) {
+        var cancelledBackgroundTask = false
+        if (isActiveServer || activeScanServerId == server.id) {
+            if (webDavScanJob?.isActive == true) cancelledBackgroundTask = true
             webDavScanJob?.cancel()
             webDavScanJob = null
+            if (activeScanServerId == server.id) activeScanServerId = null
+        }
+        if (isActiveServer || activeScrapeServerId == server.id) {
+            if (scrapeJob?.isActive == true) cancelledBackgroundTask = true
             scrapeJob?.cancel()
             scrapeJob = null
+            if (activeScrapeServerId == server.id) activeScrapeServerId = null
         }
 
         viewModelScope.launch {
@@ -5182,6 +5486,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                     } else {
                         state.copy(
                             webDavLastScanByServerId = updatedMap,
+                            activeTaskBanner = if (cancelledBackgroundTask) null else state.activeTaskBanner,
                             scraperNotice = "已清除「${server.name}」元数据与目录索引缓存（观看进度已保留），请点击扫描重新索引。",
                             statusMessage = "已清除「${server.name}」WebDAV 缓存（观看进度已保留）"
                         )
@@ -5236,8 +5541,10 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
             )
         }
 
+        webDavDirJob?.cancel()
+        webDavDirJob = null
         if (cachedEntries == null || forceRefresh) {
-            viewModelScope.launch {
+            webDavDirJob = viewModelScope.launch {
                 loadWebDavDirectoryInternal(
                     serverId = server.id,
                     repo = repo,
@@ -5301,7 +5608,6 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                     }
                     if (state.webDavCurrentDir != path) {
                         state.copy(
-                            webDavDirLoading = false,
                             isTestingServer = false,
                             serverConnectionStatus = ServerConnectionStatus.CONNECTED,
                             serverConnectionError = null,
@@ -5326,10 +5632,11 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                 scheduleTransientStatusAutoClear(expectedGen, msg)
             }
         }.onFailure { error ->
+            if (error is CancellationException) return@onFailure
             val reason = ServerAddressHelper.describeConnectionError(error)
             logger.log(TAG, "Failed to browse WebDAV directory path=${RedactingDiagnosticLogger.hashItemToken(path)}", error)
             _uiState.update { state ->
-                if (state.activeServer?.id != serverId) {
+                if (state.activeServer?.id != serverId || state.webDavCurrentDir != path) {
                     state
                 } else {
                     val markConnectionFailed = path == "/" ||
@@ -5337,26 +5644,15 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                     val serverName = state.activeServer.name
                     val nextStatus = if (markConnectionFailed) ServerConnectionStatus.FAILED else state.serverConnectionStatus
                     val nextError = if (markConnectionFailed) reason else state.serverConnectionError
-                    if (state.webDavCurrentDir != path) {
-                        state.copy(
-                            isLoading = false,
-                            isTestingServer = false,
-                            webDavDirLoading = false,
-                            serverConnectionStatus = nextStatus,
-                            serverConnectionError = nextError,
-                            statusMessage = if (markConnectionFailed) "无法连接「$serverName」：$reason" else state.statusMessage
-                        )
-                    } else {
-                        state.copy(
-                            isLoading = false,
-                            isTestingServer = false,
-                            webDavDirLoading = false,
-                            webDavDirError = "读取目录失败：$reason",
-                            serverConnectionStatus = nextStatus,
-                            serverConnectionError = nextError,
-                            statusMessage = if (markConnectionFailed) "无法连接「$serverName」：$reason" else state.statusMessage
-                        )
-                    }
+                    state.copy(
+                        isLoading = false,
+                        isTestingServer = false,
+                        webDavDirLoading = false,
+                        webDavDirError = "读取目录失败：$reason",
+                        serverConnectionStatus = nextStatus,
+                        serverConnectionError = nextError,
+                        statusMessage = if (markConnectionFailed) "无法连接「$serverName」：$reason" else state.statusMessage
+                    )
                 }
             }
         }
@@ -5368,32 +5664,51 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
 
     fun toggleFavoriteWebDavDirForServer(serverId: String?, dirPath: String) {
         val server = resolveTargetWebDavServer(serverId) ?: return
+        if (isServerPrivacyBlocked(server)) {
+            val msg = "媒体源「${server.name}」已上锁，请先解锁隐私锁后再修改媒体库目录"
+            _uiState.update {
+                it.copy(
+                    scraperNotice = msg,
+                    serverFormNotice = msg,
+                    serverFormIsError = true,
+                    statusMessage = msg
+                )
+            }
+            return
+        }
         val repo = getOrCreateRepository(server) as? WebDavRepository ?: return
         val expectedGen = sessionGeneration
         val isActiveTarget = _uiState.value.activeServer?.id == server.id
         val normalizedPath = WebDavPathUtils.normalizePath(dirPath)
 
         viewModelScope.launch {
-            val currentFavs = server.favoriteDirs.map(WebDavPathUtils::normalizePath).distinct()
-            val added: Boolean
-            val nextFavs = if (normalizedPath in currentFavs) {
-                added = false
-                currentFavs.filterNot { it == normalizedPath }
-            } else {
-                added = true
-                currentFavs + normalizedPath
-            }
-
-            val updatedServer = server.copy(favoriteDirs = nextFavs)
+            var updatedServer: ServerConfig? = null
+            var added = false
+            var nextFavs: List<String> = emptyList()
             val savedConfig = withContext(Dispatchers.IO) {
-                configStore.upsertServer(updatedServer)
+                configStore.updateConfig { cfg ->
+                    val latest = cfg.servers.firstOrNull { it.id == server.id } ?: return@updateConfig cfg
+                    val currentFavs = latest.favoriteDirs.map(WebDavPathUtils::normalizePath).distinct()
+                    val computedFavs = if (normalizedPath in currentFavs) {
+                        added = false
+                        currentFavs.filterNot { it == normalizedPath }
+                    } else {
+                        added = true
+                        currentFavs + normalizedPath
+                    }
+                    nextFavs = computedFavs
+                    val patched = latest.copy(favoriteDirs = computedFavs)
+                    updatedServer = patched
+                    cfg.copy(servers = cfg.servers.map { if (it.id == server.id) patched else it })
+                }
             }
+            val finalServer = updatedServer ?: return@launch
 
             latestSecretsConfig = savedConfig
-            repositoryConfigByServerId[updatedServer.id] = updatedServer
-            repo.updateServerConfig(updatedServer)
-            if (isActiveTarget && _uiState.value.activeServer?.id == updatedServer.id) {
-                syncActiveSourceAuth(updatedServer)
+            updateCachedRepositoryConfig(finalServer)
+            repo.updateServerConfig(finalServer)
+            if (isActiveTarget && _uiState.value.activeServer?.id == finalServer.id) {
+                syncActiveSourceAuth(finalServer)
             }
 
             withContext(Dispatchers.IO) {
@@ -5403,7 +5718,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                 repo.getLibraries().getOrDefault(emptyList())
             }
 
-            val cache = sessionCacheManager.forServer(updatedServer.id)
+            val cache = sessionCacheManager.forServer(finalServer.id)
             cache.libraries = newLibraries
             cache.clearLibraryPages(WebDavRepository.AGGREGATED_LIBRARY_ID)
             cache.clearLibraryPages(normalizedPath)
@@ -5411,13 +5726,13 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
             val isWholeDav = normalizedPath == WebDavRepository.ROOT_VIDEOS_LIBRARY_ID
             val dirName = if (isWholeDav) "整个 DAV (/)" else normalizedPath.substringAfterLast('/')
             val noticeText = when {
-                isWholeDav && added -> "已将「${updatedServer.name}」整个 DAV 设为媒体库（将递归扫描全部目录）"
-                isWholeDav && !added -> "已取消「${updatedServer.name}」整盘媒体库挂载"
+                isWholeDav && added -> "已将「${finalServer.name}」整个 DAV 设为媒体库（将递归扫描全部目录）"
+                isWholeDav && !added -> "已取消「${finalServer.name}」整盘媒体库挂载"
                 added -> "已收藏「$dirName」为媒体库（共 ${nextFavs.size} 个媒体库目录）"
                 else -> "已取消收藏「$dirName」"
             }
 
-            if (!isActiveTarget || _uiState.value.activeServer?.id != updatedServer.id) {
+            if (!isActiveTarget || _uiState.value.activeServer?.id != finalServer.id) {
                 _uiState.update { state ->
                     state.copy(
                         servers = savedConfig.servers,
@@ -5435,7 +5750,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                     ?: newLibraries.firstOrNull()?.id
                 state.copy(
                     servers = savedConfig.servers,
-                    activeServer = updatedServer,
+                    activeServer = finalServer,
                     libraries = newLibraries,
                     selectedLibraryId = keptLibId,
                     items = if (newLibraries.isEmpty()) emptyList() else state.items,
@@ -5449,6 +5764,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
             // 刚收藏目录时在后台流式预索引并增量刮削该目录（不阻塞文件目录浏览，支持随时取消）
             if (added) {
                 webDavScanJob?.cancel()
+                activeScanServerId = finalServer.id
                 _uiState.update {
                     it.copy(
                         activeTaskBanner = LibraryTaskBanner(
@@ -5462,6 +5778,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                     )
                 }
                 webDavScanJob = viewModelScope.launch {
+                    try {
                     val preScanResult = withContext(Dispatchers.IO) {
                         repo.indexLibraryProgressive(
                             libraryId = normalizedPath,
@@ -5469,7 +5786,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                             onProgress = { progress ->
                                 if (sessionGeneration != expectedGen) return@indexLibraryProgressive
                                 _uiState.update { state ->
-                                    if (state.activeServer?.id != updatedServer.id) state
+                                    if (state.activeServer?.id != finalServer.id) state
                                     else state.copy(activeTaskBanner = buildWebDavScanBanner(progress))
                                 }
                             }
@@ -5483,7 +5800,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                         if (sessionGeneration != expectedGen) return@launch
                         cache.webDavLastScanEpochMs = updatedLastScanMs
                         _uiState.update { state ->
-                            if (state.activeServer?.id != updatedServer.id) state
+                            if (state.activeServer?.id != finalServer.id) state
                             else state.copy(webDavLastScanEpochMs = updatedLastScanMs)
                         }
                         if (tmdbApiClient.isConfigured()) {
@@ -5500,8 +5817,14 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                                 }
                             }
                         }
-                    }.onFailure {
+                    }.onFailure { error ->
+                        if (error is CancellationException) return@onFailure
                         _uiState.update { it.copy(activeTaskBanner = null) }
+                    }
+                    } finally {
+                        if (activeScanServerId == finalServer.id) {
+                            activeScanServerId = null
+                        }
                     }
                 }
             }
@@ -5515,6 +5838,11 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
         cancelNextEpisodeCountdownInternal()
+        playbackStartJob?.cancel()
+        playbackCompletedJob?.cancel()
+        playbackCompletedJob = null
+        val launchToken = playbackLaunchToken.incrementAndGet()
+        val expectedGen = sessionGeneration
         val serverId = _uiState.value.activeServer?.id
         val normalizedTarget = WebDavPathUtils.normalizePath(resource.path)
         val currentDirEntries = _uiState.value.webDavDirEntries
@@ -5529,11 +5857,12 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
             startResourcePath = resource.path,
             fallbackResource = resource
         )
-        viewModelScope.launch {
+        playbackStartJob = viewModelScope.launch {
             _uiState.update { it.copy(statusMessage = "正在准备播放 ${resource.name}...") }
             val specResult = withContext(Dispatchers.IO) {
                 repo.resolveDirectFilePlayback(resource)
             }
+            if (sessionGeneration != expectedGen || playbackLaunchToken.get() != launchToken) return@launch
             val rawSpec = specResult.getOrElse { error ->
                 _uiState.update {
                     it.copy(
@@ -5549,7 +5878,10 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                 fallbackDir = _uiState.value.webDavCurrentDir,
                 seriesId = null
             )
+            if (sessionGeneration != expectedGen || playbackLaunchToken.get() != launchToken) return@launch
             activePlaybackSpec = effectiveSpec
+            latestVrStereoRuntimeSnapshot = VrStereoRuntimeSnapshot()
+            lastVrStereoSnapshotEmitMs = 0L
             _uiState.update {
                 it.copy(
                     statusMessage = null,
@@ -5577,19 +5909,23 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                     withContext(Dispatchers.IO) {
                         repo.resolveDirectFilePlayback(resource)
                     }.onSuccess { refreshed ->
-                        activePlaybackSpec = refreshed
+                        if (playbackLaunchToken.get() == launchToken) {
+                            activePlaybackSpec = refreshed
+                        }
                     }
                 },
-                onPlaybackEnded = { onPlaybackCompleted() },
+                onPlaybackEnded = { onPlaybackCompleted(launchToken) },
                 formatOverride = savedFolderFormat,
                 onAutoDetectedFormat = { detectedFormat, reason ->
                     val label = formatVideoFormatLabel(detectedFormat)
                     showQuickFeedback("自动识别：$label（$reason）", 2_200L)
                 }
             )
+            if (sessionGeneration != expectedGen || playbackLaunchToken.get() != launchToken) return@launch
             withContext(Dispatchers.IO) {
                 repo.reportPlaybackStart(effectiveSpec, effectiveSpec.startPositionMs)
             }
+            if (sessionGeneration != expectedGen || playbackLaunchToken.get() != launchToken) return@launch
             startProgressHeartbeat()
         }
     }
@@ -5776,109 +6112,147 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         val expectedGen = sessionGeneration
+        lastVoiceAudioLevel = 0f
+        lastVoiceAudioLevelEmitMs = 0L
         voiceSearchClient.startListening(
             config = config,
             listener = object : DoubaoVoiceSearchClient.Listener {
                 override fun onConnecting() {
-                    if (sessionGeneration != expectedGen) return
-                    _uiState.update {
-                        it.copy(
-                            voiceSearch = VoiceSearchUiState(
-                                phase = VoiceSearchPhase.CONNECTING,
-                                liveTranscript = "",
-                                audioLevel = 0f,
-                                errorMessage = null
+                    lastVoiceAudioLevel = 0f
+                    lastVoiceAudioLevelEmitMs = 0L
+                    viewModelScope.launch(Dispatchers.Main.immediate) {
+                        if (sessionGeneration != expectedGen) return@launch
+                        _uiState.update {
+                            it.copy(
+                                voiceSearch = VoiceSearchUiState(
+                                    phase = VoiceSearchPhase.CONNECTING,
+                                    liveTranscript = "",
+                                    audioLevel = 0f,
+                                    errorMessage = null
+                                )
                             )
-                        )
+                        }
                     }
                 }
 
                 override fun onListening() {
-                    if (sessionGeneration != expectedGen) return
-                    _uiState.update {
-                        it.copy(
-                            voiceSearch = it.voiceSearch.copy(
-                                phase = VoiceSearchPhase.LISTENING,
-                                errorMessage = null
+                    viewModelScope.launch(Dispatchers.Main.immediate) {
+                        if (sessionGeneration != expectedGen) return@launch
+                        _uiState.update {
+                            it.copy(
+                                voiceSearch = it.voiceSearch.copy(
+                                    phase = VoiceSearchPhase.LISTENING,
+                                    errorMessage = null
+                                )
                             )
-                        )
+                        }
                     }
                 }
 
                 override fun onAudioLevel(level: Float) {
                     if (sessionGeneration != expectedGen) return
-                    _uiState.update { state ->
-                        if (state.voiceSearch.phase != VoiceSearchPhase.LISTENING) state
-                        else state.copy(voiceSearch = state.voiceSearch.copy(audioLevel = level))
+                    val nowMs = System.currentTimeMillis()
+                    val prevLevel = lastVoiceAudioLevel
+                    val isDropToZero = level <= 0.001f && prevLevel > 0.001f
+                    val delta = abs(level - prevLevel)
+                    val elapsed = nowMs - lastVoiceAudioLevelEmitMs
+                    if (!isDropToZero && (delta < VOICE_AUDIO_LEVEL_MIN_DELTA || elapsed < VOICE_AUDIO_LEVEL_THROTTLE_MS)) {
+                        return
+                    }
+                    lastVoiceAudioLevel = level
+                    lastVoiceAudioLevelEmitMs = nowMs
+                    viewModelScope.launch(Dispatchers.Main.immediate) {
+                        if (sessionGeneration != expectedGen) return@launch
+                        _uiState.update { state ->
+                            if (state.voiceSearch.phase != VoiceSearchPhase.LISTENING) state
+                            else state.copy(voiceSearch = state.voiceSearch.copy(audioLevel = level))
+                        }
                     }
                 }
 
                 override fun onPartialTranscript(text: String) {
-                    if (sessionGeneration != expectedGen) return
-                    _uiState.update { state ->
-                        state.copy(
-                            voiceSearch = state.voiceSearch.copy(
-                                liveTranscript = text,
-                                errorMessage = null
+                    viewModelScope.launch(Dispatchers.Main.immediate) {
+                        if (sessionGeneration != expectedGen) return@launch
+                        _uiState.update { state ->
+                            state.copy(
+                                voiceSearch = state.voiceSearch.copy(
+                                    liveTranscript = text,
+                                    errorMessage = null
+                                )
                             )
-                        )
-                    }
-                    if (text.isNotBlank() && text != _uiState.value.searchQuery) {
-                        updateSearch(text)
+                        }
+                        if (text.isNotBlank() && text != _uiState.value.searchQuery) {
+                            updateSearch(text)
+                        }
                     }
                 }
 
                 override fun onFinalizing() {
-                    if (sessionGeneration != expectedGen) return
-                    _uiState.update { state ->
-                        state.copy(
-                            voiceSearch = state.voiceSearch.copy(
-                                phase = VoiceSearchPhase.FINALIZING,
-                                audioLevel = 0f
+                    lastVoiceAudioLevel = 0f
+                    lastVoiceAudioLevelEmitMs = 0L
+                    viewModelScope.launch(Dispatchers.Main.immediate) {
+                        if (sessionGeneration != expectedGen) return@launch
+                        _uiState.update { state ->
+                            state.copy(
+                                voiceSearch = state.voiceSearch.copy(
+                                    phase = VoiceSearchPhase.FINALIZING,
+                                    audioLevel = 0f
+                                )
                             )
-                        )
+                        }
                     }
                 }
 
                 override fun onCompleted(finalText: String) {
-                    if (sessionGeneration != expectedGen) return
-                    val resolved = finalText.trim()
-                    _uiState.update { state ->
-                        state.copy(
-                            voiceSearch = VoiceSearchUiState(phase = VoiceSearchPhase.IDLE),
-                            statusMessage = if (resolved.isNotEmpty()) {
-                                "语音识别完成：「$resolved」"
-                            } else {
-                                "未检测到有效语音，请靠近麦克风重试"
-                            }
-                        )
-                    }
-                    if (resolved.isNotEmpty()) {
-                        updateSearch(resolved)
+                    lastVoiceAudioLevel = 0f
+                    lastVoiceAudioLevelEmitMs = 0L
+                    viewModelScope.launch(Dispatchers.Main.immediate) {
+                        if (sessionGeneration != expectedGen) return@launch
+                        val resolved = finalText.trim()
+                        _uiState.update { state ->
+                            state.copy(
+                                voiceSearch = VoiceSearchUiState(phase = VoiceSearchPhase.IDLE),
+                                statusMessage = if (resolved.isNotEmpty()) {
+                                    "语音识别完成：「$resolved」"
+                                } else {
+                                    "未检测到有效语音，请靠近麦克风重试"
+                                }
+                            )
+                        }
+                        if (resolved.isNotEmpty()) {
+                            updateSearch(resolved)
+                        }
                     }
                 }
 
                 override fun onError(message: String) {
-                    if (sessionGeneration != expectedGen) return
-                    _uiState.update { state ->
-                        state.copy(
-                            voiceSearch = VoiceSearchUiState(
-                                phase = VoiceSearchPhase.ERROR,
-                                liveTranscript = state.voiceSearch.liveTranscript,
-                                audioLevel = 0f,
-                                errorMessage = message
-                            ),
-                            statusMessage = message
-                        )
+                    lastVoiceAudioLevel = 0f
+                    lastVoiceAudioLevelEmitMs = 0L
+                    viewModelScope.launch(Dispatchers.Main.immediate) {
+                        if (sessionGeneration != expectedGen) return@launch
+                        _uiState.update { state ->
+                            state.copy(
+                                voiceSearch = VoiceSearchUiState(
+                                    phase = VoiceSearchPhase.ERROR,
+                                    liveTranscript = state.voiceSearch.liveTranscript,
+                                    audioLevel = 0f,
+                                    errorMessage = message
+                                ),
+                                statusMessage = message
+                            )
+                        }
                     }
                 }
 
                 override fun onWorkingResourceResolved(resourceId: String) {
                     val clean = resourceId.trim()
-                    if (clean.isEmpty() || clean == _uiState.value.volcAsrResourceId) return
-                    viewModelScope.launch(Dispatchers.IO) {
-                        val updated = configStore.updateConfig { current ->
-                            current.copy(volcAsrResourceId = clean)
+                    if (clean.isEmpty()) return
+                    viewModelScope.launch(Dispatchers.Main.immediate) {
+                        if (clean == _uiState.value.volcAsrResourceId) return@launch
+                        val updated = withContext(Dispatchers.IO) {
+                            configStore.updateConfig { current ->
+                                current.copy(volcAsrResourceId = clean)
+                            }
                         }
                         applySecretsToState(updated)
                     }
@@ -6041,7 +6415,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
         val currentSelected = currentState.selectedItem
         val currentCol = currentState.activeCollection
         if (currentSelected != null && currentSelected.id != targetItemId) {
-            detailNavStack.addLast(
+            pushDetailNavSnapshot(
                 DetailOverlaySnapshot.ItemSnapshot(
                     item = currentSelected,
                     seasons = currentState.seasons,
@@ -6054,7 +6428,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                 )
             )
         } else if (currentSelected == null && currentCol != null) {
-            detailNavStack.addLast(
+            pushDetailNavSnapshot(
                 DetailOverlaySnapshot.CollectionSnapshot(
                     collection = currentCol,
                     items = currentState.collectionItems
@@ -6499,7 +6873,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
         val currentCol = currentState.activeCollection
 
         if (currentSelected != null) {
-            detailNavStack.addLast(
+            pushDetailNavSnapshot(
                 DetailOverlaySnapshot.ItemSnapshot(
                     item = currentSelected,
                     seasons = currentState.seasons,
@@ -6512,7 +6886,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                 )
             )
         } else if (currentCol != null && currentCol.id != collection.id) {
-            detailNavStack.addLast(
+            pushDetailNavSnapshot(
                 DetailOverlaySnapshot.CollectionSnapshot(
                     collection = currentCol,
                     items = currentState.collectionItems
@@ -6586,18 +6960,43 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
         userSelectedSeasonInCurrentDetail = false
 
         val previous = detailNavStack.removeLastOrNull()
+        val cache = _uiState.value.activeServer?.id?.let { sessionCacheManager.getIfPresent(it) }
+        fun MediaItem.mergedWithLatestCache(): MediaItem {
+            val cached = cache?.getDetail(id) ?: return this
+            return copy(
+                runtimeTicks = if (cached.runtimeTicks > 0L) cached.runtimeTicks else runtimeTicks,
+                playbackPositionTicks = cached.playbackPositionTicks,
+                played = cached.played
+            )
+        }
         when (previous) {
             is DetailOverlaySnapshot.ItemSnapshot -> {
+                val mergedItem = previous.item.mergedWithLatestCache()
+                val mergedEpisodes = if (cache != null && previous.selectedSeasonId != null) {
+                    cache.getEpisodes(mergedItem.id, previous.selectedSeasonId) ?: previous.episodes
+                } else {
+                    previous.episodes
+                }
+                val mergedParts = if (cache != null && previous.parts.isNotEmpty()) {
+                    previous.parts.map { part -> part.copy(item = part.item.mergedWithLatestCache()) }
+                } else {
+                    previous.parts
+                }
+                val mergedSimilar = if (cache != null && previous.similarItems.isNotEmpty()) {
+                    previous.similarItems.map { it.mergedWithLatestCache() }
+                } else {
+                    previous.similarItems
+                }
                 _uiState.update {
                     it.copy(
-                        selectedItem = previous.item,
+                        selectedItem = mergedItem,
                         seasons = previous.seasons,
                         selectedSeasonId = previous.selectedSeasonId,
-                        episodes = previous.episodes,
+                        episodes = mergedEpisodes,
                         focusedEpisodeId = previous.focusedEpisodeId,
-                        detailParts = previous.parts,
+                        detailParts = mergedParts,
                         detailCollections = previous.collections,
-                        detailSimilarItems = previous.similarItems,
+                        detailSimilarItems = mergedSimilar,
                         activeCollection = null,
                         collectionItems = emptyList(),
                         isCollectionLoading = false,
@@ -6607,6 +7006,11 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                 }
             }
             is DetailOverlaySnapshot.CollectionSnapshot -> {
+                val mergedCollectionItems = if (cache != null && previous.items.isNotEmpty()) {
+                    previous.items.map { it.mergedWithLatestCache() }
+                } else {
+                    previous.items
+                }
                 _uiState.update {
                     it.copy(
                         selectedItem = null,
@@ -6618,7 +7022,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                         detailCollections = emptyList(),
                         detailSimilarItems = emptyList(),
                         activeCollection = previous.collection,
-                        collectionItems = previous.items,
+                        collectionItems = mergedCollectionItems,
                         isCollectionLoading = false,
                         isDetailLoading = false,
                         detailBackDepth = detailNavStack.size
@@ -6855,7 +7259,11 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
         quickFeedback: String? = null
     ) {
         cancelNextEpisodeCountdownInternal()
-        viewModelScope.launch {
+        playbackStartJob?.cancel()
+        playbackCompletedJob?.cancel()
+        playbackCompletedJob = null
+        val launchToken = playbackLaunchToken.incrementAndGet()
+        playbackStartJob = viewModelScope.launch {
             val repo = activeRepository ?: return@launch
             val serverId = _uiState.value.activeServer?.id
             val expectedGen = sessionGeneration
@@ -6872,7 +7280,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
             val specResult = withContext(Dispatchers.IO) {
                 repo.resolvePlayback(item)
             }
-            if (sessionGeneration != expectedGen) return@launch
+            if (sessionGeneration != expectedGen || playbackLaunchToken.get() != launchToken) return@launch
 
             val rawSpec = specResult.getOrElse { error ->
                 logger.log(TAG, "Failed to resolve playback for item=${RedactingDiagnosticLogger.hashItemToken(item.id)}", error)
@@ -6899,6 +7307,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                 fallbackDir = fallbackDirForFormat,
                 seriesId = seriesIdForFormat
             )
+            if (sessionGeneration != expectedGen || playbackLaunchToken.get() != launchToken) return@launch
 
             val resolvedEpisodeId = when (item.type) {
                 MediaType.EPISODE -> item.id
@@ -6936,6 +7345,8 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
             }
 
             activePlaybackSpec = spec
+            latestVrStereoRuntimeSnapshot = VrStereoRuntimeSnapshot()
+            lastVrStereoSnapshotEmitMs = 0L
             _uiState.update {
                 it.copy(
                     isDetailLoading = false,
@@ -6968,16 +7379,19 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                     withContext(Dispatchers.IO) {
                         repo.resolvePlayback(item, spec.mediaSourceId)
                     }.onSuccess { refreshed ->
-                        activePlaybackSpec = refreshed
+                        if (playbackLaunchToken.get() == launchToken) {
+                            activePlaybackSpec = refreshed
+                        }
                     }
                 },
-                onPlaybackEnded = { onPlaybackCompleted() },
+                onPlaybackEnded = { onPlaybackCompleted(launchToken) },
                 formatOverride = savedFolderFormat,
                 onAutoDetectedFormat = { detectedFormat, reason ->
                     val label = formatVideoFormatLabel(detectedFormat)
                     showQuickFeedback("自动识别：$label（$reason）", 2_200L)
                 }
             )
+            if (sessionGeneration != expectedGen || playbackLaunchToken.get() != launchToken) return@launch
 
             // 若从首页/继续观看直接起播单集或剧集，后台静默补齐同季分集列表以支持选集队列与播完自动连播
             if (serverId != null && resolvedEpisodeId != null) {
@@ -7004,6 +7418,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
             withContext(Dispatchers.IO) {
                 repo.reportPlaybackStart(spec, spec.startPositionMs)
             }
+            if (sessionGeneration != expectedGen || playbackLaunchToken.get() != launchToken) return@launch
             startProgressHeartbeat()
         }
     }
@@ -7074,8 +7489,11 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    private fun onPlaybackCompleted() {
-        viewModelScope.launch {
+    private fun onPlaybackCompleted(expectedLaunchToken: Long = playbackLaunchToken.get()) {
+        if (playbackLaunchToken.get() != expectedLaunchToken) return
+        playbackCompletedJob?.cancel()
+        playbackCompletedJob = viewModelScope.launch {
+            if (playbackLaunchToken.get() != expectedLaunchToken) return@launch
             progressHeartbeatJob?.cancel()
             progressHeartbeatJob = null
 
@@ -7106,6 +7524,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                     }
                 }
             }
+            if (playbackLaunchToken.get() != expectedLaunchToken) return@launch
 
             val state = _uiState.value
             val nextQueueIdx = if (state.autoPlayNextEnabled) {
@@ -7295,6 +7714,11 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun closePlayer() {
+        playbackLaunchToken.incrementAndGet()
+        playbackStartJob?.cancel()
+        playbackStartJob = null
+        playbackCompletedJob?.cancel()
+        playbackCompletedJob = null
         progressHeartbeatJob?.cancel()
         progressHeartbeatJob = null
         hudAutoHideJob?.cancel()
@@ -7302,6 +7726,8 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
         quickFeedbackJob?.cancel()
         quickFeedbackJob = null
         cancelNextEpisodeCountdownInternal()
+        latestVrStereoRuntimeSnapshot = VrStereoRuntimeSnapshot()
+        lastVrStereoSnapshotEmitMs = 0L
 
         val snapshot = playbackEngine.state.value
         val spec = snapshot.activeSpec ?: activePlaybackSpec
@@ -7558,10 +7984,12 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
             val next = if (current.playerHudDrawer == drawer) PlayerHudDrawer.NONE else drawer
             val cancelCountdown = next != PlayerHudDrawer.NONE && current.nextEpisodeCountdownSec != null
             val leavingDisplay = next != PlayerHudDrawer.DISPLAY
+            val enteringDisplay = next == PlayerHudDrawer.DISPLAY
             current.copy(
                 playerHudVisible = true,
                 playerHudDrawer = next,
                 vrStereoCompareOriginal = if (leavingDisplay) false else current.vrStereoCompareOriginal,
+                vrStereoRuntimeSnapshot = if (enteringDisplay) latestVrStereoRuntimeSnapshot else current.vrStereoRuntimeSnapshot,
                 nextEpisodeCountdownSec = if (cancelCountdown) null else current.nextEpisodeCountdownSec,
                 nextQueueCandidate = if (cancelCountdown) null else current.nextQueueCandidate,
                 nextEpisodeCandidate = if (cancelCountdown) null else current.nextEpisodeCandidate
@@ -8004,8 +8432,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
 
         if (connectionChanged) {
             sessionCacheManager.removeServer(candidate.id)
-            repositoryByServerId.remove(candidate.id)
-            repositoryConfigByServerId.remove(candidate.id)
+            removeCachedRepository(candidate.id)
         }
 
         viewModelScope.launch {
@@ -8032,8 +8459,15 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
 
             if (!connectNow) return@launch
 
-            // 先取消旧服务器的后台扫库/刮削任务，防止其持续写盘或占满线程影响当前新连接探测
-            cancelActiveCatalogTasks()
+            val candidateBlocked = candidate.isLocked && PrivacyLockHelper.isServerAccessBlocked(
+                server = candidate,
+                hasPin = PrivacyLockHelper.hasConfiguredPin(savedConfig.privacyPinHash),
+                isPrivacyUnlocked = _uiState.value.isPrivacyUnlocked
+            )
+            // 先取消旧服务器的后台扫库/刮削任务，防止其持续写盘或占满线程影响当前新连接探测（目标受隐私锁拦截时不打断当前已解锁源）
+            if (!candidateBlocked) {
+                cancelActiveCatalogTasks()
+            }
 
             val repo = createRepository(candidate)
             val authResult = withContext(Dispatchers.IO) { repo.authenticate(candidate) }
@@ -8057,6 +8491,29 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                         serverFormIsError = true,
                         serverFormNotice = "已保存配置，但连接失败：$reason",
                         statusMessage = "连接失败：$reason"
+                    )
+                }
+                return@launch
+            }
+
+            val hasPinNow = PrivacyLockHelper.hasConfiguredPin(savedConfig.privacyPinHash)
+            if (authenticated.isLocked && PrivacyLockHelper.isServerAccessBlocked(
+                    server = authenticated,
+                    hasPin = hasPinNow,
+                    isPrivacyUnlocked = _uiState.value.isPrivacyUnlocked
+                )
+            ) {
+                val lockedConfig = withContext(Dispatchers.IO) {
+                    configStore.upsertServer(authenticated)
+                }
+                latestSecretsConfig = lockedConfig
+                _uiState.update { state ->
+                    state.copy(
+                        servers = lockedConfig.servers,
+                        isTestingServer = false,
+                        serverFormIsError = false,
+                        serverFormNotice = "已保存加密媒体源，请先解锁隐私锁后再访问",
+                        statusMessage = "已保存加密媒体源，请先解锁隐私锁后再访问"
                     )
                 }
                 return@launch
@@ -8210,7 +8667,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
             }
 
             // 显式重连或先前连接失败时，先清理陈旧连接池，保证左上角切换器与设置页手动连接拥有同等干净的全新链路
-            val existingRepoBeforeSwitch = repositoryByServerId[server.id]
+            val existingRepoBeforeSwitch = getCachedRepository(server.id)
             resetRepositoryConnections(existingRepoBeforeSwitch)
 
             val cachedTarget = sessionCacheManager.getIfPresent(server.id)
@@ -8537,7 +8994,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                     val err = initial.exceptionOrNull()!!
                     if (isEmbyAuthRejectedError(err, effectiveServer)) {
                         val reAuthRes = withContext(Dispatchers.IO) {
-                            runCatching {
+                            runCatchingCancellable {
                                 val reAuthed = effectiveRepo.authenticate(effectiveServer).getOrThrow()
                                 val updatedCfg = configStore.upsertServer(reAuthed)
                                 latestSecretsConfig = updatedCfg
@@ -8692,10 +9149,22 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun deleteServer(serverId: String) {
+        val target = _uiState.value.servers.firstOrNull { it.id == serverId }
+            ?: latestSecretsConfig.servers.firstOrNull { it.id == serverId }
+        if (isServerPrivacyBlocked(target)) {
+            val msg = "媒体源「${target!!.name}」已上锁，请先解锁隐私锁后再删除"
+            _uiState.update {
+                it.copy(
+                    serverFormIsError = true,
+                    serverFormNotice = msg,
+                    statusMessage = msg
+                )
+            }
+            return
+        }
         viewModelScope.launch {
             sessionCacheManager.removeServer(serverId)
-            repositoryByServerId.remove(serverId)
-            repositoryConfigByServerId.remove(serverId)
+            removeCachedRepository(serverId)
 
             val updatedConfig = withContext(Dispatchers.IO) {
                 deleteCachedEmbyLibraries(serverId)
@@ -8787,6 +9256,18 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
             }
             return
         }
+        if (isServerPrivacyBlocked(server)) {
+            val msg = "媒体源「${server.name}」已上锁，请先解锁隐私锁后再执行刮削"
+            _uiState.update {
+                it.copy(
+                    scraperNotice = msg,
+                    serverFormNotice = msg,
+                    serverFormIsError = true,
+                    statusMessage = msg
+                )
+            }
+            return
+        }
         val normalizedFavs = server.favoriteDirs.map(WebDavPathUtils::normalizePath).distinct()
         if (normalizedFavs.isEmpty()) {
             _uiState.update {
@@ -8847,6 +9328,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
         val expectedGen = sessionGeneration
 
         scrapeJob?.cancel()
+        activeScrapeServerId = serverId
 
         // 点击刮削 50ms 内立即点亮 activeTaskBanner，彻底消除无反馈假死感
         if (!silentWhenNothingNew) {
@@ -8872,6 +9354,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         scrapeJob = viewModelScope.launch {
+            try {
             if (forceRescrape) {
                 _uiState.update { state ->
                     state.copy(
@@ -8918,11 +9401,27 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                         cache.updateItemInPlace(scrapedItem)
                         _uiState.update { state ->
                             if (state.activeServer?.id != serverId) state
-                            else state.copy(
-                                items = state.items.map { if (it.id == scrapedItem.id) scrapedItem else it },
-                                continueWatching = state.continueWatching.map { if (it.id == scrapedItem.id) scrapedItem else it },
-                                selectedItem = if (state.selectedItem?.id == scrapedItem.id) scrapedItem else state.selectedItem
-                            )
+                            else {
+                                val scrapedId = scrapedItem.id
+                                val hasInItems = state.items.any { it.id == scrapedId }
+                                val hasInCw = state.continueWatching.any { it.id == scrapedId }
+                                val hasInLatestMovies = state.homeLatestMovies.any { it.id == scrapedId }
+                                val hasInLatestShows = state.homeLatestShows.any { it.id == scrapedId }
+                                val hasInRandomPicks = state.homeRandomPicks.any { it.id == scrapedId }
+                                val matchesSelected = state.selectedItem?.id == scrapedId
+                                if (!hasInItems && !hasInCw && !hasInLatestMovies && !hasInLatestShows && !hasInRandomPicks && !matchesSelected) {
+                                    state
+                                } else {
+                                    state.copy(
+                                        items = if (hasInItems) state.items.map { if (it.id == scrapedId) scrapedItem else it } else state.items,
+                                        continueWatching = if (hasInCw) state.continueWatching.map { if (it.id == scrapedId) scrapedItem else it } else state.continueWatching,
+                                        homeLatestMovies = if (hasInLatestMovies) state.homeLatestMovies.map { if (it.id == scrapedId) scrapedItem else it } else state.homeLatestMovies,
+                                        homeLatestShows = if (hasInLatestShows) state.homeLatestShows.map { if (it.id == scrapedId) scrapedItem else it } else state.homeLatestShows,
+                                        homeRandomPicks = if (hasInRandomPicks) state.homeRandomPicks.map { if (it.id == scrapedId) scrapedItem else it } else state.homeRandomPicks,
+                                        selectedItem = if (matchesSelected) scrapedItem else state.selectedItem
+                                    )
+                                }
+                            }
                         }
                     },
                     onItemResult = { itemResult ->
@@ -8973,7 +9472,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                             sortDirection = liveSortDir
                         )
                     }
-                    if (sessionGeneration != expectedGen) return@launch
+                    if (isActiveAtLaunch && sessionGeneration != expectedGen) return@launch
 
                     refreshedPage.onSuccess { page ->
                         val cached = cache.putLibraryPage(
@@ -9073,7 +9572,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
 
                 // 完成后仅收起顶部任务横幅，保留 scrapeProgress 分项计数与 scrapeActivityLog 供用户随时展开查看
                 delay(2_200L)
-                if (sessionGeneration != expectedGen) return@launch
+                if (isActiveAtLaunch && sessionGeneration != expectedGen) return@launch
                 _uiState.update { state ->
                     val nextBanner = if (state.activeTaskBanner != null && !state.activeTaskBanner.isActive) {
                         null
@@ -9083,6 +9582,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                     state.copy(activeTaskBanner = nextBanner)
                 }
             }.onFailure { error ->
+                if (error is CancellationException) return@onFailure
                 logger.log(TAG, "WebDAV scrape failed for library=${RedactingDiagnosticLogger.hashItemToken(libraryId)}", error)
                 _uiState.update {
                     it.copy(
@@ -9094,6 +9594,11 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                         activeTaskBanner = null,
                         scraperNotice = "刮削失败：${ServerAddressHelper.describeConnectionError(error)}"
                     )
+                }
+            }
+            } finally {
+                if (activeScrapeServerId == serverId) {
+                    activeScrapeServerId = null
                 }
             }
         }
@@ -9241,52 +9746,73 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
     // --- LAN Config Import Server ---
 
     fun toggleLanImportServer() {
+        if (!isTogglingLanServer.compareAndSet(false, true)) return
         val current = lanConfigServer
         if (current != null) {
-            runCatching { current.stop() }
-            lanConfigServer = null
-            _uiState.update {
-                it.copy(
-                    lanServerUrl = null,
-                    statusMessage = "已关闭局域网导入服务"
-                )
+            try {
+                runCatching { current.stop() }
+                lanConfigServer = null
+                _uiState.update {
+                    it.copy(
+                        lanServerUrl = null,
+                        statusMessage = "已关闭局域网导入服务"
+                    )
+                }
+            } finally {
+                isTogglingLanServer.set(false)
             }
             return
         }
 
         viewModelScope.launch {
-            val startedUrl = withContext(Dispatchers.IO) {
-                runCatching {
-                    val server = LanConfigServer(
-                        configStore = configStore,
-                        logger = logger,
-                        onConfigSaved = { updatedConfig ->
-                            handleLanConfigSaved(updatedConfig)
+            try {
+                val startedUrl = withContext(Dispatchers.IO) {
+                    var createdServer: LanConfigServer? = null
+                    try {
+                        val server = LanConfigServer(
+                            configStore = configStore,
+                            logger = logger,
+                            onConfigSaved = { updatedConfig ->
+                                handleLanConfigSaved(updatedConfig)
+                            }
+                        )
+                        createdServer = server
+                        val boundPort = server.start()
+                        val ip = server.getLocalIpAddress()
+                        lanConfigServer = server
+                        Result.success("http://$ip:$boundPort")
+                    } catch (ce: CancellationException) {
+                        runCatching { createdServer?.stop() }
+                        if (lanConfigServer === createdServer) {
+                            lanConfigServer = null
                         }
-                    )
-                    val boundPort = server.start()
-                    val ip = server.getLocalIpAddress()
-                    lanConfigServer = server
-                    "http://$ip:$boundPort"
+                        throw ce
+                    } catch (t: Throwable) {
+                        runCatching { createdServer?.stop() }
+                        Result.failure(t)
+                    }
                 }
-            }
 
-            startedUrl.onSuccess { url ->
-                logger.log(TAG, "LAN Config Import server listening at $url")
-                _uiState.update {
-                    it.copy(
-                        lanServerUrl = url,
-                        statusMessage = "局域网导入已开启，请在手机或电脑浏览器打开：$url"
-                    )
+                startedUrl.onSuccess { url ->
+                    logger.log(TAG, "LAN Config Import server listening at $url")
+                    _uiState.update {
+                        it.copy(
+                            lanServerUrl = url,
+                            statusMessage = "局域网导入已开启，请在手机或电脑浏览器打开：$url"
+                        )
+                    }
+                }.onFailure { error ->
+                    if (error is CancellationException) throw error
+                    logger.log(TAG, "Failed to start LAN Config Import server", error)
+                    _uiState.update {
+                        it.copy(
+                            lanServerUrl = null,
+                            statusMessage = "开启局域网导入失败：${error.message ?: "端口不可用"}"
+                        )
+                    }
                 }
-            }.onFailure { error ->
-                logger.log(TAG, "Failed to start LAN Config Import server", error)
-                _uiState.update {
-                    it.copy(
-                        lanServerUrl = null,
-                        statusMessage = "开启局域网导入失败：${error.message ?: "端口不可用"}"
-                    )
-                }
+            } finally {
+                isTogglingLanServer.set(false)
             }
         }
     }
@@ -9315,8 +9841,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
             } else if (target != null) {
                 if (currentActive != null && currentActive.id == target.id && currentActive != target) {
                     sessionCacheManager.removeServer(target.id)
-                    repositoryByServerId.remove(target.id)
-                    repositoryConfigByServerId.remove(target.id)
+                    removeCachedRepository(target.id)
                 }
                 _uiState.update { it.copy(showSettings = false) }
                 serverSwitchJob?.cancel()
@@ -9793,7 +10318,10 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
         var updatedConfig = _uiState.value.vrAutofocusConfig
         _uiState.update { state ->
             updatedConfig = state.vrAutofocusConfig.copy(debugOverlayEnabled = enabled)
-            state.copy(vrAutofocusConfig = updatedConfig)
+            state.copy(
+                vrAutofocusConfig = updatedConfig,
+                vrStereoRuntimeSnapshot = if (enabled) latestVrStereoRuntimeSnapshot else state.vrStereoRuntimeSnapshot
+            )
         }
         latestSecretsConfig = latestSecretsConfig.copy(vrAutofocusConfig = updatedConfig)
         schedulePersistVisualPreferences()
@@ -9805,7 +10333,20 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun reportVrStereoRuntimeSnapshot(snapshot: VrStereoRuntimeSnapshot) {
-        if (_uiState.value.vrStereoRuntimeSnapshot == snapshot) return
+        latestVrStereoRuntimeSnapshot = snapshot
+        val currentState = _uiState.value
+        val isUiObserving = currentState.vrAutofocusConfig.debugOverlayEnabled ||
+            currentState.playerHudDrawer == PlayerHudDrawer.DISPLAY
+        if (!isUiObserving) return
+        val current = currentState.vrStereoRuntimeSnapshot
+        if (current == snapshot) return
+        val nowMs = System.currentTimeMillis()
+        val stateChanged = current.isReliefActive != snapshot.isReliefActive ||
+            current.statusReason != snapshot.statusReason
+        if (!stateChanged && (nowMs - lastVrStereoSnapshotEmitMs) < VR_STEREO_SNAPSHOT_EMIT_INTERVAL_MS) {
+            return
+        }
+        lastVrStereoSnapshotEmitMs = nowMs
         _uiState.update { state ->
             if (state.vrStereoRuntimeSnapshot == snapshot) state
             else state.copy(vrStereoRuntimeSnapshot = snapshot)
@@ -9932,6 +10473,11 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
 
     override fun onCleared() {
         super.onCleared()
+        playbackLaunchToken.incrementAndGet()
+        playbackStartJob?.cancel()
+        playbackStartJob = null
+        playbackCompletedJob?.cancel()
+        playbackCompletedJob = null
         serverSwitchJob?.cancel()
         serverSwitchJob = null
         voiceTestJob?.cancel()
@@ -9944,17 +10490,27 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
         val hadPendingVisualPrefs = persistVisualPrefsJob?.isActive == true
         persistVisualPrefsJob?.cancel()
         persistVisualPrefsJob = null
-        if (hadPendingVisualPrefs) {
-            runCatching { persistCurrentVisualAndControllerPrefsSync() }
-        }
-        runCatching { flushHomeSnapshot(blocking = true) }
+        // 严禁在主线程阻塞等待落盘与线程池关闭：先同步入队非阻塞快照写入，再由守护线程完成收尾落盘与释放
+        runCatching { flushHomeSnapshot(blocking = false) }
         cancelNextEpisodeCountdownInternal()
         syncActiveSourceAuth(null)
-        runCatching { lanConfigServer?.stop() }
+        val lanToStop = lanConfigServer
         lanConfigServer = null
-        folderFormatPreferenceStore.close()
-        homePageSnapshotStore.close()
         playbackEngine.release()
+        Thread(
+            {
+                if (hadPendingVisualPrefs) {
+                    runCatching { persistCurrentVisualAndControllerPrefsSync() }
+                }
+                runCatching { lanToStop?.stop() }
+                runCatching { folderFormatPreferenceStore.close() }
+                runCatching { homePageSnapshotStore.close() }
+            },
+            "cinema-vm-shutdown"
+        ).apply {
+            isDaemon = true
+            start()
+        }
     }
 
     companion object {
@@ -9976,6 +10532,11 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
         private const val BACK_DEBOUNCE_MS = 250L
         private const val NEXT_EPISODE_COUNTDOWN_SECONDS = 8
         private const val PLAYED_COMPLETION_RATIO = 0.92
+        private const val MAX_DETAIL_NAV_STACK_DEPTH = 20
+        private const val VOICE_AUDIO_LEVEL_MIN_DELTA = 0.04f
+        private const val VOICE_AUDIO_LEVEL_THROTTLE_MS = 80L
+        private const val VR_STEREO_SNAPSHOT_EMIT_INTERVAL_MS = 200L
+        private const val WEBDAV_BATCH_UI_THROTTLE_MS = 250L
     }
 }
 

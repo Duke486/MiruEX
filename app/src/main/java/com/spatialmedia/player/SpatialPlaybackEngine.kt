@@ -26,6 +26,8 @@ import androidx.media3.datasource.DataSource
 import androidx.media3.datasource.DataSpec
 import androidx.media3.datasource.HttpDataSource
 import androidx.media3.datasource.TransferListener
+import androidx.media3.extractor.text.SubtitleDecoderException
+import androidx.media3.exoplayer.source.MergingMediaSource
 import androidx.media3.exoplayer.DefaultLoadControl
 import androidx.media3.exoplayer.DefaultRenderersFactory
 import androidx.media3.exoplayer.ExoPlayer
@@ -78,7 +80,12 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import java.lang.reflect.Field
+import java.util.Collections
+import java.util.IdentityHashMap
 import java.util.Locale
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
 import kotlin.math.abs
@@ -737,12 +744,55 @@ class SpatialPlaybackEngine(
         val BLOCKED_SUBTITLE_EXTENSIONS = setOf(
             ".sub", ".idx", ".vobsub"
         )
+
+        private val assHandlerAvailableTracksField: Field? = runCatching {
+            AssHandler::class.java.getDeclaredField("availableTracks").apply {
+                isAccessible = true
+            }
+        }.getOrNull()
+
+        /**
+         * 判断当前 `PlaybackException` 是否应触发「剥离外挂字幕并纯视频重试」安全降级：
+         * - 若异常链携带明确的外挂字幕 HTTP/IO URI，立即允许降级；
+         * - 若异常链携带视频流 HTTP/IO URI，严禁误剥离外挂字幕；
+         * - 对视频/音频解码器初始化或解码失败（非 `SubtitleDecoderException`）、音频输出故障、
+         *   DRM、通用超时或网络连接失败等明显非字幕故障，严禁误杀有效外挂字幕；
+         * - 仅在明确属于字幕解码器异常、字幕源合并异常、或文本/字幕解析格式异常时才降级。
+         */
+        internal fun shouldDowngradeExternalSubtitlesOnError(
+            errorCode: Int,
+            activeSubtitleUrls: Set<String>,
+            subtitlesStrippedForSession: Boolean,
+            failedHttpUri: String?,
+            hasSubtitleCause: Boolean,
+            causeMentionsSubtitleUrl: Boolean
+        ): Boolean {
+            if (activeSubtitleUrls.isEmpty() || subtitlesStrippedForSession) return false
+            if (failedHttpUri != null) {
+                return activeSubtitleUrls.contains(failedHttpUri)
+            }
+            if (hasSubtitleCause || causeMentionsSubtitleUrl) {
+                return true
+            }
+            return when (errorCode) {
+                PlaybackException.ERROR_CODE_PARSING_CONTAINER_MALFORMED -> true
+                else -> false
+            }
+        }
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     private val expiredStreamRecovery = ExpiredStreamRecovery()
     private val audioManager: AudioManager? =
         context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    private val createdLibassTracks: MutableSet<AssTrack> =
+        Collections.synchronizedSet(Collections.newSetFromMap(IdentityHashMap()))
+    private val libassCleanupExecutor: ExecutorService =
+        Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "spatial-libass-cleanup").apply {
+                isDaemon = true
+            }
+        }
     val assHandler: AssHandler = AssHandler(
         renderType = AssRenderType.OVERLAY_CANVAS,
         config = AssHandlerConfig(
@@ -751,7 +801,12 @@ class SpatialPlaybackEngine(
             maxRenderPixels = LIBASS_MAX_RENDER_PIXELS
         )
     )
-    private val subtitleParserFactory = EnhancedSubtitleParserFactory(assHandler = assHandler)
+    private val subtitleParserFactory = EnhancedSubtitleParserFactory(
+        assHandler = assHandler,
+        onLibassTrackCreated = { track ->
+            createdLibassTracks.add(track)
+        }
+    )
 
     private val renderersFactory = object : DefaultRenderersFactory(context) {
         override fun buildVideoRenderers(
@@ -1189,18 +1244,25 @@ class SpatialPlaybackEngine(
         override fun onPlayerError(error: PlaybackException) {
             stopBufferingMonitor()
             val httpException = findInvalidResponseCodeException(error)
+            val anyHttpException = httpException ?: findHttpDataSourceException(error)
             val statusCode = httpException?.responseCode
-            val failedUri = httpException?.dataSpec?.uri?.toString()
-            val isSubtitleHttpError = failedUri != null && activeSubtitleUrls.contains(failedUri)
-            val isVideoHttpError = httpException != null && !isSubtitleHttpError
+            val failedHttpUri = anyHttpException?.dataSpec?.uri?.toString()
             val refreshCallback = currentRefreshCallback
             val lastPositionMs = currentSafePositionMs()
                 .takeIf { it > 0L }
                 ?: _state.value.positionMs.coerceAtLeast(0L)
 
-            // 1. 外挂字幕安全降级：若当前挂载了外挂字幕，且异常来自字幕请求或非视频直连 HTTP 错误（如解析/合并失败），
-            //    自动静默去掉外挂字幕改用纯视频重播，绝不让坏字幕拖死正片。
-            if (activeSubtitleUrls.isNotEmpty() && !subtitlesStrippedForSession && (!isVideoHttpError || isSubtitleHttpError)) {
+            // 1. 外挂字幕安全降级：仅当异常明确指向外挂字幕 URL（HTTP/网络/超时）、字幕解码/合并失败
+            //    或非视频 HTTP 导致的内容解析损坏时才剥离外挂字幕重试，绝不因视频解码器/音频/视频网络故障误杀有效字幕。
+            val shouldStripSubtitles = shouldDowngradeExternalSubtitlesOnError(
+                errorCode = error.errorCode,
+                activeSubtitleUrls = activeSubtitleUrls,
+                subtitlesStrippedForSession = subtitlesStrippedForSession,
+                failedHttpUri = failedHttpUri,
+                hasSubtitleCause = hasSubtitleSpecificCause(error),
+                causeMentionsSubtitleUrl = causeChainMentionsAnyUrl(error, activeSubtitleUrls)
+            )
+            if (shouldStripSubtitles) {
                 subtitlesStrippedForSession = true
                 logger.log(
                     TAG,
@@ -1761,33 +1823,110 @@ class SpatialPlaybackEngine(
         resetRawVideoSizeState()
         restoreSystemVolumeAfterPlayback()
         val prevAssRender = assHandler.render
-        val prevAssTrack = assHandler.track
+        val prevAssTracks = snapshotLibassSessionTracks()
         val hadLibassActivity = hasUsedLibassInSession ||
             prevAssRender != null ||
-            prevAssTrack != null ||
+            prevAssTracks.isNotEmpty() ||
             assHandler.hasTracks()
         surfaceNeedsRebind = true
         exoPlayer.stop()
         exoPlayer.clearMediaItems()
-        releasePreviousLibassResources(prevAssRender, prevAssTrack, hadLibassActivity)
+        releasePreviousLibassResources(
+            prevRender = prevAssRender,
+            prevTracks = prevAssTracks,
+            hadLibassActivity = hadLibassActivity,
+            expectedGeneration = playbackGeneration.get()
+        )
         _state.value = PlayerUiState(volumePercent = readSystemVolumePercent())
         logger.log(TAG, "Playback stopped")
     }
 
+    private fun snapshotLibassSessionTracks(): List<AssTrack> {
+        val unique = Collections.newSetFromMap(IdentityHashMap<AssTrack, Boolean>())
+        synchronized(createdLibassTracks) {
+            unique.addAll(createdLibassTracks)
+        }
+        synchronized(assHandler) {
+            assHandler.track?.let { unique.add(it) }
+            readAssHandlerAvailableTracksLocked()?.values?.let { unique.addAll(it) }
+        }
+        return unique.toList()
+    }
+
+    @Suppress("UNCHECKED_CAST")
+    private fun readAssHandlerAvailableTracksLocked(): MutableMap<String, AssTrack>? =
+        runCatching {
+            assHandlerAvailableTracksField?.get(assHandler) as? MutableMap<String, AssTrack>
+        }.getOrNull()
+
+    private fun pruneStaleTracksFromHandler(prevTracks: List<AssTrack>) {
+        if (prevTracks.isEmpty()) return
+        synchronized(createdLibassTracks) {
+            prevTracks.forEach { createdLibassTracks.remove(it) }
+        }
+        synchronized(assHandler) {
+            val map = readAssHandlerAvailableTracksLocked() ?: return
+            if (map.isEmpty()) return
+            val iterator = map.entries.iterator()
+            while (iterator.hasNext()) {
+                val value = iterator.next().value
+                if (prevTracks.any { it === value }) {
+                    iterator.remove()
+                }
+            }
+        }
+    }
+
     private fun releasePreviousLibassResources(
         prevRender: AssRender?,
-        prevTrack: AssTrack?,
-        hadLibassActivity: Boolean
+        prevTracks: List<AssTrack>,
+        hadLibassActivity: Boolean,
+        expectedGeneration: Long
     ) {
         if (!hadLibassActivity) return
         hasUsedLibassInSession = false
-        // 仅在确认曾初始化并使用过 libass 时释放旧原生句柄与累积字体，避免从未使用时误触发 lazy 加载
-        if (prevRender != null && prevRender === assHandler.render) {
-            runCatching { assHandler.renderCallback?.invoke(null) }
+
+        // 若 onMediaItemTransition 未触发（例如相同 MediaItem 重试或从空态 stop），先剔除残留旧轨索引，
+        // 并绝不 release 仍由 assHandler.render 持有的 AssRender（否则 AssHandler.createRenderIfNeeded 会跳过重建导致永久僵尸）。
+        pruneStaleTracksFromHandler(prevTracks)
+
+        val currentHandlerRender = assHandler.render
+        val orphanRender = if (prevRender != null && prevRender !== currentHandlerRender) prevRender else null
+        val liveRenderToDetach = if (prevRender != null && prevRender === currentHandlerRender) prevRender else null
+
+        if (orphanRender == null && prevTracks.isEmpty() && liveRenderToDetach == null && !hadLibassActivity) {
+            return
         }
-        runCatching { prevRender?.release() }
-        runCatching { prevTrack?.release() }
-        runCatching { assHandler.ass.clearFont() }
+
+        // 将所有需获取 Ass.lock 的原生释放与清字体操作串行卸载至后台线程，避免与渲染线程争锁卡顿主线程
+        runCatching {
+            libassCleanupExecutor.execute {
+                if (liveRenderToDetach != null) {
+                    synchronized(assHandler) {
+                        if (!isReleased && assHandler.render === liveRenderToDetach) {
+                            val activeTrack = assHandler.track
+                            if (activeTrack == null || prevTracks.any { it === activeTrack }) {
+                                runCatching { liveRenderToDetach.setTrack(null) }
+                            }
+                        }
+                    }
+                }
+                if (orphanRender != null) {
+                    runCatching { orphanRender.release() }
+                }
+                for (track in prevTracks) {
+                    runCatching { track.release() }
+                }
+                synchronized(assHandler) {
+                    if (!isReleased &&
+                        playbackGeneration.get() == expectedGeneration &&
+                        !assHandler.hasTracks()
+                    ) {
+                        runCatching { assHandler.ass.clearFont() }
+                    }
+                }
+            }
+        }
     }
 
     fun release() {
@@ -1826,7 +1965,25 @@ class SpatialPlaybackEngine(
         runCatching { assHandler.renderCallback?.invoke(null) }
         assHandler.renderCallback = null
         assHandler.videoTimeCallback = null
-        assHandler.release()
+        val remainingTracks = snapshotLibassSessionTracks()
+        createdLibassTracks.clear()
+        // 严格排在所有先前异步 track/render 释放任务之后再执行 assHandler.release()，确保先释放子句柄再释放 ASS_Library
+        val scheduledFinalRelease = runCatching {
+            libassCleanupExecutor.execute {
+                for (track in remainingTracks) {
+                    runCatching { track.release() }
+                }
+                runCatching { assHandler.release() }
+            }
+            libassCleanupExecutor.shutdown()
+            true
+        }.getOrDefault(false)
+        if (!scheduledFinalRelease) {
+            for (track in remainingTracks) {
+                runCatching { track.release() }
+            }
+            runCatching { assHandler.release() }
+        }
         scope.cancel()
         logger.log(TAG, "SpatialPlaybackEngine released")
     }
@@ -1880,10 +2037,18 @@ class SpatialPlaybackEngine(
         lastTerminalHttpStatus.set(0)
         lastAnyHttpStatus.set(0)
 
-        val subtitleConfigurations = spec.externalSubtitles.mapNotNull { sub ->
-            buildSubtitleConfiguration(sub)
+        val subtitleConfigurations = mutableListOf<MediaItem.SubtitleConfiguration>()
+        val subtitleUrlSet = LinkedHashSet<String>()
+        spec.externalSubtitles.forEach { sub ->
+            val config = buildSubtitleConfiguration(sub, spec.loopbackRewriteHost)
+            if (config != null) {
+                subtitleConfigurations += config
+                subtitleUrlSet += config.uri.toString()
+                sub.url?.trim()?.takeIf { it.isNotEmpty() }?.let { raw ->
+                    subtitleUrlSet += raw
+                }
+            }
         }
-        val subtitleUrlSet = subtitleConfigurations.map { it.uri.toString() }.toSet()
         activeSubtitleUrls = subtitleUrlSet
 
         val transferListener = object : TransferListener {
@@ -1898,8 +2063,7 @@ class SpatialPlaybackEngine(
                 bytesTransferred: Int
             ) {
                 if (bytesTransferred <= 0 || generation != playbackGeneration.get()) return
-                val uriStr = dataSpec.uri.toString()
-                if (subtitleUrlSet.contains(uriStr)) return
+                if (subtitleUrlSet.isNotEmpty() && subtitleUrlSet.contains(dataSpec.uri.toString())) return
                 totalVideoBytesTransferred.addAndGet(bytesTransferred.toLong())
                 windowVideoBytes.addAndGet(bytesTransferred.toLong())
             }
@@ -2001,14 +2165,19 @@ class SpatialPlaybackEngine(
         }
 
         val prevAssRender = assHandler.render
-        val prevAssTrack = assHandler.track
+        val prevAssTracks = snapshotLibassSessionTracks()
         val hadLibassActivity = hasUsedLibassInSession ||
             prevAssRender != null ||
-            prevAssTrack != null ||
+            prevAssTracks.isNotEmpty() ||
             assHandler.hasTracks()
 
         exoPlayer.setMediaSource(mediaSource)
-        releasePreviousLibassResources(prevAssRender, prevAssTrack, hadLibassActivity)
+        releasePreviousLibassResources(
+            prevRender = prevAssRender,
+            prevTracks = prevAssTracks,
+            hadLibassActivity = hadLibassActivity,
+            expectedGeneration = generation
+        )
         if (spec.startPositionMs > 0L) {
             exoPlayer.seekTo(spec.startPositionMs)
         }
@@ -2451,9 +2620,17 @@ class SpatialPlaybackEngine(
         currentOnAutoDetectedFormat?.invoke(detected.format, detected.reasonLabel)
     }
 
-    private fun buildSubtitleConfiguration(sub: SubtitleTrackSpec): MediaItem.SubtitleConfiguration? {
-        val subUrl = sub.url?.takeIf { it.isNotBlank() } ?: return null
-        val pathWithoutQuery = subUrl.substringBefore('?').lowercase()
+    private fun buildSubtitleConfiguration(
+        sub: SubtitleTrackSpec,
+        loopbackRewriteHost: String? = null
+    ): MediaItem.SubtitleConfiguration? {
+        val rawUrl = sub.url?.takeIf { it.isNotBlank() } ?: return null
+        val subUrl = RedirectAndUaOkHttpFactory.normalizePlayableUrl(
+            rawUrl = rawUrl,
+            loopbackRewriteHost = loopbackRewriteHost
+        )
+        if (subUrl.isBlank()) return null
+        val pathWithoutQuery = subUrl.substringBefore('?').lowercase(Locale.ROOT)
         if (BLOCKED_SUBTITLE_EXTENSIONS.any { pathWithoutQuery.endsWith(it) }) {
             return null
         }
@@ -2508,6 +2685,53 @@ class SpatialPlaybackEngine(
             depth++
         }
         return null
+    }
+
+    private fun findHttpDataSourceException(
+        error: Throwable
+    ): HttpDataSource.HttpDataSourceException? {
+        var current: Throwable? = error
+        var depth = 0
+        while (current != null && depth < MAX_CAUSE_DEPTH) {
+            if (current is HttpDataSource.HttpDataSourceException) {
+                return current
+            }
+            current = current.cause
+            depth++
+        }
+        return null
+    }
+
+    private fun hasSubtitleSpecificCause(error: Throwable): Boolean {
+        var current: Throwable? = error
+        var depth = 0
+        while (current != null && depth < MAX_CAUSE_DEPTH) {
+            if (current is SubtitleDecoderException || current is MergingMediaSource.IllegalMergeException) {
+                return true
+            }
+            val className = current.javaClass.name
+            if (className.contains("Subtitle", ignoreCase = true)) {
+                return true
+            }
+            current = current.cause
+            depth++
+        }
+        return false
+    }
+
+    private fun causeChainMentionsAnyUrl(error: Throwable, urls: Set<String>): Boolean {
+        if (urls.isEmpty()) return false
+        var current: Throwable? = error
+        var depth = 0
+        while (current != null && depth < MAX_CAUSE_DEPTH) {
+            val msg = current.message
+            if (!msg.isNullOrEmpty() && urls.any { msg.contains(it) }) {
+                return true
+            }
+            current = current.cause
+            depth++
+        }
+        return false
     }
 
     private fun recordCandidateFailure(

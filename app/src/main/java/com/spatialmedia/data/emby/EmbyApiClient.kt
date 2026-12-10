@@ -50,6 +50,7 @@ class EmbyApiClient(
         ignoreUnknownKeys = true
         encodeDefaults = true
         explicitNulls = false
+        coerceInputValues = true
     }
 
     // 独立短生命周期连接池（30s 空闲即回收）：彻底杜绝 Emby / Nginx 空闲断连后复用死 Socket 导致切服瞬间失败
@@ -73,6 +74,14 @@ class EmbyApiClient(
      */
     fun evictIdleConnections() {
         runCatching { embyConnectionPool.evictAll() }
+    }
+
+    /**
+     * 返回指定 [baseUrl] 是否已探测为无 `/emby` 前缀的根路径兼容模式（如 Jellyfin 或去除 `/emby` 的反代）。
+     */
+    fun prefersRootApiPath(baseUrl: String = server.baseUrl): Boolean {
+        val originKey = originCacheKey(baseUrl) ?: return false
+        return originKey in preferRootApiPathOrigins
     }
 
     suspend fun authenticateByName(
@@ -728,7 +737,7 @@ class EmbyApiClient(
         endpointCategory: String,
         requestFactory: (HttpUrl, Boolean) -> Request
     ): String = withContext(Dispatchers.IO) {
-        val originKey = "${candidateUrl.host.lowercase(Locale.ROOT)}:${candidateUrl.port}"
+        val originKey = "${candidateUrl.scheme.lowercase(Locale.ROOT)}://${candidateUrl.host.lowercase(Locale.ROOT)}:${candidateUrl.port}"
         var forceHttp1 = originKey in preferHttp1Origins
         var forceClose = false
         var attempt = 0
@@ -832,12 +841,15 @@ class EmbyApiClient(
             .trimEnd('/')
     }
 
-    private fun originCacheKey(targetServer: ServerConfig): String? {
-        val normalized = normalizeBaseUrl(targetServer.baseUrl)
+    private fun originCacheKey(rawBaseUrl: String): String? {
+        val normalized = normalizeBaseUrl(rawBaseUrl)
         val parsed = runCatching { normalized.toHttpUrl() }.getOrNull() ?: return null
         val path = parsed.encodedPath.trimEnd('/').lowercase(Locale.ROOT)
-        return "${parsed.scheme}://${parsed.host.lowercase(Locale.ROOT)}:${parsed.port}$path"
+        return "${parsed.scheme.lowercase(Locale.ROOT)}://${parsed.host.lowercase(Locale.ROOT)}:${parsed.port}$path"
     }
+
+    private fun originCacheKey(targetServer: ServerConfig): String? =
+        originCacheKey(targetServer.baseUrl)
 
     private fun buildAlternatePrefixUrl(currentUrl: HttpUrl, targetServer: ServerConfig): Pair<HttpUrl, Boolean>? {
         val base = normalizeBaseUrl(targetServer.baseUrl)

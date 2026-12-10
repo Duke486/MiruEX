@@ -99,6 +99,44 @@ import kotlin.math.roundToInt
 private const val EPISODE_GRID_COLUMNS = 4
 private const val EPISODE_COMPACT_COLUMNS = 10
 
+private val DetailStandaloneVerticalScrimBrush = Brush.verticalGradient(
+    0.0f to Color(0x3611151E),
+    0.38f to Color(0x8E121621),
+    0.70f to Color(0xDB121621),
+    1.0f to Color(0xF611151E)
+)
+
+private val DetailSeriesVerticalScrimBrush = Brush.verticalGradient(
+    0.0f to Color(0x3011151E),
+    0.42f to Color(0x8A131722),
+    0.78f to Color(0xDE131722),
+    1.0f to Color(0xFA11151E)
+)
+
+private val DetailHorizontalScrimBrush = Brush.horizontalGradient(
+    0.0f to Color(0xCE11151E),
+    0.56f to Color(0x5211151E),
+    1.0f to Color(0x1611151E)
+)
+
+private val EpisodeStillHoveredScrimBrush = Brush.verticalGradient(
+    0.0f to Color(0x1A000000),
+    0.55f to Color(0x16000000),
+    1.0f to Color(0xCC0B0E16)
+)
+
+private val EpisodeStillNormalScrimBrush = Brush.verticalGradient(
+    0.0f to Color(0x32000000),
+    0.55f to Color(0x16000000),
+    1.0f to Color(0xCC0B0E16)
+)
+
+private val MediaPartCardScrimBrush = Brush.verticalGradient(
+    0.0f to Color(0x55080B12),
+    0.45f to Color.Transparent,
+    1.0f to Color(0xBD080B12)
+)
+
 /**
  * Apple TV+ / visionOS 沉浸式影院详情页：
  * - 全幅圆润背景剧照配以丝滑深烟熏暗角过渡，突出影片原色与编辑级排版；
@@ -143,8 +181,15 @@ internal fun ItemDetailView(
     }
     var showTmdbRematchBar by remember(item.id) { mutableStateOf(false) }
     var tmdbIdInput by remember(item.id) { mutableStateOf("") }
-    var inspectedPartId by remember(item.id, detailParts.size) {
+    val detailPartIds = remember(detailParts) { detailParts.map { it.item.id } }
+    var inspectedPartId by remember(item.id, detailPartIds) {
         mutableStateOf(detailParts.firstOrNull()?.item?.id ?: item.id)
+    }
+    val episodeGridRows = remember(episodes, episodeViewMode) {
+        if (episodeViewMode == EpisodeViewMode.GRID) episodes.chunked(EPISODE_GRID_COLUMNS) else emptyList()
+    }
+    val episodeCompactRows = remember(episodes, episodeViewMode) {
+        if (episodeViewMode == EpisodeViewMode.COMPACT) episodes.chunked(EPISODE_COMPACT_COLUMNS) else emptyList()
     }
     val listState = rememberLazyListState()
     val coroutineScope = rememberCoroutineScope()
@@ -155,22 +200,29 @@ internal fun ItemDetailView(
     }
     var autoScrolledKey by remember(item.id, focusedEpisodeId) { mutableStateOf<String?>(null) }
 
-    LaunchedEffect(item.id, focusedEpisodeId, episodes, episodeViewMode) {
+    LaunchedEffect(item.id, focusedEpisodeId, episodes, episodeViewMode, hasMultiParts) {
         val targetEpId = focusedEpisodeId?.takeIf { it.isNotBlank() } ?: return@LaunchedEffect
         if (item.type != MediaType.SERIES || episodes.isEmpty()) return@LaunchedEffect
         val epIndex = episodes.indexOfFirst { it.id == targetEpId }
         if (epIndex < 0) return@LaunchedEffect
-        val scrollKey = "${item.id}:$targetEpId:${episodes.size}"
+        val scrollKey = "${item.id}:$targetEpId:${episodes.size}:$hasMultiParts"
         if (autoScrolledKey == scrollKey) return@LaunchedEffect
         autoScrolledKey = scrollKey
 
-        // 列表结构：0=detail_top_bar, 1=detail_hero, 2=season_selector, 3+=episode rows
+        // 动态计算前序列表项数量：detail_top_bar + detail_hero + 可选 media_parts_selector (+ 可选 season_selector)
+        val seasonSelectorIndex = 2 + if (hasMultiParts) 1 else 0
+        val hasSeasonSelector = seasons.isNotEmpty() || episodes.isNotEmpty()
+        val episodesStartIndex = seasonSelectorIndex + if (hasSeasonSelector) 1 else 0
         val episodeRowIndex = when (episodeViewMode) {
             EpisodeViewMode.GRID -> epIndex / EPISODE_GRID_COLUMNS
             EpisodeViewMode.LIST -> epIndex
             EpisodeViewMode.COMPACT -> epIndex / EPISODE_COMPACT_COLUMNS
         }
-        val targetListIndex = if (episodeRowIndex == 0) 2 else 3 + episodeRowIndex
+        val targetListIndex = if (episodeRowIndex == 0) {
+            seasonSelectorIndex
+        } else {
+            episodesStartIndex + episodeRowIndex
+        }
         listState.animateScrollToItem(
             index = targetListIndex,
             scrollOffset = if (episodeRowIndex == 0) -24 else -110
@@ -203,32 +255,16 @@ internal fun ItemDetailView(
                         .fillMaxSize()
                         .background(
                             if (isStandaloneMedia) {
-                                Brush.verticalGradient(
-                                    0.0f to Color(0x3611151E),
-                                    0.38f to Color(0x8E121621),
-                                    0.70f to Color(0xDB121621),
-                                    1.0f to Color(0xF611151E)
-                                )
+                                DetailStandaloneVerticalScrimBrush
                             } else {
-                                Brush.verticalGradient(
-                                    0.0f to Color(0x3011151E),
-                                    0.42f to Color(0x8A131722),
-                                    0.78f to Color(0xDE131722),
-                                    1.0f to Color(0xFA11151E)
-                                )
+                                DetailSeriesVerticalScrimBrush
                             }
                         )
                 )
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(
-                            Brush.horizontalGradient(
-                                0.0f to Color(0xCE11151E),
-                                0.56f to Color(0x5211151E),
-                                1.0f to Color(0x1611151E)
-                            )
-                        )
+                        .background(DetailHorizontalScrimBrush)
                 )
             }
         }
@@ -376,11 +412,7 @@ internal fun ItemDetailView(
                         Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                             Text(
                                 text = item.title,
-                                style = if (isStandaloneMedia) {
-                                    MaterialTheme.typography.displayMedium
-                                } else {
-                                    MaterialTheme.typography.displaySmall
-                                },
+                                style = MaterialTheme.typography.displaySmall,
                                 color = SpatialPalette.TextPrimary,
                                 maxLines = 2,
                                 overflow = TextOverflow.Ellipsis
@@ -735,9 +767,8 @@ internal fun ItemDetailView(
                 } else {
                     when (episodeViewMode) {
                         EpisodeViewMode.GRID -> {
-                            val gridRows = episodes.chunked(EPISODE_GRID_COLUMNS)
                             items(
-                                items = gridRows,
+                                items = episodeGridRows,
                                 key = { row -> "ep_grid_${row.first().id}" }
                             ) { rowItems ->
                                 Row(
@@ -770,9 +801,8 @@ internal fun ItemDetailView(
                         }
 
                         EpisodeViewMode.COMPACT -> {
-                            val matrixRows = episodes.chunked(EPISODE_COMPACT_COLUMNS)
                             items(
-                                items = matrixRows,
+                                items = episodeCompactRows,
                                 key = { row -> "ep_matrix_${row.first().id}" }
                             ) { rowItems ->
                                 Row(
@@ -1521,11 +1551,7 @@ private fun EpisodeStillGridCard(
                 modifier = Modifier
                     .fillMaxSize()
                     .background(
-                        Brush.verticalGradient(
-                            0.0f to Color(if (hovered) 0x1A000000 else 0x32000000),
-                            0.55f to Color(0x16000000),
-                            1.0f to Color(0xCC0B0E16)
-                        )
+                        if (hovered) EpisodeStillHoveredScrimBrush else EpisodeStillNormalScrimBrush
                     )
             )
 
@@ -1864,15 +1890,40 @@ private fun MediaPartEqualCard(
         ?: parentItem.backdropImageUrl
         ?: parentItem.primaryImageUrl
     val thumbModel = rememberBoundedImageRequest(imageUrl, 540, 304)
-    val displayTitle = partItem.filePath
-        ?.substringBefore('?')
-        ?.substringAfterLast('/')
-        ?.substringAfterLast('\\')
-        ?.substringBeforeLast('.')
-        ?.let { raw -> runCatching { java.net.URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw) }
-        ?.takeIf { it.isNotBlank() }
-        ?: partItem.title.ifBlank { "${parentItem.title} · ${part.badgeLabel}" }
-    val sizeText = partItem.mediaSources.firstOrNull()?.sizeBytes?.let { formatBytesReadable(it) }
+    val displayTitle = remember(partItem.filePath, partItem.title, parentItem.title, part.badgeLabel) {
+        partItem.filePath
+            ?.substringBefore('?')
+            ?.substringAfterLast('/')
+            ?.substringAfterLast('\\')
+            ?.substringBeforeLast('.')
+            ?.let { raw -> runCatching { java.net.URLDecoder.decode(raw, "UTF-8") }.getOrDefault(raw) }
+            ?.takeIf { it.isNotBlank() }
+            ?: partItem.title.ifBlank { "${parentItem.title} · ${part.badgeLabel}" }
+    }
+    val metaLine = remember(
+        partItem.progressFraction,
+        partItem.played,
+        partItem.positionMs,
+        partItem.durationMs,
+        partItem.mediaSources
+    ) {
+        val sizeText = partItem.mediaSources.firstOrNull()?.sizeBytes?.let { formatBytesReadable(it) }
+        buildList {
+            if (partItem.progressFraction > 0.01f && !partItem.played && partItem.durationMs > 0L) {
+                add("已看至 ${formatTimeMs(partItem.positionMs)}")
+            } else if (partItem.durationMs > 0L) {
+                add(formatChineseDuration(partItem.durationMs))
+            }
+            val videoStream = partItem.mediaSources.firstOrNull()?.streams
+                ?.firstOrNull { it.type.equals("Video", ignoreCase = true) }
+            if (videoStream?.width != null && videoStream.height != null) {
+                add("${videoStream.width}×${videoStream.height}")
+            }
+            if (!sizeText.isNullOrBlank()) {
+                add(sizeText)
+            }
+        }.joinToString(" · ")
+    }
 
     Column(
         modifier = modifier
@@ -1929,13 +1980,7 @@ private fun MediaPartEqualCard(
             Box(
                 modifier = Modifier
                     .fillMaxSize()
-                    .background(
-                        Brush.verticalGradient(
-                            0.0f to Color(0x55080B12),
-                            0.45f to Color.Transparent,
-                            1.0f to Color(0xBD080B12)
-                        )
-                    )
+                    .background(MediaPartCardScrimBrush)
             )
 
             // 左上角醒目平权盘号胶囊（CD1 / CD2 / CD3）
@@ -2047,21 +2092,6 @@ private fun MediaPartEqualCard(
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
-            val metaLine = buildList {
-                if (partItem.progressFraction > 0.01f && !partItem.played && partItem.durationMs > 0L) {
-                    add("已看至 ${formatTimeMs(partItem.positionMs)}")
-                } else if (partItem.durationMs > 0L) {
-                    add(formatChineseDuration(partItem.durationMs))
-                }
-                val videoStream = partItem.mediaSources.firstOrNull()?.streams
-                    ?.firstOrNull { it.type.equals("Video", ignoreCase = true) }
-                if (videoStream?.width != null && videoStream.height != null) {
-                    add("${videoStream.width}×${videoStream.height}")
-                }
-                if (!sizeText.isNullOrBlank()) {
-                    add(sizeText)
-                }
-            }.joinToString(" · ")
             if (metaLine.isNotEmpty()) {
                 Text(
                     text = metaLine,

@@ -1,6 +1,7 @@
 package com.spatialmedia.data.scraper
 
 import com.spatialmedia.domain.DiagnosticLogger
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.SerialName
@@ -241,16 +242,16 @@ class AiMetadataFallbackClient(
             )
         )
 
-        val request = Request.Builder()
-            .url(endpointUrl)
-            .post(payload.toRequestBody(JSON_MEDIA_TYPE))
-            .header("Authorization", "Bearer ${config.apiKey.trim()}")
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json")
-            .build()
-
         val responseText = withContext(Dispatchers.IO) {
             try {
+                val request = Request.Builder()
+                    .url(endpointUrl)
+                    .post(payload.toRequestBody(JSON_MEDIA_TYPE))
+                    .header("Authorization", "Bearer ${config.apiKey.trim()}")
+                    .header("Content-Type", "application/json")
+                    .header("Accept", "application/json")
+                    .build()
+
                 okHttpClient.newCall(request).execute().use { response ->
                     val body = response.body?.string().orEmpty()
                     if (!response.isSuccessful) {
@@ -260,6 +261,7 @@ class AiMetadataFallbackClient(
                     body
                 }
             } catch (e: Exception) {
+                if (e is CancellationException) throw e
                 logger?.log(TAG, "AI 兜底网络请求失败，已自动降级", e)
                 null
             }
@@ -281,6 +283,7 @@ class AiMetadataFallbackClient(
 
             parseSuggestionsFromContent(content)
         } catch (e: Exception) {
+            if (e is CancellationException) throw e
             logger?.log(TAG, "AI 兜底响应 JSON 解析失败，已自动降级", e)
             emptyList()
         }

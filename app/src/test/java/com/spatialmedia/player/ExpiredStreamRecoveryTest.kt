@@ -1,5 +1,8 @@
 package com.spatialmedia.player
 
+import androidx.annotation.OptIn
+import androidx.media3.common.PlaybackException
+import androidx.media3.common.util.UnstableApi
 import com.spatialmedia.domain.PlaybackSpec
 import kotlinx.coroutines.test.runTest
 import org.junit.Assert.assertEquals
@@ -143,5 +146,130 @@ class ExpiredStreamRecoveryTest {
         assertTrue(outcome is RecoveryOutcome.NotRecoverable)
         val failure = outcome as RecoveryOutcome.NotRecoverable
         assertTrue(failure.reason.contains("Emby server unreachable"))
+    }
+
+    @OptIn(UnstableApi::class)
+    @Test
+    fun `shouldDowngradeExternalSubtitlesOnError only strips subtitles for subtitle-attributable failures`() {
+        val subUrls = setOf("https://media.example.test/subtitles/chs.ass")
+        val videoUrl = "https://media.example.test/Videos/1/stream.mkv"
+
+        // 1. 明确的外挂字幕 HTTP / 网络错误 -> 降级纯视频
+        assertTrue(
+            SpatialPlaybackEngine.shouldDowngradeExternalSubtitlesOnError(
+                errorCode = PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
+                activeSubtitleUrls = subUrls,
+                subtitlesStrippedForSession = false,
+                failedHttpUri = "https://media.example.test/subtitles/chs.ass",
+                hasSubtitleCause = false,
+                causeMentionsSubtitleUrl = false
+            )
+        )
+        assertTrue(
+            SpatialPlaybackEngine.shouldDowngradeExternalSubtitlesOnError(
+                errorCode = PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+                activeSubtitleUrls = subUrls,
+                subtitlesStrippedForSession = false,
+                failedHttpUri = "https://media.example.test/subtitles/chs.ass",
+                hasSubtitleCause = false,
+                causeMentionsSubtitleUrl = false
+            )
+        )
+
+        // 2. 视频 HTTP / 网络超时 / TLS 错误 -> 绝不误杀有效外挂字幕
+        assertFalse(
+            SpatialPlaybackEngine.shouldDowngradeExternalSubtitlesOnError(
+                errorCode = PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
+                activeSubtitleUrls = subUrls,
+                subtitlesStrippedForSession = false,
+                failedHttpUri = videoUrl,
+                hasSubtitleCause = false,
+                causeMentionsSubtitleUrl = false
+            )
+        )
+        assertFalse(
+            SpatialPlaybackEngine.shouldDowngradeExternalSubtitlesOnError(
+                errorCode = PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_TIMEOUT,
+                activeSubtitleUrls = subUrls,
+                subtitlesStrippedForSession = false,
+                failedHttpUri = videoUrl,
+                hasSubtitleCause = false,
+                causeMentionsSubtitleUrl = false
+            )
+        )
+        assertFalse(
+            SpatialPlaybackEngine.shouldDowngradeExternalSubtitlesOnError(
+                errorCode = PlaybackException.ERROR_CODE_IO_NETWORK_CONNECTION_FAILED,
+                activeSubtitleUrls = subUrls,
+                subtitlesStrippedForSession = false,
+                failedHttpUri = null,
+                hasSubtitleCause = false,
+                causeMentionsSubtitleUrl = false
+            )
+        )
+
+        // 3. 视频/音频解码失败或封装不支持（无字幕异常根因）-> 绝不误杀有效外挂字幕
+        assertFalse(
+            SpatialPlaybackEngine.shouldDowngradeExternalSubtitlesOnError(
+                errorCode = PlaybackException.ERROR_CODE_DECODER_INIT_FAILED,
+                activeSubtitleUrls = subUrls,
+                subtitlesStrippedForSession = false,
+                failedHttpUri = null,
+                hasSubtitleCause = false,
+                causeMentionsSubtitleUrl = false
+            )
+        )
+        assertFalse(
+            SpatialPlaybackEngine.shouldDowngradeExternalSubtitlesOnError(
+                errorCode = PlaybackException.ERROR_CODE_DECODING_FAILED,
+                activeSubtitleUrls = subUrls,
+                subtitlesStrippedForSession = false,
+                failedHttpUri = null,
+                hasSubtitleCause = false,
+                causeMentionsSubtitleUrl = false
+            )
+        )
+        assertFalse(
+            SpatialPlaybackEngine.shouldDowngradeExternalSubtitlesOnError(
+                errorCode = PlaybackException.ERROR_CODE_AUDIO_TRACK_INIT_FAILED,
+                activeSubtitleUrls = subUrls,
+                subtitlesStrippedForSession = false,
+                failedHttpUri = null,
+                hasSubtitleCause = false,
+                causeMentionsSubtitleUrl = false
+            )
+        )
+        assertFalse(
+            SpatialPlaybackEngine.shouldDowngradeExternalSubtitlesOnError(
+                errorCode = PlaybackException.ERROR_CODE_PARSING_CONTAINER_UNSUPPORTED,
+                activeSubtitleUrls = subUrls,
+                subtitlesStrippedForSession = false,
+                failedHttpUri = null,
+                hasSubtitleCause = false,
+                causeMentionsSubtitleUrl = false
+            )
+        )
+
+        // 4. 字幕解码器/合并异常 -> 允许降级纯视频
+        assertTrue(
+            SpatialPlaybackEngine.shouldDowngradeExternalSubtitlesOnError(
+                errorCode = PlaybackException.ERROR_CODE_DECODING_FAILED,
+                activeSubtitleUrls = subUrls,
+                subtitlesStrippedForSession = false,
+                failedHttpUri = null,
+                hasSubtitleCause = true,
+                causeMentionsSubtitleUrl = false
+            )
+        )
+        assertFalse(
+            SpatialPlaybackEngine.shouldDowngradeExternalSubtitlesOnError(
+                errorCode = PlaybackException.ERROR_CODE_IO_BAD_HTTP_STATUS,
+                activeSubtitleUrls = subUrls,
+                subtitlesStrippedForSession = true,
+                failedHttpUri = "https://media.example.test/subtitles/chs.ass",
+                hasSubtitleCause = true,
+                causeMentionsSubtitleUrl = true
+            )
+        )
     }
 }

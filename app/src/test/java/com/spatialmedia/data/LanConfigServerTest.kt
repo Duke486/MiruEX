@@ -15,6 +15,7 @@ import org.junit.Assert.assertNotNull
 import org.junit.Assert.assertTrue
 import org.junit.Before
 import org.junit.Test
+import java.net.Socket
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicReference
@@ -314,6 +315,195 @@ class LanConfigServerTest {
             assertFalse(html.contains("secret_dav_password"))
             assertFalse(html.contains("tmdb-super-secret-token-777"))
             assertFalse(html.contains("/PrivateMovies"))
+        }
+    }
+
+    @Test
+    fun `cross-origin and missing-token browser requests are rejected with 403 and wildcard CORS is removed`() {
+        val pageReq = Request.Builder().url("http://127.0.0.1:$boundPort/").get().build()
+        val csrfToken = client.newCall(pageReq).execute().use { resp ->
+            assertEquals(200, resp.code)
+            assertEquals(null, resp.header("Access-Control-Allow-Origin"))
+            val html = resp.body?.string().orEmpty()
+            val tokenMatch = Regex("""name="csrfToken"\s+type="hidden"\s+value="([0-9a-f]+)"""")
+                .find(html)
+            assertNotNull("HTML config page must embed session CSRF token", tokenMatch)
+            tokenMatch!!.groupValues[1]
+        }
+
+        val payload = """{"tmdbApiKey":"should-not-save"}"""
+        val jsonMedia = "application/json; charset=utf-8".toMediaType()
+
+        // 1. 跨源 Origin 被拦截
+        val crossOriginReq = Request.Builder()
+            .url("http://127.0.0.1:$boundPort/api/config")
+            .header("Origin", "https://evil.example")
+            .header("X-MiruEX-Token", csrfToken)
+            .post(payload.toRequestBody(jsonMedia))
+            .build()
+        client.newCall(crossOriginReq).execute().use { resp ->
+            assertEquals(403, resp.code)
+            assertEquals(null, resp.header("Access-Control-Allow-Origin"))
+        }
+
+        // 2. Sec-Fetch-Site: cross-site 被拦截
+        val crossSiteReq = Request.Builder()
+            .url("http://127.0.0.1:$boundPort/api/config")
+            .header("Sec-Fetch-Site", "cross-site")
+            .header("X-MiruEX-Token", csrfToken)
+            .post(payload.toRequestBody(jsonMedia))
+            .build()
+        client.newCall(crossSiteReq).execute().use { resp ->
+            assertEquals(403, resp.code)
+        }
+
+        // 3. 跨站 Referer（无 Origin）被拦截
+        val crossRefererReq = Request.Builder()
+            .url("http://127.0.0.1:$boundPort/api/config")
+            .header("Referer", "http://attacker.local/csrf.html")
+            .header("X-MiruEX-Token", csrfToken)
+            .post(payload.toRequestBody(jsonMedia))
+            .build()
+        client.newCall(crossRefererReq).execute().use { resp ->
+            assertEquals(403, resp.code)
+        }
+
+        // 4. 同源浏览器请求缺少 CSRF Token 被拦截
+        val missingTokenReq = Request.Builder()
+            .url("http://127.0.0.1:$boundPort/api/config")
+            .header("Origin", "http://127.0.0.1:$boundPort")
+            .header("Sec-Fetch-Site", "same-origin")
+            .post(payload.toRequestBody(jsonMedia))
+            .build()
+        client.newCall(missingTokenReq).execute().use { resp ->
+            assertEquals(403, resp.code)
+        }
+        assertEquals("", store.loadConfig().tmdbApiKey)
+
+        // 5. 同源且携带有效 X-MiruEX-Token 成功保存
+        val validBrowserReq = Request.Builder()
+            .url("http://127.0.0.1:$boundPort/api/config")
+            .header("Origin", "http://127.0.0.1:$boundPort")
+            .header("Sec-Fetch-Site", "same-origin")
+            .header("X-MiruEX-Token", csrfToken)
+            .post("""{"tmdbApiKey":"valid-browser-tmdb"}""".toRequestBody(jsonMedia))
+            .build()
+        client.newCall(validBrowserReq).execute().use { resp ->
+            assertEquals(200, resp.code)
+            assertTrue(resp.body?.string().orEmpty().contains("\"ok\":true"))
+        }
+        assertEquals("valid-browser-tmdb", store.loadConfig().tmdbApiKey)
+    }
+
+    @Test
+    fun `resubmitting locked Emby server preserves isLocked and clears stale accessToken on credential change`() {
+        val original = ServerConfig(
+            id = "emby-locked-1",
+            name = "私人 Emby",
+            type = SourceType.EMBY,
+            baseUrl = "http://192.168.1.60:8096",
+            username = "alice",
+            password = "old-password",
+            accessToken = "stale-access-token",
+            userId = "user-alice-1",
+            isLocked = true
+        )
+        store.upsertServer(original)
+
+        // 仅修改名称、不改凭据：应保留 isLocked 与原 accessToken/userId
+        val renameOnlyJson = """
+            {
+              "sourceType": "EMBY",
+              "serverName": "私人 Emby 新名",
+              "baseUrl": "http://192.168.1.60:8096/"
+            }
+        """.trimIndent()
+        val renameReq = Request.Builder()
+            .url("http://127.0.0.1:$boundPort/api/config")
+            .post(renameOnlyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+        client.newCall(renameReq).execute().use { resp ->
+            assertEquals(200, resp.code)
+        }
+        val afterRename = store.loadConfig().servers.first()
+        assertTrue("Privacy lock must be preserved on LAN resubmit", afterRename.isLocked)
+        assertEquals("stale-access-token", afterRename.accessToken)
+        assertEquals("user-alice-1", afterRename.userId)
+
+        // 修改密码：必须保留 isLocked，同时清空旧的 accessToken 与 userId
+        val changePwdJson = """
+            {
+              "sourceType": "EMBY",
+              "baseUrl": "http://192.168.1.60:8096",
+              "username": "alice",
+              "password": "new-password"
+            }
+        """.trimIndent()
+        val changePwdReq = Request.Builder()
+            .url("http://127.0.0.1:$boundPort/api/config")
+            .post(changePwdJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+        client.newCall(changePwdReq).execute().use { resp ->
+            assertEquals(200, resp.code)
+        }
+        val afterPwdChange = store.loadConfig().servers.first()
+        assertTrue("Privacy lock must still be preserved after password update", afterPwdChange.isLocked)
+        assertEquals("", afterPwdChange.accessToken)
+        assertEquals("", afterPwdChange.userId)
+        assertEquals("new-password", afterPwdChange.password)
+    }
+
+    @Test
+    fun `submitting keys without baseUrl or customUserAgent preserves existing defaultUserAgent`() {
+        store.updateConfig { it.copy(defaultUserAgent = "CustomSpatialUA/4.2") }
+
+        val keysOnlyJson = """{"tmdbApiKey":"tmdb-only-key"}"""
+        val req = Request.Builder()
+            .url("http://127.0.0.1:$boundPort/api/config")
+            .post(keysOnlyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
+            .build()
+        client.newCall(req).execute().use { resp ->
+            assertEquals(200, resp.code)
+        }
+
+        val loaded = store.loadConfig()
+        assertEquals("tmdb-only-key", loaded.tmdbApiKey)
+        assertEquals("CustomSpatialUA/4.2", loaded.defaultUserAgent)
+    }
+
+    @Test
+    fun `oversized headers return 431, oversized body returns 413, and idle disconnects keep server healthy`() {
+        // 1. 模拟浏览器空闲预连接直接断开
+        Socket("127.0.0.1", boundPort).use { /* close immediately without sending bytes */ }
+
+        // 2. 超大请求头返回 431
+        Socket("127.0.0.1", boundPort).use { sock ->
+            sock.soTimeout = 3000
+            val out = sock.getOutputStream()
+            val hugeHeader = "GET / HTTP/1.1\r\nHost: 127.0.0.1:$boundPort\r\nX-Pad: " +
+                "A".repeat(18 * 1024) + "\r\n\r\n"
+            out.write(hugeHeader.toByteArray(Charsets.US_ASCII))
+            out.flush()
+            val statusLine = sock.getInputStream().bufferedReader().readLine().orEmpty()
+            assertTrue("Expected 431 response, got: $statusLine", statusLine.contains("431"))
+        }
+
+        // 3. 超大 Content-Length 返回 413
+        Socket("127.0.0.1", boundPort).use { sock ->
+            sock.soTimeout = 3000
+            val out = sock.getOutputStream()
+            val req = "POST /api/config HTTP/1.1\r\nHost: 127.0.0.1:$boundPort\r\n" +
+                "Content-Length: 300000\r\n\r\n"
+            out.write(req.toByteArray(Charsets.US_ASCII))
+            out.flush()
+            val statusLine = sock.getInputStream().bufferedReader().readLine().orEmpty()
+            assertTrue("Expected 413 response, got: $statusLine", statusLine.contains("413"))
+        }
+
+        // 4. 确认服务端仍健康响应
+        val healthReq = Request.Builder().url("http://127.0.0.1:$boundPort/api/health").get().build()
+        client.newCall(healthReq).execute().use { resp ->
+            assertEquals(200, resp.code)
         }
     }
 }

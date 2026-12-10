@@ -142,7 +142,7 @@ object InfuseFilenameParser {
 
     // 明显相机/乱码命名检测
     private val CRYPTIC_TITLE_REGEX = Regex(
-        """(?i)^(?:vid|img|dsc|mov|pxl|mvi|rec|cam|clip|video|file|sample)[\s._-]?\d{3,}(?:[\s._-]?\d+)*$|^\d{5,}$|^[a-f0-9]{8,}$"""
+        """(?i)^(?:vid|img|dsc|mov|pxl|mvi|rec|cam|clip|video|file|sample)[\s._-]?\d{3,}(?:[\s._-]\d+)*$|^\d{5,}$|^[a-f0-9]{8,}$"""
     )
 
     private val CJK_CHAR_REGEX = Regex("""[\u4E00-\u9FFF\u3400-\u4DBF\u3040-\u30FF\uAC00-\uD7AF]""")
@@ -180,9 +180,9 @@ object InfuseFilenameParser {
 
         // 4. 在保留候选片名区域中提取年份与剥离技术标签
         var working = tvExtract.titleSegment
+        val hadTrailingBrackets = TRAILING_BRACKET_TAG_REGEX.containsMatchIn(working)
         val hadLeadingOrTrailingBrackets =
-            LEADING_BRACKET_TAG_REGEX.containsMatchIn(working) ||
-                TRAILING_BRACKET_TAG_REGEX.containsMatchIn(working)
+            LEADING_BRACKET_TAG_REGEX.containsMatchIn(working) || hadTrailingBrackets
 
         // 先去除前导字幕组/站点方括号，例如 [ANi]、[LoliHouse]、[电影天堂...]
         working = working.replace(LEADING_BRACKET_TAG_REGEX, "")
@@ -222,10 +222,18 @@ object InfuseFilenameParser {
             }
         }
 
-        // 剥离尾部压制组（仅当尚未被技术标签切掉且前面仍有主体）
+        // 剥离尾部压制组（仅当尾部尚未被技术标签/年份/剧集标记/括号切掉且前面仍有片名主体）
         val strippedWorking = working.trim()
-        if (RELEASE_GROUP_SUFFIX_REGEX.containsMatchIn(strippedWorking) && techMatch != null) {
-            working = strippedWorking.replace(RELEASE_GROUP_SUFFIX_REGEX, "")
+        val tailUntouched = techMatch == null &&
+            detectedYear == null &&
+            tvExtract.titleSegment.length == stem.length &&
+            cnSeasonInTitle == null &&
+            !hadTrailingBrackets
+        if (tailUntouched && RELEASE_GROUP_SUFFIX_REGEX.containsMatchIn(strippedWorking)) {
+            val withoutGroup = strippedWorking.replace(RELEASE_GROUP_SUFFIX_REGEX, "").trim()
+            if (withoutGroup.any { it == '.' || it == '_' || it == ' ' }) {
+                working = withoutGroup
+            }
         }
 
         // 5. 规范化分隔符并拆分双语片名

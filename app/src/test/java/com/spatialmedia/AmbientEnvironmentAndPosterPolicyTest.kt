@@ -12,10 +12,12 @@ import com.spatialmedia.spatial.AmbientRgb
 import com.spatialmedia.spatial.DimmedPassthroughLutPolicy
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import org.junit.Assert.assertArrayEquals
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.nio.ByteBuffer
 import kotlin.math.max
 import kotlin.math.min
 
@@ -211,5 +213,26 @@ class AmbientEnvironmentAndPosterPolicyTest {
         val rB = rightFarSample and 0xFF
         assertTrue("Wide left halo should radiate rich dark red far outward: r=$lR b=$lB", lR in 28..115 && lR > lB * 4)
         assertTrue("Wide right halo should radiate rich dark blue far outward: r=$rR b=$rB", rB in 28..115 && rB > rR * 4)
+
+        // 4. 自定义尺寸渲染检验（不再忽略 size 参数）且复用 scratch 多次渲染保持确定性一致
+        val customSize = 32
+        val smallPixels = AmbientGlowTextureSynthesizer.renderOpaqueGlowPixels(
+            palette = palette,
+            isVideoMode = true,
+            size = customSize
+        )
+        assertEquals(customSize * customSize, smallPixels.size)
+        for (i in 0 until customSize) {
+            assertEquals(AmbientGlowTextureSynthesizer.VOID_ARGB, smallPixels[i])
+            assertEquals(AmbientGlowTextureSynthesizer.VOID_ARGB, smallPixels[(customSize - 1) * customSize + i])
+            assertEquals(AmbientGlowTextureSynthesizer.VOID_ARGB, smallPixels[i * customSize])
+            assertEquals(AmbientGlowTextureSynthesizer.VOID_ARGB, smallPixels[i * customSize + (customSize - 1)])
+        }
+
+        val buf1 = ByteBuffer.allocate(AmbientGlowTextureSynthesizer.TEXTURE_BYTE_COUNT)
+        val buf2 = ByteBuffer.allocate(AmbientGlowTextureSynthesizer.TEXTURE_BYTE_COUNT)
+        AmbientGlowTextureSynthesizer.renderIntoRgbaBuffer(palette, isVideoMode = true, outRgba = buf1)
+        AmbientGlowTextureSynthesizer.renderIntoRgbaBuffer(palette, isVideoMode = true, outRgba = buf2)
+        assertArrayEquals(buf1.array(), buf2.array())
     }
 }

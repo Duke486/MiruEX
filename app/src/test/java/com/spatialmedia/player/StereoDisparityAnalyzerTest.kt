@@ -809,6 +809,32 @@ class StereoDisparityAnalyzerTest {
         assertEquals(0, offSnap.totalPatchCount)
     }
 
+    @Test
+    fun `reused StereoDisparityAnalyzer integral tables produce identical results across alternating scenes`() {
+        val analyzer = StereoDisparityAnalyzer()
+        val closeScene = renderUniformStereoPlane(dispPx = 14.25f, verticalDyPx = 0f)
+        val flatBlack = ByteArray(StereoDisparityAnalyzer.ROI_RGBA_BYTES)
+        val farScene = renderUniformStereoPlane(dispPx = 3.60f, verticalDyPx = 0f)
+
+        val close1 = analyzer.analyzeAutofocusFrame(closeScene)
+        val dark = analyzer.analyzeAutofocusFrame(flatBlack)
+        val far1 = analyzer.analyzeAutofocusFrame(farScene)
+        val close2 = analyzer.analyzeAutofocusFrame(closeScene)
+        val far2 = analyzer.analyzeAutofocusFrame(farScene)
+
+        assertTrue(close1.lrcOk)
+        assertFalse(dark.lrcOk)
+        assertEquals(0, dark.matchedPatchCount)
+        assertTrue(far1.lrcOk)
+
+        assertEquals(14.25f * StereoDisparityAnalyzer.DEG_PER_PX_X, close1.rawCenterDispDeg, 0.35f)
+        assertEquals(3.60f * StereoDisparityAnalyzer.DEG_PER_PX_X, far1.rawCenterDispDeg, 0.35f)
+        assertEquals(close1.rawCenterDispDeg, close2.rawCenterDispDeg, 1e-6f)
+        assertEquals(close1.confidence, close2.confidence, 1e-6f)
+        assertEquals(far1.rawCenterDispDeg, far2.rawCenterDispDeg, 1e-6f)
+        assertEquals(far1.confidence, far2.confidence, 1e-6f)
+    }
+
     // =========================================================================
     // Synthetic Binocular Image Generators (GL bottom-up, 256×64 RGBA)
     // =========================================================================
