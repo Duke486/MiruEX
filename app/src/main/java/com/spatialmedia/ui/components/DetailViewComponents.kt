@@ -241,14 +241,15 @@ internal fun ItemDetailView(
         ) {
             // 顶部占位栏（左侧留空给始终固定在统一左上角坐标的返回按钮，右侧展示作品来源与看完状态）
             item(key = "detail_top_bar") {
+                val handMode = LocalHandTrackingActive.current
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .height(54.dp),
+                        .height(fixedBackTopBarHeight(handMode)),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.SpaceBetween
                 ) {
-                    Spacer(modifier = Modifier.width(FIXED_BACK_RESERVED_WIDTH))
+                    Spacer(modifier = Modifier.width(fixedBackReservedWidth(handMode)))
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
                         horizontalArrangement = Arrangement.spacedBy(8.dp)
@@ -2646,14 +2647,15 @@ internal fun CollectionDetailOverlay(
             verticalArrangement = Arrangement.spacedBy(18.dp)
         ) {
             // 顶栏（左侧固定预留给左上角统一返回按钮）
+            val handMode = LocalHandTrackingActive.current
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
-                    .height(54.dp),
+                    .height(fixedBackTopBarHeight(handMode)),
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(14.dp)
             ) {
-                Spacer(modifier = Modifier.width(FIXED_BACK_RESERVED_WIDTH))
+                Spacer(modifier = Modifier.width(fixedBackReservedWidth(handMode)))
                 Text(
                     text = collection.title,
                     style = MaterialTheme.typography.headlineLarge,

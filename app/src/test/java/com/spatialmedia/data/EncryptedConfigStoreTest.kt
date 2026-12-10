@@ -2,6 +2,8 @@ package com.spatialmedia.data.security
 
 import com.spatialmedia.domain.AppSecretsConfig
 import com.spatialmedia.domain.ServerConfig
+import com.spatialmedia.domain.VrAutofocusConfig
+import com.spatialmedia.domain.VrAutofocusStrength
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertNull
@@ -70,6 +72,123 @@ class EncryptedConfigStoreTest {
         val loaded = store.loadConfig()
 
         assertEquals(config, loaded)
+    }
+
+    @Test
+    fun `handMicrogesturesEnabled defaults to true including legacy json and roundtrips updates`() {
+        val storage = InMemoryKeyValueStorage()
+        val store = EncryptedConfigStore(storage)
+
+        // Fresh default is true
+        assertTrue(store.loadConfig().handMicrogesturesEnabled)
+
+        // Legacy JSON missing handMicrogesturesEnabled still defaults to true
+        storage.putString(EncryptedConfigStore.CONFIG_STORAGE_KEY, """{"servers":[]}""")
+        assertTrue(store.loadConfig().handMicrogesturesEnabled)
+
+        // Persist false and verify roundtrip
+        val disabled = store.updateConfig { it.copy(handMicrogesturesEnabled = false) }
+        assertEquals(false, disabled.handMicrogesturesEnabled)
+        assertEquals(false, store.loadConfig().handMicrogesturesEnabled)
+
+        // Re-enable and verify roundtrip
+        val enabled = store.updateConfig { it.copy(handMicrogesturesEnabled = true) }
+        assertEquals(true, enabled.handMicrogesturesEnabled)
+        assertEquals(true, store.loadConfig().handMicrogesturesEnabled)
+    }
+
+    @Test
+    fun `hideControllersDuringPlayback defaults to false including legacy json and roundtrips updates`() {
+        val storage = InMemoryKeyValueStorage()
+        val store = EncryptedConfigStore(storage)
+
+        // Fresh default is false
+        assertEquals(false, store.loadConfig().hideControllersDuringPlayback)
+
+        // Legacy JSON missing hideControllersDuringPlayback still defaults to false
+        storage.putString(EncryptedConfigStore.CONFIG_STORAGE_KEY, """{"servers":[]}""")
+        assertEquals(false, store.loadConfig().hideControllersDuringPlayback)
+
+        // Persist true and verify roundtrip
+        val enabled = store.updateConfig { it.copy(hideControllersDuringPlayback = true) }
+        assertEquals(true, enabled.hideControllersDuringPlayback)
+        assertEquals(true, store.loadConfig().hideControllersDuringPlayback)
+
+        // Disable again and verify roundtrip
+        val disabled = store.updateConfig { it.copy(hideControllersDuringPlayback = false) }
+        assertEquals(false, disabled.hideControllersDuringPlayback)
+        assertEquals(false, store.loadConfig().hideControllersDuringPlayback)
+    }
+
+    @Test
+    fun `vrAutofocusConfig defaults to disabled standard including legacy json and roundtrips updates`() {
+        val storage = InMemoryKeyValueStorage()
+        val store = EncryptedConfigStore(storage)
+
+        // Fresh default is disabled + STANDARD + debugOverlayEnabled=false
+        assertEquals(
+            VrAutofocusConfig(
+                enabled = false,
+                strength = VrAutofocusStrength.STANDARD,
+                debugOverlayEnabled = false
+            ),
+            store.loadConfig().vrAutofocusConfig
+        )
+
+        // Legacy JSON missing vrAutofocusConfig still defaults cleanly
+        storage.putString(EncryptedConfigStore.CONFIG_STORAGE_KEY, """{"servers":[]}""")
+        assertEquals(
+            VrAutofocusConfig(
+                enabled = false,
+                strength = VrAutofocusStrength.STANDARD,
+                debugOverlayEnabled = false
+            ),
+            store.loadConfig().vrAutofocusConfig
+        )
+
+        // Legacy v1 JSON containing vrAutofocusConfig without debugOverlayEnabled defaults debugOverlayEnabled to false
+        storage.putString(
+            EncryptedConfigStore.CONFIG_STORAGE_KEY,
+            """{"servers":[],"vrAutofocusConfig":{"enabled":true,"strength":"STRONG"}}"""
+        )
+        assertEquals(
+            VrAutofocusConfig(
+                enabled = true,
+                strength = VrAutofocusStrength.STRONG,
+                debugOverlayEnabled = false
+            ),
+            store.loadConfig().vrAutofocusConfig
+        )
+
+        // Persist enabled + STRONG + debugOverlayEnabled=true and verify roundtrip
+        val strongCfg = VrAutofocusConfig(
+            enabled = true,
+            strength = VrAutofocusStrength.STRONG,
+            debugOverlayEnabled = true
+        )
+        val savedStrong = store.updateConfig { it.copy(vrAutofocusConfig = strongCfg) }
+        assertEquals(strongCfg, savedStrong.vrAutofocusConfig)
+        assertEquals(strongCfg, store.loadConfig().vrAutofocusConfig)
+
+        // Switch strength to SOFT while keeping debugOverlayEnabled=true and verify roundtrip
+        val softCfg = VrAutofocusConfig(
+            enabled = true,
+            strength = VrAutofocusStrength.SOFT,
+            debugOverlayEnabled = true
+        )
+        val savedSoft = store.updateConfig { it.copy(vrAutofocusConfig = softCfg) }
+        assertEquals(softCfg, savedSoft.vrAutofocusConfig)
+        assertEquals(softCfg, store.loadConfig().vrAutofocusConfig)
+
+        // Disable autofocus and debug overlay while retaining selected strength
+        val disabledSoft = VrAutofocusConfig(
+            enabled = false,
+            strength = VrAutofocusStrength.SOFT,
+            debugOverlayEnabled = false
+        )
+        val savedDisabled = store.updateConfig { it.copy(vrAutofocusConfig = disabledSoft) }
+        assertEquals(disabledSoft, savedDisabled.vrAutofocusConfig)
+        assertEquals(disabledSoft, store.loadConfig().vrAutofocusConfig)
     }
 
     @Test

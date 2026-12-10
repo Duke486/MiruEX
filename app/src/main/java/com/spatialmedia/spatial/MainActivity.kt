@@ -4,10 +4,12 @@ import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Bundle
 import android.view.Surface
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.ui.platform.ComposeView
+import com.spatialmedia.ui.components.LocalHandTrackingActive
 import androidx.core.app.ActivityCompat
 import androidx.core.content.ContextCompat
 import coil3.SingletonImageLoader
@@ -21,12 +23,13 @@ import com.meta.spatial.core.Entity
 import com.meta.spatial.core.Pose
 import com.meta.spatial.core.Quaternion
 import com.meta.spatial.core.SpatialFeature
+import com.meta.spatial.core.SpatialSDKExperimentalAPI
 import com.meta.spatial.core.SystemBase
 import com.meta.spatial.core.Vector2
 import com.meta.spatial.core.Vector3
-import com.meta.spatial.runtime.ButtonBits
 import com.meta.spatial.runtime.HitInfo
 import com.meta.spatial.runtime.InputListener
+import com.meta.spatial.runtime.MicrogestureBits
 import com.meta.spatial.runtime.PanelSceneObject
 import com.meta.spatial.runtime.PanelShapeLayerBlendType
 import com.meta.spatial.runtime.ReferenceSpace
@@ -37,6 +40,7 @@ import com.meta.spatial.runtime.StereoMode
 import com.meta.spatial.toolkit.ActivityPanelRegistration
 import com.meta.spatial.toolkit.AppSystemActivity
 import com.meta.spatial.toolkit.AvatarAttachment
+import com.meta.spatial.toolkit.AvatarSystem
 import com.meta.spatial.toolkit.CylinderShapeOptions
 import com.meta.spatial.toolkit.DpPerMeterDisplayOptions
 import com.meta.spatial.toolkit.Equirect180ShapeOptions
@@ -45,6 +49,8 @@ import com.meta.spatial.toolkit.Hittable
 import com.meta.spatial.toolkit.MediaPanelRenderOptions
 import com.meta.spatial.toolkit.MediaPanelSettings
 import com.meta.spatial.toolkit.MeshCollision
+import com.meta.spatial.toolkit.MicrogestureListenerHandle
+import com.meta.spatial.toolkit.MicrogesturesSystem
 import com.meta.spatial.toolkit.Panel
 import com.meta.spatial.toolkit.PanelInputOptions
 import com.meta.spatial.toolkit.PanelRegistration
@@ -67,8 +73,12 @@ import com.spatialmedia.domain.StereoLayout
 import com.spatialmedia.domain.VideoFormatSpec
 import com.spatialmedia.domain.VideoProjection
 import com.spatialmedia.player.DEFAULT_VIDEO_ASPECT_RATIO
+import com.spatialmedia.player.HandMicrogestureAction
+import com.spatialmedia.player.HandMicrogestureController
+import com.spatialmedia.player.HandMicrogestureType
 import com.spatialmedia.player.PlayerUiState
 import com.spatialmedia.player.VideoAspectRatioCalculator
+import com.spatialmedia.player.VideoStereoShaderMath
 import com.spatialmedia.ui.components.NavRailPanel
 import com.spatialmedia.ui.components.PlayerHudDrawerPanel
 import com.spatialmedia.ui.components.PlayerHudPanel
@@ -82,6 +92,7 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.flow.map
@@ -90,6 +101,7 @@ import kotlinx.coroutines.withContext
 import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.sin
+import kotlin.math.sqrt
 
 /**
  * Meta Quest 3 空间主入口（Meta Spatial SDK 0.15.0）。
@@ -115,14 +127,25 @@ class MainActivity : AppSystemActivity() {
     private var subtitlesPanelSceneObject: PanelSceneObject? = null
 
     private var environment3DManager: SpatialEnvironment3DManager? = null
+    @Volatile
     private var videoAmbientTee: VideoAmbientSurfaceTee? = null
     private var videoAmbientTeeFailedForSurface: Surface? = null
 
     private var activeVideoEntity: Entity? = null
     private var activeVideoPanelSceneObject: PanelSceneObject? = null
     private var activeVideoSurface: Surface? = null
+    @Volatile
     private var activeVideoFormat: VideoFormatSpec? = null
     private var activeVideoSpecKey: String? = null
+
+    // VR180/3D 近距自动对焦实时注视坐标、物理瞳距与暂停态静态帧唤醒状态
+    @Volatile
+    private var lastGazeRoiU: Float = 0.5f
+    @Volatile
+    private var lastGazeRoiV: Float = 0.5f
+    @Volatile
+    private var lastMeasuredUserIpdMeters: Float = VideoStereoShaderMath.DEFAULT_USER_IPD_METERS
+    private var pausedTeeWakeupJob: Job? = null
     @Volatile
     private var desiredVideoAspectRatio: Float = DEFAULT_VIDEO_ASPECT_RATIO
     private var appliedVideoAspectRatio: Float = DEFAULT_VIDEO_ASPECT_RATIO
@@ -132,8 +155,11 @@ class MainActivity : AppSystemActivity() {
     private var cachedNavRailVisible: Boolean? = null
     private var cachedHudVisible: Boolean? = null
     private var cachedHudInteractive: Boolean? = null
+    private var cachedHudScale: Float = Float.NaN
     private var cachedDrawerVisible: Boolean? = null
     private var cachedSubtitlesVisible: Boolean? = null
+    private var cachedShowControllers: Boolean? = null
+    private var cachedShowHands: Boolean? = null
 
     private var lastAppliedVideoProjection: VideoProjection? = null
     private var lastAppliedVideoDistanceMeters: Float = Float.NaN
@@ -143,6 +169,7 @@ class MainActivity : AppSystemActivity() {
 
     private var lastAppliedOrbitYawDeg: Float = Float.NaN
     private var lastAppliedOrbitPitchDeg: Float = Float.NaN
+    private var lastAppliedOrbitHandMode: Boolean? = null
 
     private var lastAppliedBrowserYawDeg: Float = Float.NaN
     private var lastAppliedBrowserPitchDeg: Float = Float.NaN
@@ -167,6 +194,11 @@ class MainActivity : AppSystemActivity() {
     private var lastSampledAmbientUrl: String? = null
     private var ambientPaletteJob: Job? = null
     private var wasPlayingBeforeMenu: Boolean = false
+
+    // Quest 3 手势追踪微手势与空间输入系统句柄（随生命周期注册与释放）
+    private val handMicrogestureController = HandMicrogestureController()
+    private var microgestureListenerHandle: MicrogestureListenerHandle? = null
+    private var cinemaInputSystem: CinemaInputSystem? = null
 
     // 由 Meta SDK 原生 PanelSceneObject.addInputListener 维护的指针悬停集合（同时兼容手柄与手势追踪）
     private val hoveredBrowserPointers = java.util.concurrent.ConcurrentHashMap.newKeySet<Long>()
@@ -193,7 +225,9 @@ class MainActivity : AppSystemActivity() {
 
     override fun registerFeatures(): List<SpatialFeature> {
         return listOf(
-            VRFeature(this),
+            // 显式关闭 handMicrogestureLocomotion：SDK 0.15.0 默认开启会注册 HandMicrogestureLocomotionSystem，
+            // 导致搓手指微手势移动视角并让 ISDK 射线冻结；本应用自定义微手势播控。
+            VRFeature(this, handMicrogestureLocomotion = false),
             ComposeFeature()
         )
     }
@@ -218,6 +252,10 @@ class MainActivity : AppSystemActivity() {
                     )
                 }
             }
+        }
+        // 监听 ExoPlayer 权威跳进度首帧信号，驱动 VideoAmbientSurfaceTee 在第 0 帧即瞬时对齐近距对焦减压
+        viewModel.setOnPostSeekVideoFrameListener {
+            videoAmbientTee?.notifyPostSeekFrameIncoming()
         }
     }
 
@@ -247,6 +285,11 @@ class MainActivity : AppSystemActivity() {
                 if (playing) viewModel.togglePlayPause()
             }
             SessionState.FOCUSED -> {
+                syncAvatarVisibility(
+                    viewModel.uiState.value,
+                    viewModel.playerState.value,
+                    forceApply = true
+                )
                 if (viewModel.playerState.value.isActive) {
                     val surface = activeVideoSurface
                     if (surface != null) {
@@ -278,11 +321,11 @@ class MainActivity : AppSystemActivity() {
                 layerBlendType = PanelShapeLayerBlendType.ALPHA_BLEND
             )
         )
-        // 播控与抽屉面板仅由食指扳机点击，彻底释放 A（播放/暂停）与 X（显隐播控）给全局手柄快捷键，绝不冲突
-        val triggerOnlyInput = PanelInputOptions(
-            clickButtons = ButtonBits.ButtonTriggerL or ButtonBits.ButtonTriggerR
-        )
-        // 字幕画布纯展示不消费任何点击按钮，并配合 Hittable(NoCollision) 彻底穿透射线
+        // 播控与抽屉面板使用 SDK 默认 clickButtons（ButtonA | ButtonX | ButtonTriggerL | ButtonTriggerR）：
+        // SDK 0.15.0 HandsHSR::update 将手追食指捏合映射为 ButtonX（左）/ ButtonA（右），绝不产生 Trigger，
+        // 物理手柄悬停播控/抽屉时由 CinemaInputSystem 抑制全局 A/X 防止双触发。
+        val defaultPanelInput = PanelInputOptions()
+        // 字幕与全景视频面板纯展示不消费任何点击按钮，配合 Hittable(NoCollision) 彻底穿透射线
         val nonInteractiveInput = PanelInputOptions(clickButtons = 0)
 
         return listOf(
@@ -318,20 +361,23 @@ class MainActivity : AppSystemActivity() {
                         setContent {
                             SpatialCinemaTheme {
                                 val uiState by viewModel.uiState.collectAsState()
-                                NavRailPanel(
-                                    state = uiState,
-                                    onToggleEnvironment = viewModel::toggleEnvironmentMode,
-                                    onSelectEnvironment = viewModel::setEnvironmentMode,
-                                    onSelectHome = viewModel::selectHome,
-                                    onSelectMovies = viewModel::selectMovies,
-                                    onSelectShows = viewModel::selectShows,
-                                    onSelectLibrary = viewModel::selectLibrary,
-                                    onSwitchServer = viewModel::switchServer,
-                                    onOpenSettings = viewModel::toggleSettings,
-                                    onOpenWebDavBrowser = viewModel::openWebDavFilesFromNavRail,
-                                    onOpenWebDavShortcut = viewModel::openWebDavPinnedShortcut,
-                                    hoveredEntityIds = hoveredNavRailPointers
-                                )
+                                CompositionLocalProvider(LocalHandTrackingActive provides uiState.isHandTrackingActive) {
+                                    NavRailPanel(
+                                        state = uiState,
+                                        onToggleEnvironment = viewModel::toggleEnvironmentMode,
+                                        onSelectEnvironment = viewModel::setEnvironmentMode,
+                                        onSelectHome = viewModel::selectHome,
+                                        onSelectMovies = viewModel::selectMovies,
+                                        onSelectShows = viewModel::selectShows,
+                                        onSelectLibrary = viewModel::selectLibrary,
+                                        onSwitchServer = viewModel::switchServer,
+                                        onOpenSettings = viewModel::toggleSettings,
+                                        onOpenWebDavBrowser = viewModel::openWebDavFilesFromNavRail,
+                                        onOpenWebDavShortcut = viewModel::openWebDavPinnedShortcut,
+                                        onNavigateBack = viewModel::handleBackAction,
+                                        hoveredEntityIds = hoveredNavRailPointers
+                                    )
+                                }
                             }
                         }
                     }
@@ -355,7 +401,7 @@ class MainActivity : AppSystemActivity() {
                 }
             ),
 
-            // 3. 底部紧凑主控栏（1.14m × 0.205m 紧贴控制条，零上方死区，兼容播控胶囊与 4XVR 微进度浮囊；zIndex = 2）
+            // 3. 底部紧凑主控栏（1.14m × 0.245m @ 800 dp/m -> 912dp × 196dp，兼容手柄与手追大控件 + 4XVR 微进度浮囊；zIndex = 2）
             ComposeViewPanelRegistration(
                 R.id.panel_player_hud,
                 { _, context ->
@@ -364,23 +410,25 @@ class MainActivity : AppSystemActivity() {
                             SpatialCinemaTheme {
                                 val uiState by viewModel.uiState.collectAsState()
                                 val playerState by viewModel.playerState.collectAsState()
-                                PlayerHudPanel(
-                                    cinemaState = uiState,
-                                    playerState = playerState,
-                                    onTogglePlayPause = viewModel::togglePlayPause,
-                                    onSeekTo = viewModel::seekTo,
-                                    onSeekBy = viewModel::seekBy,
-                                    onToggleEnvironment = viewModel::toggleEnvironmentMode,
-                                    onSelectEnvironment = viewModel::setEnvironmentMode,
-                                    onSelectDrawer = viewModel::setPlayerHudDrawer,
-                                    onToggleLock = viewModel::togglePlayerHudLock,
-                                    onUserInteract = viewModel::keepPlayerHudAlive,
-                                    onPlayPreviousEpisode = viewModel::playPreviousEpisode,
-                                    onPlayNextEpisode = viewModel::playNextEpisode,
-                                    hasPreviousEpisode = viewModel.hasPreviousEpisode(),
-                                    hasNextEpisode = viewModel.hasNextEpisode(),
-                                    onExitPlayer = viewModel::closePlayer
-                                )
+                                CompositionLocalProvider(LocalHandTrackingActive provides uiState.isHandTrackingActive) {
+                                    PlayerHudPanel(
+                                        cinemaState = uiState,
+                                        playerState = playerState,
+                                        onTogglePlayPause = viewModel::togglePlayPause,
+                                        onSeekTo = viewModel::seekTo,
+                                        onSeekBy = viewModel::seekBy,
+                                        onToggleEnvironment = viewModel::toggleEnvironmentMode,
+                                        onSelectEnvironment = viewModel::setEnvironmentMode,
+                                        onSelectDrawer = viewModel::setPlayerHudDrawer,
+                                        onToggleLock = viewModel::togglePlayerHudLock,
+                                        onUserInteract = viewModel::keepPlayerHudAlive,
+                                        onPlayPreviousEpisode = viewModel::playPreviousEpisode,
+                                        onPlayNextEpisode = viewModel::playNextEpisode,
+                                        hasPreviousEpisode = viewModel.hasPreviousEpisode(),
+                                        hasNextEpisode = viewModel.hasNextEpisode(),
+                                        onExitPlayer = viewModel::closePlayer
+                                    )
+                                }
                             }
                         }
                     }
@@ -393,7 +441,7 @@ class MainActivity : AppSystemActivity() {
                         ),
                         rendering = alphaBlendRendering,
                         style = transparentStyle,
-                        input = triggerOnlyInput,
+                        input = defaultPanelInput,
                         display = DpPerMeterDisplayOptions(
                             dpPerMeter = HUD_DP_PER_METER,
                             resolutionScale = UI_RESOLUTION_SCALE
@@ -437,38 +485,44 @@ class MainActivity : AppSystemActivity() {
                                         }
                                         .distinctUntilChanged()
                                 }.collectAsState(initial = initialDrawerPlayerState)
-                                PlayerHudDrawerPanel(
-                                    cinemaState = uiState,
-                                    playerState = playerState,
-                                    onSelectAudioTrack = viewModel::selectAudioTrack,
-                                    onSelectSubtitleTrack = viewModel::selectSubtitleTrack,
-                                    onSelectFormat = viewModel::setVideoFormat,
-                                    onSelectAspectOverride = viewModel::setVideoAspectOverride,
-                                    onAdjustScale = viewModel::adjustScreenScale,
-                                    onSetScale = viewModel::setScreenScale,
-                                    onAdjustDistance = viewModel::adjustScreenDistance,
-                                    onSetDistance = viewModel::setScreenDistance,
-                                    onResetDisplay = viewModel::resetCinemaDisplaySettings,
-                                    onToggleEnvironment = viewModel::toggleEnvironmentMode,
-                                    onSelectEnvironment = viewModel::setEnvironmentMode,
-                                    onUpdateSubtitleFontSize = viewModel::updateSubtitleFontSize,
-                                    onUpdateSubtitleDistance = viewModel::updateSubtitleDistance,
-                                    onUpdateSubtitleVerticalOffset = viewModel::updateSubtitleVerticalOffset,
-                                    onUpdateSubtitleScale = viewModel::updateSubtitleScale,
-                                    onUpdateSubtitleBgAlpha = viewModel::updateSubtitleBgAlpha,
-                                    onResetSubtitleSettings = viewModel::resetSubtitleSettings,
-                                    onUpdateVideoColorConfig = viewModel::updateVideoColorConfig,
-                                    onResetVideoColorConfig = viewModel::resetVideoColorConfig,
-                                    onSelectDrawer = viewModel::setPlayerHudDrawer,
-                                    onUserInteract = viewModel::keepPlayerHudAlive,
-                                    onPlayEpisode = viewModel::playEpisode,
-                                    onPlayQueueIndex = viewModel::playQueueIndex,
-                                    onToggleAutoPlayNext = viewModel::toggleAutoPlayNext,
-                                    onShuffleRemainingQueue = viewModel::shuffleRemainingQueue,
-                                    onCancelNextEpisode = viewModel::cancelNextEpisodeAutoPlay,
-                                    onPlayNextEpisodeNow = viewModel::playNextEpisodeNow,
-                                    hoveredEntityIds = hoveredDrawerPointers
-                                )
+                                CompositionLocalProvider(LocalHandTrackingActive provides uiState.isHandTrackingActive) {
+                                    PlayerHudDrawerPanel(
+                                        cinemaState = uiState,
+                                        playerState = playerState,
+                                        onSelectAudioTrack = viewModel::selectAudioTrack,
+                                        onSelectSubtitleTrack = viewModel::selectSubtitleTrack,
+                                        onSelectFormat = viewModel::setVideoFormat,
+                                        onSelectAspectOverride = viewModel::setVideoAspectOverride,
+                                        onAdjustScale = viewModel::adjustScreenScale,
+                                        onSetScale = viewModel::setScreenScale,
+                                        onAdjustDistance = viewModel::adjustScreenDistance,
+                                        onSetDistance = viewModel::setScreenDistance,
+                                        onResetDisplay = viewModel::resetCinemaDisplaySettings,
+                                        onToggleEnvironment = viewModel::toggleEnvironmentMode,
+                                        onSelectEnvironment = viewModel::setEnvironmentMode,
+                                        onUpdateSubtitleFontSize = viewModel::updateSubtitleFontSize,
+                                        onUpdateSubtitleDistance = viewModel::updateSubtitleDistance,
+                                        onUpdateSubtitleVerticalOffset = viewModel::updateSubtitleVerticalOffset,
+                                        onUpdateSubtitleScale = viewModel::updateSubtitleScale,
+                                        onUpdateSubtitleBgAlpha = viewModel::updateSubtitleBgAlpha,
+                                        onResetSubtitleSettings = viewModel::resetSubtitleSettings,
+                                        onUpdateVideoColorConfig = viewModel::updateVideoColorConfig,
+                                        onResetVideoColorConfig = viewModel::resetVideoColorConfig,
+                                        onSetVrStereoCompareOriginal = viewModel::setVrStereoCompareOriginal,
+                                        onSetVrAutofocusEnabled = viewModel::setVrAutofocusEnabled,
+                                        onSetVrAutofocusStrength = viewModel::setVrAutofocusStrength,
+                                        onSetVrAutofocusDebugOverlayEnabled = viewModel::setVrAutofocusDebugOverlayEnabled,
+                                        onSelectDrawer = viewModel::setPlayerHudDrawer,
+                                        onUserInteract = viewModel::keepPlayerHudAlive,
+                                        onPlayEpisode = viewModel::playEpisode,
+                                        onPlayQueueIndex = viewModel::playQueueIndex,
+                                        onToggleAutoPlayNext = viewModel::toggleAutoPlayNext,
+                                        onShuffleRemainingQueue = viewModel::shuffleRemainingQueue,
+                                        onCancelNextEpisode = viewModel::cancelNextEpisodeAutoPlay,
+                                        onPlayNextEpisodeNow = viewModel::playNextEpisodeNow,
+                                        hoveredEntityIds = hoveredDrawerPointers
+                                    )
+                                }
                             }
                         }
                     }
@@ -481,7 +535,7 @@ class MainActivity : AppSystemActivity() {
                         ),
                         rendering = alphaBlendRendering,
                         style = transparentStyle,
-                        input = triggerOnlyInput,
+                        input = defaultPanelInput,
                         display = DpPerMeterDisplayOptions(
                             dpPerMeter = HUD_DP_PER_METER,
                             resolutionScale = UI_RESOLUTION_SCALE
@@ -595,7 +649,7 @@ class MainActivity : AppSystemActivity() {
                             stereoMode = desiredStereoMode,
                             zIndex = -2
                         ),
-                        input = PanelInputOptions(clickButtons = 0)
+                        input = nonInteractiveInput
                     )
                 },
                 panelSetup = { panelSceneObject, _ ->
@@ -617,7 +671,7 @@ class MainActivity : AppSystemActivity() {
                             stereoMode = desiredStereoMode,
                             zIndex = -2
                         ),
-                        input = PanelInputOptions(clickButtons = 0)
+                        input = nonInteractiveInput
                     )
                 },
                 panelSetup = { panelSceneObject, _ ->
@@ -639,6 +693,8 @@ class MainActivity : AppSystemActivity() {
         environment3DManager = SpatialEnvironment3DManager(scene)
         val initialUiState = viewModel.uiState.value
         val initialPlayerState = viewModel.playerState.value
+        // 依据当前播放态与设置同步官方虚拟手与手柄模型可见性（ToolkitFeature 已自动注册 AvatarSystem）
+        syncAvatarVisibility(initialUiState, initialPlayerState, forceApply = true)
         liveBrowserYawDeg = initialUiState.browserYawDeg
         liveBrowserPitchDeg = initialUiState.browserPitchDeg
         sync3DEnvironment(initialUiState, initialPlayerState)
@@ -665,24 +721,29 @@ class MainActivity : AppSystemActivity() {
         lastAppliedBrowserDistanceMeters = initialBrowserPlacement.clampedDistanceMeters
         lastAppliedBrowserScale = initialBrowserScale
 
+        val initialHandMode = initialUiState.isHandTrackingActive
+        val initialHudScale = if (initialHandMode) HUD_HAND_MODE_SCALE else HUD_CONTROLLER_MODE_SCALE
         playerHudEntity = Entity.create(
             Panel(R.id.panel_player_hud),
             Transform(computeHudPose()),
+            Scale(Vector3(initialHudScale, initialHudScale, 1f)),
             Hittable(MeshCollision.NoCollision),
             Visible(false)
         )
         cachedHudVisible = false
         cachedHudInteractive = false
+        cachedHudScale = initialHudScale
 
         playerDrawerEntity = Entity.create(
             Panel(R.id.panel_player_drawer),
-            Transform(computeHudDrawerPose()),
+            Transform(computeHudDrawerPose(isHandMode = initialHandMode)),
             Hittable(MeshCollision.NoCollision),
             Visible(false)
         )
         cachedDrawerVisible = false
         lastAppliedOrbitYawDeg = 0f
         lastAppliedOrbitPitchDeg = 0f
+        lastAppliedOrbitHandMode = initialHandMode
 
         subtitlesEntity = Entity.create(
             Panel(R.id.panel_subtitles),
@@ -710,123 +771,165 @@ class MainActivity : AppSystemActivity() {
         systemManager.registerSystem(
             AmbientTextureUploadSystem { environment3DManager }
         )
+        systemManager.registerSystem(VrStereoGazeSystem())
 
-        systemManager.registerSystem(
-            CinemaInputSystem(
-                isPlayerActive = { viewModel.playerState.value.isActive },
-                isHudVisible = { viewModel.uiState.value.playerHudVisible },
-                isPointerHoveringHud = { pointerId ->
-                    viewModel.uiState.value.playerHudVisible && hoveredHudPointers.contains(pointerId)
-                },
-                isPointerHoveringDrawer = { pointerId ->
-                    val ui = viewModel.uiState.value
-                    SpatialOverlayPolicy.shouldShowDrawerEntity(
+        val inputSystem = CinemaInputSystem(
+            isPlayerActive = { viewModel.playerState.value.isActive },
+            isHudVisible = { viewModel.uiState.value.playerHudVisible },
+            isPointerHoveringHud = { pointerId ->
+                viewModel.uiState.value.playerHudVisible && hoveredHudPointers.contains(pointerId)
+            },
+            isPointerHoveringDrawer = { pointerId ->
+                val ui = viewModel.uiState.value
+                SpatialOverlayPolicy.shouldShowDrawerEntity(
+                    isPlaying = viewModel.playerState.value.isActive,
+                    playerHudVisible = ui.playerHudVisible,
+                    playerHudLocked = ui.playerHudLocked,
+                    playerHudDrawer = ui.playerHudDrawer,
+                    nextEpisodeCountdownSec = ui.nextEpisodeCountdownSec
+                ) && hoveredDrawerPointers.contains(pointerId)
+            },
+            isPointerHoveringHorizontalDrawer = { pointerId ->
+                val ui = viewModel.uiState.value
+                ui.playerHudVisible &&
+                    !ui.playerHudLocked &&
+                    ui.playerHudDrawer != PlayerHudDrawer.NONE &&
+                    hoveredDrawerPointers.contains(pointerId)
+            },
+            isAnyPointerHoveringHudOrDrawer = {
+                val ui = viewModel.uiState.value
+                (ui.playerHudVisible && hoveredHudPointers.isNotEmpty()) ||
+                    (SpatialOverlayPolicy.shouldShowDrawerEntity(
                         isPlaying = viewModel.playerState.value.isActive,
                         playerHudVisible = ui.playerHudVisible,
                         playerHudLocked = ui.playerHudLocked,
                         playerHudDrawer = ui.playerHudDrawer,
                         nextEpisodeCountdownSec = ui.nextEpisodeCountdownSec
-                    ) && hoveredDrawerPointers.contains(pointerId)
-                },
-                isPointerHoveringHorizontalDrawer = { pointerId ->
-                    val ui = viewModel.uiState.value
-                    ui.playerHudVisible &&
-                        !ui.playerHudLocked &&
-                        ui.playerHudDrawer != PlayerHudDrawer.NONE &&
-                        hoveredDrawerPointers.contains(pointerId)
-                },
-                isAnyPointerHoveringHudOrDrawer = {
-                    val ui = viewModel.uiState.value
-                    (ui.playerHudVisible && hoveredHudPointers.isNotEmpty()) ||
-                        (SpatialOverlayPolicy.shouldShowDrawerEntity(
-                            isPlaying = viewModel.playerState.value.isActive,
-                            playerHudVisible = ui.playerHudVisible,
-                            playerHudLocked = ui.playerHudLocked,
-                            playerHudDrawer = ui.playerHudDrawer,
-                            nextEpisodeCountdownSec = ui.nextEpisodeCountdownSec
-                        ) && hoveredDrawerPointers.isNotEmpty())
-                },
-                getCurrentScreenOrbit = {
-                    liveScreenYawDeg to liveScreenPitchDeg
-                },
-                getCurrentBrowserOrbit = {
-                    liveBrowserYawDeg to liveBrowserPitchDeg
-                },
-                onScreenOrbitStart = {
-                    isGripDraggingScreen = true
-                    lastOrbitUiSyncMs = 0L
+                    ) && hoveredDrawerPointers.isNotEmpty())
+            },
+            getCurrentScreenOrbit = {
+                liveScreenYawDeg to liveScreenPitchDeg
+            },
+            getCurrentBrowserOrbit = {
+                liveBrowserYawDeg to liveBrowserPitchDeg
+            },
+            onScreenOrbitStart = {
+                isGripDraggingScreen = true
+                lastOrbitUiSyncMs = 0L
+                activityScope.launch {
+                    viewModel.syncScreenOrbit(liveScreenYawDeg, liveScreenPitchDeg, isDragging = true)
+                }
+            },
+            onScreenOrbitFrame = { yawDeg, pitchDeg ->
+                liveScreenYawDeg = yawDeg
+                liveScreenPitchDeg = pitchDeg
+                applyLiveCinemaOrbitTransforms()
+                val now = System.currentTimeMillis()
+                if (now - lastOrbitUiSyncMs >= ORBIT_UI_FEEDBACK_INTERVAL_MS) {
+                    lastOrbitUiSyncMs = now
                     activityScope.launch {
-                        viewModel.syncScreenOrbit(liveScreenYawDeg, liveScreenPitchDeg, isDragging = true)
+                        viewModel.syncScreenOrbit(yawDeg, pitchDeg, isDragging = true)
                     }
-                },
-                onScreenOrbitFrame = { yawDeg, pitchDeg ->
-                    liveScreenYawDeg = yawDeg
-                    liveScreenPitchDeg = pitchDeg
-                    applyLiveCinemaOrbitTransforms()
-                    val now = System.currentTimeMillis()
-                    if (now - lastOrbitUiSyncMs >= ORBIT_UI_FEEDBACK_INTERVAL_MS) {
-                        lastOrbitUiSyncMs = now
-                        activityScope.launch {
-                            viewModel.syncScreenOrbit(yawDeg, pitchDeg, isDragging = true)
+                }
+            },
+            onScreenOrbitEnd = { yawDeg, pitchDeg ->
+                isGripDraggingScreen = false
+                liveScreenYawDeg = yawDeg
+                liveScreenPitchDeg = pitchDeg
+                applyLiveCinemaOrbitTransforms()
+                activityScope.launch {
+                    viewModel.syncScreenOrbit(yawDeg, pitchDeg, isDragging = false)
+                }
+            },
+            onGripDistanceStep = { deltaMeters ->
+                activityScope.launch { viewModel.adjustScreenDistance(deltaMeters) }
+            },
+            onBrowserOrbitStart = {
+                isGripDraggingBrowser = true
+                ThumbstickScrollAxisFilter.suppressScrollForBrowserDrag = true
+            },
+            onBrowserOrbitFrame = { yawDeg, pitchDeg ->
+                liveBrowserYawDeg = yawDeg
+                liveBrowserPitchDeg = pitchDeg
+                applyLiveBrowserOrbitTransforms()
+            },
+            onBrowserOrbitEnd = { yawDeg, pitchDeg ->
+                isGripDraggingBrowser = false
+                ThumbstickScrollAxisFilter.suppressScrollForBrowserDrag = false
+                liveBrowserYawDeg = yawDeg
+                liveBrowserPitchDeg = pitchDeg
+                applyLiveBrowserOrbitTransforms()
+                activityScope.launch {
+                    viewModel.syncBrowserOrbit(yawDeg, pitchDeg)
+                }
+            },
+            onBrowserGripDistanceStep = { deltaMeters ->
+                activityScope.launch { viewModel.adjustBrowserDistance(deltaMeters) }
+            },
+            onVolumeStep = { deltaPercent ->
+                activityScope.launch { viewModel.handleControllerVolumeStep(deltaPercent) }
+            },
+            onBackPressed = { activityScope.launch { viewModel.handleBackAction() } },
+            onPlayPause = { activityScope.launch { viewModel.handleControllerPlayPause() } },
+            onToggleHud = { activityScope.launch { viewModel.togglePlayerHud() } },
+            onSeekStep = { deltaMs -> activityScope.launch { viewModel.handleControllerSeekBy(deltaMs) } },
+            getPlaybackClock = {
+                viewModel.playerState.value.positionMs to viewModel.playerState.value.durationMs
+            },
+            onMicroScrubUpdate = { scrub ->
+                activityScope.launch { viewModel.updateMicroScrubPreview(scrub) }
+            },
+            onMicroScrubCommit = { targetMs ->
+                activityScope.launch { viewModel.commitMicroScrub(targetMs) }
+            },
+            onMicroScrubCancel = {
+                activityScope.launch { viewModel.cancelMicroScrub() }
+            },
+            onHudHoverKeepAlive = { activityScope.launch { viewModel.keepPlayerHudAlive() } },
+            onHandTrackingActiveChanged = { active ->
+                activityScope.launch { viewModel.setHandTrackingActive(active) }
+            }
+        )
+        cinemaInputSystem = inputSystem
+        systemManager.registerSystem(inputSystem)
+
+        // 复用 ToolkitFeature 已自动注册的 MicrogesturesSystem（严禁重复注册）
+        runCatching {
+            microgestureListenerHandle = systemManager.tryFindSystem<MicrogesturesSystem>()
+                ?.addListener { bit, isActive ->
+                    val gesture = mapMicrogestureBit(bit) ?: return@addListener
+                    val ui = viewModel.uiState.value
+                    val player = viewModel.playerState.value
+                    val action = handMicrogestureController.onMicrogesture(
+                        gesture = gesture,
+                        isActive = isActive,
+                        nowMs = System.currentTimeMillis(),
+                        enabled = ui.handMicrogesturesEnabled,
+                        isPlaying = player.isActive,
+                        isSuppressed = !ui.isHandTrackingActive ||
+                            (cinemaInputSystem?.isHandPinchDragging() == true) ||
+                            ui.playerHudLocked
+                    )
+                    when (action) {
+                        HandMicrogestureAction.None -> Unit
+                        is HandMicrogestureAction.QuickSeek -> {
+                            activityScope.launch {
+                                viewModel.handleHandMicrogestureSeek(action.deltaMs, action.feedbackText)
+                            }
+                        }
+                        is HandMicrogestureAction.VolumeStep -> {
+                            activityScope.launch {
+                                viewModel.handleHandMicrogestureVolumeStep(action.deltaPercent)
+                            }
+                        }
+                        is HandMicrogestureAction.PlayPause -> {
+                            activityScope.launch {
+                                viewModel.handleHandMicrogesturePlayPause(action.feedbackText)
+                            }
                         }
                     }
-                },
-                onScreenOrbitEnd = { yawDeg, pitchDeg ->
-                    isGripDraggingScreen = false
-                    liveScreenYawDeg = yawDeg
-                    liveScreenPitchDeg = pitchDeg
-                    applyLiveCinemaOrbitTransforms()
-                    activityScope.launch {
-                        viewModel.syncScreenOrbit(yawDeg, pitchDeg, isDragging = false)
-                    }
-                },
-                onGripDistanceStep = { deltaMeters ->
-                    activityScope.launch { viewModel.adjustScreenDistance(deltaMeters) }
-                },
-                onBrowserOrbitStart = {
-                    isGripDraggingBrowser = true
-                    ThumbstickScrollAxisFilter.suppressScrollForBrowserDrag = true
-                },
-                onBrowserOrbitFrame = { yawDeg, pitchDeg ->
-                    liveBrowserYawDeg = yawDeg
-                    liveBrowserPitchDeg = pitchDeg
-                    applyLiveBrowserOrbitTransforms()
-                },
-                onBrowserOrbitEnd = { yawDeg, pitchDeg ->
-                    isGripDraggingBrowser = false
-                    ThumbstickScrollAxisFilter.suppressScrollForBrowserDrag = false
-                    liveBrowserYawDeg = yawDeg
-                    liveBrowserPitchDeg = pitchDeg
-                    applyLiveBrowserOrbitTransforms()
-                    activityScope.launch {
-                        viewModel.syncBrowserOrbit(yawDeg, pitchDeg)
-                    }
-                },
-                onBrowserGripDistanceStep = { deltaMeters ->
-                    activityScope.launch { viewModel.adjustBrowserDistance(deltaMeters) }
-                },
-                onVolumeStep = { deltaPercent ->
-                    activityScope.launch { viewModel.handleControllerVolumeStep(deltaPercent) }
-                },
-                onBackPressed = { activityScope.launch { viewModel.handleBackAction() } },
-                onPlayPause = { activityScope.launch { viewModel.handleControllerPlayPause() } },
-                onToggleHud = { activityScope.launch { viewModel.togglePlayerHud() } },
-                onSeekStep = { deltaMs -> activityScope.launch { viewModel.handleControllerSeekBy(deltaMs) } },
-                getPlaybackClock = {
-                    viewModel.playerState.value.positionMs to viewModel.playerState.value.durationMs
-                },
-                onMicroScrubUpdate = { scrub ->
-                    activityScope.launch { viewModel.updateMicroScrubPreview(scrub) }
-                },
-                onMicroScrubCommit = { targetMs ->
-                    activityScope.launch { viewModel.commitMicroScrub(targetMs) }
-                },
-                onMicroScrubCancel = {
-                    activityScope.launch { viewModel.cancelMicroScrub() }
-                },
-                onHudHoverKeepAlive = { activityScope.launch { viewModel.keepPlayerHudAlive() } }
-            )
-        )
+                }
+        }
 
         observeSpatialState()
     }
@@ -894,6 +997,15 @@ class MainActivity : AppSystemActivity() {
                 Hittable(if (hudBarInteractive) MeshCollision.LineTest else MeshCollision.NoCollision)
             )
         }
+        val targetHudScale = if (cinemaState.isHandTrackingActive) {
+            HUD_HAND_MODE_SCALE
+        } else {
+            HUD_CONTROLLER_MODE_SCALE
+        }
+        if (cachedHudScale != targetHudScale) {
+            cachedHudScale = targetHudScale
+            playerHudEntity?.setComponent(Scale(Vector3(targetHudScale, targetHudScale, 1f)))
+        }
         if (cachedDrawerVisible != showDrawerEntity) {
             cachedDrawerVisible = showDrawerEntity
             playerDrawerEntity?.setComponent(Visible(showDrawerEntity))
@@ -902,10 +1014,15 @@ class MainActivity : AppSystemActivity() {
             )
         }
 
-        val showSubtitles = isPlaying &&
-            (playerState.hasActiveLibassTrack ||
+        val showAfDebugOverlay = playerState.activeFormat.stereoLayout != StereoLayout.MONO &&
+            cinemaState.vrAutofocusConfig.debugOverlayEnabled
+        val showSubtitles = isPlaying && (
+            showAfDebugOverlay ||
+                playerState.hasActiveLibassTrack ||
                 playerState.subtitleCues.isNotEmpty() ||
-                playerState.currentSubtitleText.isNotBlank())
+                playerState.currentSubtitleText.isNotBlank()
+            )
+        val subtitlesBecameVisible = cachedSubtitlesVisible != showSubtitles && showSubtitles
         if (cachedSubtitlesVisible != showSubtitles) {
             cachedSubtitlesVisible = showSubtitles
             subtitlesEntity?.setComponent(Visible(showSubtitles))
@@ -944,7 +1061,7 @@ class MainActivity : AppSystemActivity() {
                     }
                 }
             }
-            updateOrbitingOverlays(cinemaState)
+            updateOrbitingOverlays(cinemaState, forceSubtitlesUpdate = subtitlesBecameVisible)
         } else {
             isGripDraggingScreen = false
             teardownActiveVideoEntity()
@@ -955,10 +1072,37 @@ class MainActivity : AppSystemActivity() {
             updateBrowserTransforms(cinemaState)
             updateSubtitlesTransform(cinemaState)
         }
-        // 先同步 3D 氛围环境状态（保证 ambientVisible 就绪），再协调 GPU HDR/氛围分流器与视频 Surface 路由
+        // 先同步 3D 氛围环境状态（保证 ambientVisible 就绪），再协调 GPU HDR/氛围/近距对焦分流器与视频 Surface 路由
+        syncAvatarVisibility(cinemaState, playerState)
         sync3DEnvironment(cinemaState, playerState)
         if (isPlaying && activeVideoSurface?.isValid == true) {
             syncVideoSurfaceRouting(cinemaState, playerState, mediaSpecChanged = mediaSpecChanged)
+        }
+    }
+
+    private fun syncAvatarVisibility(
+        cinemaState: CinemaUiState,
+        playerState: PlayerUiState,
+        forceApply: Boolean = false
+    ) {
+        val desired = SpatialOverlayPolicy.resolveAvatarVisibility(
+            isPlaying = playerState.isActive,
+            hideControllersDuringPlayback = cinemaState.hideControllersDuringPlayback,
+            isHandTrackingActive = cinemaState.isHandTrackingActive
+        )
+        if (!forceApply &&
+            cachedShowControllers == desired.showControllers &&
+            cachedShowHands == desired.showHands
+        ) {
+            return
+        }
+        cachedShowControllers = desired.showControllers
+        cachedShowHands = desired.showHands
+        runCatching {
+            systemManager.tryFindSystem<AvatarSystem>()?.apply {
+                setShowControllers(desired.showControllers)
+                setShowHands(desired.showHands)
+            }
         }
     }
 
@@ -1312,6 +1456,7 @@ class MainActivity : AppSystemActivity() {
     }
 
     private fun teardownActiveVideoEntity() {
+        resetVrStereoSpatialState()
         releaseVideoAmbientTee(detachFromPlayer = true)
         videoAmbientTeeFailedForSurface = null
         val oldSurface = activeVideoSurface
@@ -1347,10 +1492,10 @@ class MainActivity : AppSystemActivity() {
 
     /**
      * 安全协调 ExoPlayer 与 OpenXR `MediaPanel` `Surface` 的生产者切换：
-     * - 在 `VR_AMBIENT` 2D/曲面氛围模式、真 HDR 片源（自动/强制 HDR10/HLG）或用户自定义色彩调节时启用
-     *   `VideoAmbientSurfaceTee`（实时 GLES 3.0 HDR→SDR 色调映射 + 调色 + 4Hz 异步 PBO 边缘采色）；
-     * - 纯 SDR 默认参数且非氛围模式下彻底释放 Tee，让 MediaCodec 零开销直出原始 OpenXR `Surface`；
-     * - 在 Tee 已存活状态下切换氛围开关或拖动 HDR/色彩滑块仅原子刷新着色器 uniform，0 闪断、0 重建 EGL。
+     * - 在 `VR_AMBIENT` 2D/曲面氛围模式、真 HDR 片源（自动/强制 HDR10/HLG）、用户自定义色彩调节，
+     *   或 3D/VR180 近距自动对焦开启时启用 `VideoAmbientSurfaceTee`；
+     * - 纯 SDR 默认参数且非氛围、未开启近距自动对焦时彻底释放 Tee，让 MediaCodec 零开销直出原始 OpenXR `Surface`；
+     * - 在 Tee 已存活状态下切换氛围开关或拖动 HDR/色彩/对焦参数仅原子刷新着色器 uniform，0 闪断、0 重建 EGL。
      */
     private fun syncVideoSurfaceRouting(
         cinemaState: CinemaUiState,
@@ -1359,14 +1504,22 @@ class MainActivity : AppSystemActivity() {
     ) {
         val rawSurface = activeVideoSurface?.takeIf { it.isValid } ?: return
         val format = activeVideoFormat ?: playerState.activeFormat
+        if (mediaSpecChanged) {
+            pausedTeeWakeupJob?.cancel()
+            pausedTeeWakeupJob = null
+        }
+
         val is2DProjection = isReshapable2DProjection(format.projection)
         val isAmbient2D = cinemaState.environmentMode == EnvironmentMode.VR_AMBIENT && is2DProjection
+        val isStereoProcessingActive = format.stereoLayout != StereoLayout.MONO &&
+            cinemaState.vrAutofocusConfig.enabled
         val shouldUseTee = playerState.isActive &&
             VideoColorPipelinePolicy.needsGpuVideoTee(
                 isAmbient2DActive = isAmbient2D,
                 detected = playerState.videoColorInfo,
                 userConfig = cinemaState.videoColorConfig,
-                is2DProjection = is2DProjection
+                is2DProjection = is2DProjection,
+                isStereoProcessingActive = isStereoProcessingActive
             ) &&
             videoAmbientTeeFailedForSurface !== rawSurface
 
@@ -1384,6 +1537,11 @@ class MainActivity : AppSystemActivity() {
                     detectedColor = playerState.videoColorInfo,
                     userConfig = cinemaState.videoColorConfig
                 )
+                existingTee.updateStereoRenderState(
+                    compareOriginal = cinemaState.vrStereoCompareOriginal,
+                    projection = format.projection
+                )
+                existingTee.updateAutofocusConfig(cinemaState.vrAutofocusConfig)
                 if (!isAmbient2D) {
                     environment3DManager?.clearLiveVideoFeed()
                 }
@@ -1414,7 +1572,18 @@ class MainActivity : AppSystemActivity() {
                             releaseVideoAmbientTee(detachFromPlayer = true)
                             if (viewModel.playerState.value.isActive && rawSurface.isValid) {
                                 viewModel.attachVideoSurface(rawSurface)
+                                val latestPlayer = viewModel.playerState.value
+                                if (!latestPlayer.isPlaying) {
+                                    viewModel.seekTo(latestPlayer.positionMs)
+                                }
                             }
+                        }
+                    }
+                },
+                onStereoRuntimeSnapshot = { snapshot ->
+                    activityScope.launch {
+                        if (viewModel.playerState.value.isActive) {
+                            viewModel.reportVrStereoRuntimeSnapshot(snapshot)
                         }
                     }
                 }
@@ -1422,23 +1591,68 @@ class MainActivity : AppSystemActivity() {
             val teeInput = createdTee?.inputSurface
             if (createdTee != null && teeInput != null && teeInput.isValid) {
                 videoAmbientTee = createdTee
+                createdTee.updateHeadGazeAndIpd(
+                    gazeEyeU = lastGazeRoiU,
+                    gazeEyeV = lastGazeRoiV,
+                    userIpdMeters = lastMeasuredUserIpdMeters
+                )
+                createdTee.updateStereoRenderState(
+                    compareOriginal = cinemaState.vrStereoCompareOriginal,
+                    projection = format.projection
+                )
+                createdTee.updateAutofocusConfig(cinemaState.vrAutofocusConfig)
                 viewModel.attachVideoSurface(teeInput)
+                // 暂停态首次挂 Tee 时 MediaCodec.setOutputSurface 不会主动重绘旧帧，160ms 未锁存则轻寻当前位点唤醒静态帧
+                if (!playerState.isPlaying) {
+                    schedulePausedTeeWakeup(createdTee)
+                }
             } else {
                 createdTee?.releaseBlocking()
                 videoAmbientTeeFailedForSurface = rawSurface
                 viewModel.attachVideoSurface(rawSurface)
             }
         } else {
-            if (videoAmbientTee != null) {
+            val hadTee = videoAmbientTee != null
+            if (hadTee) {
                 releaseVideoAmbientTee(detachFromPlayer = true)
             }
             if (playerState.isActive) {
                 viewModel.attachVideoSurface(rawSurface)
+                // 暂停态从 GPU Tee 退回原始 OpenXR Surface 时，MediaCodec.setOutputSurface 不会主动重绘，
+                // 立即轻寻当前位点刷新原画，防止关闭自动对焦后仍残留旧减压帧
+                if (hadTee && !playerState.isPlaying) {
+                    viewModel.seekTo(playerState.positionMs)
+                }
             }
         }
     }
 
+    private fun schedulePausedTeeWakeup(createdTee: VideoAmbientSurfaceTee) {
+        pausedTeeWakeupJob?.cancel()
+        pausedTeeWakeupJob = activityScope.launch {
+            delay(PAUSED_TEE_WAKEUP_DELAY_MS)
+            val latestPlayer = viewModel.playerState.value
+            if (videoAmbientTee === createdTee &&
+                !createdTee.hasLatchedVideoFrame() &&
+                latestPlayer.isActive &&
+                !latestPlayer.isPlaying
+            ) {
+                viewModel.seekTo(latestPlayer.positionMs)
+            }
+        }
+    }
+
+    private fun resetVrStereoSpatialState() {
+        pausedTeeWakeupJob?.cancel()
+        pausedTeeWakeupJob = null
+        lastGazeRoiU = 0.5f
+        lastGazeRoiV = 0.5f
+        lastMeasuredUserIpdMeters = VideoStereoShaderMath.DEFAULT_USER_IPD_METERS
+    }
+
     private fun releaseVideoAmbientTee(detachFromPlayer: Boolean) {
+        pausedTeeWakeupJob?.cancel()
+        pausedTeeWakeupJob = null
         val tee = videoAmbientTee ?: return
         videoAmbientTee = null
         if (detachFromPlayer) {
@@ -1541,16 +1755,27 @@ class MainActivity : AppSystemActivity() {
         environment3DManager?.updateScreenFrame(computeAmbientScreenFrame(cinemaState, playerState))
     }
 
-    private fun updateOrbitingOverlays(cinemaState: CinemaUiState = viewModel.uiState.value) {
+    private fun updateOrbitingOverlays(
+        cinemaState: CinemaUiState = viewModel.uiState.value,
+        forceSubtitlesUpdate: Boolean = false
+    ) {
         val yaw = liveScreenYawDeg
         val pitch = liveScreenPitchDeg
-        if (yaw != lastAppliedOrbitYawDeg || pitch != lastAppliedOrbitPitchDeg) {
+        val handMode = cinemaState.isHandTrackingActive
+        val orbitChanged = yaw != lastAppliedOrbitYawDeg || pitch != lastAppliedOrbitPitchDeg
+        val handModeChanged = handMode != lastAppliedOrbitHandMode
+        if (orbitChanged || handModeChanged) {
             lastAppliedOrbitYawDeg = yaw
             lastAppliedOrbitPitchDeg = pitch
-            playerHudEntity?.setComponent(Transform(computeHudPose(yaw, pitch)))
-            playerDrawerEntity?.setComponent(Transform(computeHudDrawerPose(yaw, pitch)))
+            lastAppliedOrbitHandMode = handMode
+            if (orbitChanged) {
+                playerHudEntity?.setComponent(Transform(computeHudPose(yaw, pitch)))
+            }
+            playerDrawerEntity?.setComponent(
+                Transform(computeHudDrawerPose(yaw, pitch, isHandMode = handMode))
+            )
         }
-        updateSubtitlesTransform(cinemaState)
+        updateSubtitlesTransform(cinemaState, forceUpdate = forceSubtitlesUpdate)
     }
 
     private fun buildSubtitlesPanelSettings(
@@ -1695,9 +1920,15 @@ class MainActivity : AppSystemActivity() {
 
     private fun computeHudDrawerPose(
         yawDeg: Float = 0f,
-        pitchDeg: Float = 0f
+        pitchDeg: Float = 0f,
+        isHandMode: Boolean = false
     ): Pose {
-        val drawerPitchDeg = (pitchDeg + HUD_DRAWER_RELATIVE_PITCH_DEG).coerceIn(-68f, 74f)
+        val baseRelativePitch = if (isHandMode) {
+            HUD_DRAWER_RELATIVE_PITCH_DEG + HUD_DRAWER_HAND_MODE_PITCH_OFFSET_DEG
+        } else {
+            HUD_DRAWER_RELATIVE_PITCH_DEG
+        }
+        val drawerPitchDeg = (pitchDeg + baseRelativePitch).coerceIn(-68f, 74f)
         val radialDir = sphericalDirection(yawDeg, drawerPitchDeg)
         val pos = Vector3(
             radialDir.x * HUD_DISTANCE_M,
@@ -1866,6 +2097,20 @@ class MainActivity : AppSystemActivity() {
         }
     }
 
+    private fun mapMicrogestureBit(bit: Int): HandMicrogestureType? = when (bit) {
+        MicrogestureBits.LeftMicrogestureSwipeLeft,
+        MicrogestureBits.RightMicrogestureSwipeLeft -> HandMicrogestureType.SWIPE_LEFT
+        MicrogestureBits.LeftMicrogestureSwipeRight,
+        MicrogestureBits.RightMicrogestureSwipeRight -> HandMicrogestureType.SWIPE_RIGHT
+        MicrogestureBits.LeftMicrogestureSwipeForward,
+        MicrogestureBits.RightMicrogestureSwipeForward -> HandMicrogestureType.SWIPE_FORWARD
+        MicrogestureBits.LeftMicrogestureSwipeBack,
+        MicrogestureBits.RightMicrogestureSwipeBack -> HandMicrogestureType.SWIPE_BACK
+        MicrogestureBits.LeftMicrogestureTapThumb,
+        MicrogestureBits.RightMicrogestureTapThumb -> HandMicrogestureType.TAP_THUMB
+        else -> null
+    }
+
     private fun StereoLayout.toSpatialStereoMode(): StereoMode {
         return when (this) {
             StereoLayout.MONO -> StereoMode.None
@@ -1874,13 +2119,29 @@ class MainActivity : AppSystemActivity() {
         }
     }
 
+    override fun onStop() {
+        viewModel.flushHomeSnapshot(blocking = false)
+        super.onStop()
+    }
+
     override fun onDestroy() {
+        viewModel.flushHomeSnapshot(blocking = false)
         isGripDraggingBrowser = false
         isGripDraggingScreen = false
+        cachedShowControllers = null
+        cachedShowHands = null
         ThumbstickScrollAxisFilter.suppressScrollForBrowserDrag = false
+        microgestureListenerHandle?.let { handle ->
+            runCatching { systemManager.tryFindSystem<MicrogesturesSystem>()?.removeListener(handle) }
+        }
+        microgestureListenerHandle = null
+        handMicrogestureController.reset()
+        cinemaInputSystem = null
         viewModel.registerRecordAudioPermissionRequester(null)
+        viewModel.setOnPostSeekVideoFrameListener(null)
         ambientPaletteJob?.cancel()
         ambientPaletteJob = null
+        resetVrStereoSpatialState()
         activityScope.cancel()
         teardownActiveVideoEntity()
         environment3DManager?.destroy()
@@ -1900,8 +2161,109 @@ class MainActivity : AppSystemActivity() {
         }
     }
 
+    /**
+     * 轻量 ~15Hz VR180/3D 近距自动对焦注视点与物理瞳距（IPD）同步系统（热路径零堆分配）：
+     * - 仅在播放 3D/VR 立体视频、开启近距自动对焦且 `VideoAmbientSurfaceTee` 存活时工作，其余状态直接返回；
+     * - 在 Spatial 帧循环安全读取 `scene.getViewerPose()` 与 `scene.getEyeOffsets()`（采用 try/catch 避免 Result<Float> 装箱）；
+     * - 按 `126° × 72°` 非对称 ROI 区间（水平 `[0.35, 0.65]`、垂直 `[0.20, 0.80]`）将 `(roiU, roiV)` 与 `ipdMeters` 无锁写入 Tee。
+     */
+    @OptIn(SpatialSDKExperimentalAPI::class)
+    private inner class VrStereoGazeSystem : SystemBase() {
+        private var lastTickNs: Long = 0L
+        private val uvScratch = FloatArray(2)
+
+        override fun execute() {
+            val tee = videoAmbientTee ?: return
+            if (!viewModel.playerState.value.isActive) return
+            if (!viewModel.uiState.value.vrAutofocusConfig.enabled) return
+            val format = activeVideoFormat ?: return
+            if (format.stereoLayout == StereoLayout.MONO) return
+
+            val nowNs = System.nanoTime()
+            if (lastTickNs != 0L && (nowNs - lastTickNs) < GAZE_SYNC_INTERVAL_NS) return
+            lastTickNs = nowNs
+
+            val ipdMeters = try {
+                val offsets = scene.getEyeOffsets()
+                val dx = offsets.second.x - offsets.first.x
+                val dy = offsets.second.y - offsets.first.y
+                val dz = offsets.second.z - offsets.first.z
+                val distSq = dx * dx + dy * dy + dz * dz
+                if (distSq.isFinite() && distSq > 0.0001f) {
+                    VideoStereoShaderMath.sanitizeIpdMeters(sqrt(distSq))
+                } else {
+                    VideoStereoShaderMath.DEFAULT_USER_IPD_METERS
+                }
+            } catch (_: Throwable) {
+                VideoStereoShaderMath.DEFAULT_USER_IPD_METERS
+            }
+
+            var roiU = 0.5f
+            var roiV = 0.5f
+
+            if (format.projection == VideoProjection.VR180 || format.projection == VideoProjection.VR360) {
+                val headFwd = try {
+                    scene.getViewerPose().forward()
+                } catch (_: Throwable) {
+                    null
+                }
+                if (headFwd != null) {
+                    val yawDeg = liveScreenYawDeg
+                    val pitchDeg = liveScreenPitchDeg
+                    if (format.projection == VideoProjection.VR180) {
+                        VideoStereoShaderMath.computeVr180GazeEyeUvInto(
+                            headFwdX = headFwd.x,
+                            headFwdY = headFwd.y,
+                            headFwdZ = headFwd.z,
+                            screenYawDeg = yawDeg,
+                            screenPitchDeg = pitchDeg,
+                            outUv = uvScratch,
+                            clampMinU = VideoStereoShaderMath.ROI_CENTER_CLAMP_U_MIN,
+                            clampMaxU = VideoStereoShaderMath.ROI_CENTER_CLAMP_U_MAX,
+                            clampMinV = VideoStereoShaderMath.ROI_CENTER_CLAMP_V_MIN,
+                            clampMaxV = VideoStereoShaderMath.ROI_CENTER_CLAMP_V_MAX
+                        )
+                        roiU = uvScratch[0]
+                        roiV = uvScratch[1]
+                    } else {
+                        // VR360 水平跨度 360°（VR180 的 2 倍）、垂直 180°，先不截断再按 0.5 映射到 [0, 1]
+                        VideoStereoShaderMath.computeVr180GazeEyeUvInto(
+                            headFwdX = headFwd.x,
+                            headFwdY = headFwd.y,
+                            headFwdZ = headFwd.z,
+                            screenYawDeg = yawDeg,
+                            screenPitchDeg = pitchDeg,
+                            outUv = uvScratch,
+                            clampMin = -1f,
+                            clampMax = 2f
+                        )
+                        roiU = (0.5f + (uvScratch[0] - 0.5f) * 0.5f).coerceIn(
+                            VideoStereoShaderMath.ROI_CENTER_CLAMP_U_MIN,
+                            VideoStereoShaderMath.ROI_CENTER_CLAMP_U_MAX
+                        )
+                        roiV = uvScratch[1].coerceIn(
+                            VideoStereoShaderMath.ROI_CENTER_CLAMP_V_MIN,
+                            VideoStereoShaderMath.ROI_CENTER_CLAMP_V_MAX
+                        )
+                    }
+                }
+            }
+
+            lastGazeRoiU = roiU
+            lastGazeRoiV = roiV
+            lastMeasuredUserIpdMeters = ipdMeters
+            tee.updateHeadGazeAndIpd(
+                gazeEyeU = roiU,
+                gazeEyeV = roiV,
+                userIpdMeters = ipdMeters
+            )
+        }
+    }
+
     companion object {
         private const val REQUEST_CODE_RECORD_AUDIO = 7101
+        private const val GAZE_SYNC_INTERVAL_NS = 66_000_000L
+        private const val PAUSED_TEE_WAKEUP_DELAY_MS = 160L
         private val WORLD_FORWARD = Vector3(0f, 0f, 1f)
         private const val AMBIENT_SAMPLE_SIZE_PX = 32
 
@@ -1928,18 +2290,21 @@ class MainActivity : AppSystemActivity() {
         private const val NAV_RAIL_HEIGHT_M = 1.50f
         private const val NAV_RAIL_GAP_M = 0.06f
 
-        // 底部紧凑播控栏（1.14m × 0.205m @ 800 dp/m -> 912dp × 164dp，零上方死区，兼容播控胶囊与 4XVR 微进度浮囊）
-        // 俯角回调至 -22.5°（上沿约 -18.25°，精准避开 16:9 银幕底沿 -17.1° 与字幕，同时操作视线更自然舒适）
-        private const val HUD_WIDTH_M = 1.14f
-        private const val HUD_HEIGHT_M = 0.205f
+        // 底部紧凑播控栏（1.22m × 0.275m @ 800 dp/m -> 976dp × 220dp，充裕容纳手追大号返回胶囊、上下集胶囊与悬停放大余量；
+        // 手柄模式缩放 1.0x（顶沿 -16.81°），手追模式放大 1.14x（顶沿 -16.02°），均与上方抽屉保留清晰安全间距）
+        private const val HUD_WIDTH_M = 1.22f
+        private const val HUD_HEIGHT_M = 0.275f
         private const val HUD_DISTANCE_M = 1.38f
         private const val HUD_RELATIVE_PITCH_DEG = -22.5f
+        private const val HUD_CONTROLLER_MODE_SCALE = 1.0f
+        private const val HUD_HAND_MODE_SCALE = 1.14f
 
-        // 独立播控悬浮面板（1.14m × 0.54m @ 800 dp/m -> 912dp × 432dp，0.92MP 轻量纹理；仅打开面板或连播倒计时时显现并启用碰撞）
-        // 俯角设为 -6.0°（半张角 11.07° -> 底沿 -17.07°，与 -18.25° 播控顶沿保持 1.18° / ~2.8cm 黄金悬空缝隙，顶沿 +5.07° 居中平视最放松）
-        private const val HUD_DRAWER_WIDTH_M = 1.14f
+        // 独立播控悬浮面板（1.22m × 0.54m @ 800 dp/m -> 976dp × 432dp，与播控栏齐宽；仅打开面板或连播倒计时时显现并启用碰撞）
+        // 手柄模式俯角 -4.8°（底沿 -15.87°，距 HUD 顶沿 0.94° / ~2.3cm），手追模式上移至 -3.2°（底沿 -14.27°，距放大后 HUD 顶沿 1.75° / ~4.2cm）
+        private const val HUD_DRAWER_WIDTH_M = 1.22f
         private const val HUD_DRAWER_HEIGHT_M = 0.54f
-        private const val HUD_DRAWER_RELATIVE_PITCH_DEG = -6.0f
+        private const val HUD_DRAWER_RELATIVE_PITCH_DEG = -4.8f
+        private const val HUD_DRAWER_HAND_MODE_PITCH_OFFSET_DEG = 1.6f
 
         // 全画幅非碰撞 ASS/SRT 空间字幕画布（1.64m × 0.88m @ 800 dp/m -> 1312dp × 704dp，支持顶部/中部/底部与 \pos）
         private const val SUBTITLES_WIDTH_M = 1.64f
@@ -1991,7 +2356,35 @@ internal data class BrowserSpatialPlacement(
     val upZ: Float
 )
 
+internal data class AvatarVisibilityDecision(
+    val showControllers: Boolean,
+    val showHands: Boolean
+)
+
 internal object SpatialOverlayPolicy {
+
+    /**
+     * 依据播放态、「播放时不显示手柄」设置与手追激活态决定 `AvatarSystem` 的手柄与虚拟手模型可见性：
+     * - 非播放态或关闭该开关时：手柄与虚拟手均保持可见；
+     * - 播放态且开启该开关、处于手柄模式（`!isHandTrackingActive`）时：
+     *   同时关闭 `showControllers` 与 `showHands`（Meta Spatial SDK 0.15.0 仅关闭手柄时会回退渲染空手虚拟手模型），
+     *   而 `IsdkDefaultCursorSystem` 的激光射线完全独立绘制，交互与射线 100% 保留；
+     * - 播放态且开启该开关、切入手势追踪（`isHandTrackingActive == true`）时：
+     *   保持隐藏手柄（防止重新拿起手柄时闪烁），同时恢复虚拟手模型以确保手追操作可见。
+     */
+    fun resolveAvatarVisibility(
+        isPlaying: Boolean,
+        hideControllersDuringPlayback: Boolean,
+        isHandTrackingActive: Boolean
+    ): AvatarVisibilityDecision {
+        if (!isPlaying || !hideControllersDuringPlayback) {
+            return AvatarVisibilityDecision(showControllers = true, showHands = true)
+        }
+        return AvatarVisibilityDecision(
+            showControllers = false,
+            showHands = isHandTrackingActive
+        )
+    }
 
     private const val MIN_EFFECTIVE_SUBTITLE_PITCH_DEG = -68f
     private const val MAX_EFFECTIVE_SUBTITLE_PITCH_DEG = 75f

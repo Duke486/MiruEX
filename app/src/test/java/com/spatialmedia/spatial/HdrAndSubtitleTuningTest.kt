@@ -457,4 +457,145 @@ class HdrAndSubtitleTuningTest {
         )
         assertEquals(VideoColorRenderParams.OUTPUT_NATIVE_HLG, hlgStuckParams.outputMode)
     }
+
+    @Test
+    fun `resolveAvatarVisibility hides controllers and hands only during controller playback when enabled`() {
+        // Browsing mode always shows controllers & hands regardless of toggle or hand tracking
+        assertEquals(
+            AvatarVisibilityDecision(showControllers = true, showHands = true),
+            SpatialOverlayPolicy.resolveAvatarVisibility(
+                isPlaying = false,
+                hideControllersDuringPlayback = false,
+                isHandTrackingActive = false
+            )
+        )
+        assertEquals(
+            AvatarVisibilityDecision(showControllers = true, showHands = true),
+            SpatialOverlayPolicy.resolveAvatarVisibility(
+                isPlaying = false,
+                hideControllersDuringPlayback = true,
+                isHandTrackingActive = false
+            )
+        )
+        assertEquals(
+            AvatarVisibilityDecision(showControllers = true, showHands = true),
+            SpatialOverlayPolicy.resolveAvatarVisibility(
+                isPlaying = false,
+                hideControllersDuringPlayback = true,
+                isHandTrackingActive = true
+            )
+        )
+
+        // Playing with toggle disabled keeps controllers & hands visible
+        assertEquals(
+            AvatarVisibilityDecision(showControllers = true, showHands = true),
+            SpatialOverlayPolicy.resolveAvatarVisibility(
+                isPlaying = true,
+                hideControllersDuringPlayback = false,
+                isHandTrackingActive = false
+            )
+        )
+
+        // Playing with toggle enabled in controller mode hides BOTH controllers and hands (rays stay visible in ISDK)
+        assertEquals(
+            AvatarVisibilityDecision(showControllers = false, showHands = false),
+            SpatialOverlayPolicy.resolveAvatarVisibility(
+                isPlaying = true,
+                hideControllersDuringPlayback = true,
+                isHandTrackingActive = false
+            )
+        )
+
+        // Playing with toggle enabled after switching to hand tracking keeps hands visible while controllers stay hidden
+        assertEquals(
+            AvatarVisibilityDecision(showControllers = false, showHands = true),
+            SpatialOverlayPolicy.resolveAvatarVisibility(
+                isPlaying = true,
+                hideControllersDuringPlayback = true,
+                isHandTrackingActive = true
+            )
+        )
+    }
+
+    @Test
+    fun `needsGpuVideoTee stays zero-copy by default for VR180 and activates when stereo processing is active`() {
+        val sdr = VideoColorDetector.detect(null, MimeTypes.VIDEO_H265, null)
+        val hdr10 = VideoColorDetector.detect(
+            ColorInfo.Builder()
+                .setColorSpace(C.COLOR_SPACE_BT2020)
+                .setColorRange(C.COLOR_RANGE_LIMITED)
+                .setColorTransfer(C.COLOR_TRANSFER_ST2084)
+                .setLumaBitdepth(10)
+                .setChromaBitdepth(10)
+                .build(),
+            MimeTypes.VIDEO_H265,
+            "hvc1.2.4.L153.B0"
+        )
+
+        // Default SDR VR180 with stereo calibration/guide/autofocus OFF stays 0-copy direct passthrough
+        assertFalse(
+            VideoColorPipelinePolicy.needsGpuVideoTee(
+                isAmbient2DActive = false,
+                detected = sdr,
+                userConfig = VideoColorConfig(),
+                is2DProjection = false,
+                isStereoProcessingActive = false
+            )
+        )
+        // Turning on any stereo calibration/guide/autofocus/tab prewarm activates GPU Tee
+        assertTrue(
+            VideoColorPipelinePolicy.needsGpuVideoTee(
+                isAmbient2DActive = false,
+                detected = sdr,
+                userConfig = VideoColorConfig(),
+                is2DProjection = false,
+                isStereoProcessingActive = true
+            )
+        )
+
+        // Default HDR10 VR180 stays 0-copy native HDR until stereo processing is active;
+        // once active, Tee engages while preserving 10-bit PQ native EGL negotiation
+        assertFalse(
+            VideoColorPipelinePolicy.needsGpuVideoTee(
+                isAmbient2DActive = false,
+                detected = hdr10,
+                userConfig = VideoColorConfig(),
+                is2DProjection = false,
+                isStereoProcessingActive = false
+            )
+        )
+        assertTrue(
+            VideoColorPipelinePolicy.needsGpuVideoTee(
+                isAmbient2DActive = false,
+                detected = hdr10,
+                userConfig = VideoColorConfig(),
+                is2DProjection = false,
+                isStereoProcessingActive = true
+            )
+        )
+        assertEquals(
+            VideoColorRenderParams.OUTPUT_NATIVE_PQ,
+            VideoColorPipelinePolicy.desiredEglOutputMode(hdr10, VideoColorConfig())
+        )
+
+        // 2D/Curved 3D SBS/TB also engages GPU Tee only when stereo processing is active
+        assertFalse(
+            VideoColorPipelinePolicy.needsGpuVideoTee(
+                isAmbient2DActive = false,
+                detected = sdr,
+                userConfig = VideoColorConfig(),
+                is2DProjection = true,
+                isStereoProcessingActive = false
+            )
+        )
+        assertTrue(
+            VideoColorPipelinePolicy.needsGpuVideoTee(
+                isAmbient2DActive = false,
+                detected = sdr,
+                userConfig = VideoColorConfig(),
+                is2DProjection = true,
+                isStereoProcessingActive = true
+            )
+        )
+    }
 }

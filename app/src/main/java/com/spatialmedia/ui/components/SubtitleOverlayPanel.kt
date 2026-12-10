@@ -1,5 +1,6 @@
 package com.spatialmedia.ui.components
 
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
@@ -7,11 +8,16 @@ import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.offset
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.foundation.shape.CircleShape
+import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
@@ -20,6 +26,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.draw.drawWithContent
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -46,7 +53,9 @@ import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.viewinterop.AndroidView
+import com.spatialmedia.domain.StereoLayout
 import com.spatialmedia.domain.VideoProjection
+import com.spatialmedia.domain.VrStereoRuntimeSnapshot
 import com.spatialmedia.player.PlayerUiState
 import com.spatialmedia.player.SpatialLibassSubtitleView
 import com.spatialmedia.player.StyledSubtitleCue
@@ -55,6 +64,8 @@ import com.spatialmedia.player.VideoAspectRatioCalculator
 import com.spatialmedia.ui.state.CinemaUiState
 import com.spatialmedia.ui.theme.SpatialPalette
 import io.github.peerless2012.ass.media.AssHandler
+import java.util.Locale
+import kotlin.math.abs
 import kotlin.math.max
 import kotlin.math.min
 import kotlin.math.roundToInt
@@ -96,12 +107,25 @@ fun SubtitleOverlayPanel(
         VideoAspectRatioCalculator.MAX_ASPECT_RATIO
     )
 
+    val showAfDebug = playerState.isActive &&
+        playerState.activeFormat.stereoLayout != StereoLayout.MONO &&
+        cinemaState.vrAutofocusConfig.debugOverlayEnabled
+
     BoxWithConstraints(
         modifier = modifier
             .fillMaxSize()
             .background(Color.Transparent),
         contentAlignment = Alignment.Center
     ) {
+        if (showAfDebug) {
+            VrAutofocusDebugHudCapsule(
+                snapshot = cinemaState.vrStereoRuntimeSnapshot,
+                modifier = Modifier
+                    .align(Alignment.TopCenter)
+                    .padding(top = 18.dp)
+            )
+        }
+
         if (!showLibass && activeCues.isEmpty()) return@BoxWithConstraints
 
         // 2D/曲面影院模式：严格按影片真实画幅比例精确居中计算帧框，使 libass / 位图 / 文本字幕 1:1 贴合银幕边缘且零拉伸
@@ -799,4 +823,90 @@ private fun numpadToTextAlign(alignment: Int): TextAlign = when (alignment) {
     1, 4, 7 -> TextAlign.Start
     3, 6, 9 -> TextAlign.End
     else -> TextAlign.Center
+}
+
+/**
+ * 视野顶部悬浮近距自动对焦实时调试遥测胶囊（渲染于独立字幕层，不拦截射线，隐藏播控栏后仍常驻可见）：
+ * - 行 1：语义状态圆点 + `自动对焦 · 状态` + 醒目当前减压度数；
+ * - 行 2：视差 / 估算距离 / 多块命中数与区域 / 置信度（等宽数字防跳动）。
+ */
+@Composable
+private fun VrAutofocusDebugHudCapsule(
+    snapshot: VrStereoRuntimeSnapshot,
+    modifier: Modifier = Modifier
+) {
+    val statusDotColor = when {
+        snapshot.isReliefActive -> Color(0xFF38E8FF)
+        snapshot.statusReason.startsWith("待命") -> SpatialPalette.SuccessMint
+        snapshot.statusReason.contains("保持") ||
+            snapshot.statusReason.contains("回落") ||
+            snapshot.statusReason.contains("弱") -> SpatialPalette.WarningAmber
+        else -> SpatialPalette.TextMuted
+    }
+    val reliefColor = if (snapshot.isReliefActive) Color(0xFF38E8FF) else SpatialPalette.TextPrimary
+    val rawDeg = snapshot.rawDisparityDeg?.let(::formatOverlaySignedDeg) ?: "--"
+    val distText = snapshot.estimatedDistanceMeters
+        ?.takeIf { it.isFinite() && it in 0.05f..25f }
+        ?.let { String.format(Locale.US, "%.2fm", it) }
+        ?: "--"
+    val zonePart = snapshot.activeZone.takeIf { it.isNotBlank() }?.let { "·$it" }.orEmpty()
+    val confPct = (snapshot.confidence.coerceIn(0f, 1f) * 100f).roundToInt()
+
+    Surface(
+        modifier = modifier,
+        shape = RoundedCornerShape(18.dp),
+        color = Color(0xCC0D111A),
+        border = BorderStroke(0.9.dp, SpatialPalette.GlassRimBrush)
+    ) {
+        Column(
+            modifier = Modifier.padding(horizontal = 16.dp, vertical = 8.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(3.dp)
+        ) {
+            Row(
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(8.dp)
+            ) {
+                Box(
+                    modifier = Modifier
+                        .size(8.dp)
+                        .clip(CircleShape)
+                        .background(statusDotColor)
+                )
+                Text(
+                    text = "自动对焦 · ${snapshot.statusReason}",
+                    fontSize = 13.5.sp,
+                    fontWeight = FontWeight.SemiBold,
+                    color = SpatialPalette.TextPrimary,
+                    maxLines = 1
+                )
+                Text(
+                    text = "·",
+                    fontSize = 13.sp,
+                    color = SpatialPalette.TextMuted
+                )
+                Text(
+                    text = "减压 ${formatOverlaySignedDeg(snapshot.autofocusOffsetDeg)}",
+                    style = tabularNumberStyle(MaterialTheme.typography.labelLarge),
+                    fontSize = 14.sp,
+                    fontWeight = FontWeight.Bold,
+                    color = reliefColor,
+                    maxLines = 1
+                )
+            }
+            Text(
+                text = "视差 $rawDeg · 距 $distText · 命中 ${snapshot.matchedPatchCount}/${snapshot.totalPatchCount}区$zonePart · 置信 ${confPct}%",
+                style = tabularNumberStyle(MaterialTheme.typography.labelSmall),
+                fontSize = 12.sp,
+                color = SpatialPalette.TextSecondary,
+                maxLines = 1
+            )
+        }
+    }
+}
+
+private fun formatOverlaySignedDeg(deg: Float): String {
+    val safe = if (deg.isFinite()) deg else 0f
+    val snapped = if (abs(safe) < 0.045f) 0f else safe
+    return if (snapped == 0f) "0.0°" else String.format(Locale.US, "%+.1f°", snapped)
 }

@@ -8,10 +8,12 @@ import android.view.ViewConfiguration
 import androidx.activity.ComponentActivity
 import androidx.activity.OnBackPressedCallback
 import androidx.activity.compose.setContent
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.core.content.ContextCompat
 import com.spatialmedia.SpatialCinemaApp
+import com.spatialmedia.ui.components.LocalHandTrackingActive
 import com.spatialmedia.ui.components.PosterWallPanel
 import com.spatialmedia.ui.theme.SpatialCinemaTheme
 import kotlin.math.hypot
@@ -91,6 +93,7 @@ class BrowserPanelActivity : ComponentActivity() {
         setContent {
             SpatialCinemaTheme {
                 val uiState by viewModel.uiState.collectAsState()
+                CompositionLocalProvider(LocalHandTrackingActive provides uiState.isHandTrackingActive) {
                 PosterWallPanel(
                     state = uiState,
                     onUpdateSearch = viewModel::updateSearch,
@@ -179,11 +182,19 @@ class BrowserPanelActivity : ComponentActivity() {
                     onRelockPrivacySession = viewModel::relockPrivacySession,
                     onToggleServerLocked = viewModel::toggleServerLocked,
                     onUpdateControllerAntiDrift = viewModel::updateControllerAntiDrift,
+                    onSetHandMicrogesturesEnabled = viewModel::setHandMicrogesturesEnabled,
+                    onSetHideControllersDuringPlayback = viewModel::setHideControllersDuringPlayback,
                     onUpdateBrowserDistance = viewModel::setBrowserDistance,
                     onUpdateBrowserScale = viewModel::setBrowserScale,
                     onResetBrowserDisplay = viewModel::resetBrowserDisplaySettings
                 )
+                }
             }
         }
+    }
+
+    override fun onStop() {
+        (application as? SpatialCinemaApp)?.cinemaViewModel?.flushHomeSnapshot(blocking = false)
+        super.onStop()
     }
 }

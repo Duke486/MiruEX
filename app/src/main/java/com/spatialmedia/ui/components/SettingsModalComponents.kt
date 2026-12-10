@@ -817,6 +817,8 @@ internal fun SettingsOverlayModal(
     onToggleServerLocked: (String) -> Unit = {},
     onRequestUnlockServer: (String?) -> Unit = {},
     onUpdateControllerAntiDrift: (ControllerAntiDriftConfig) -> Unit = {},
+    onSetHandMicrogesturesEnabled: (Boolean) -> Unit = {},
+    onSetHideControllersDuringPlayback: (Boolean) -> Unit = {},
     onUpdateBrowserDistance: (Float) -> Unit = {},
     onUpdateBrowserScale: (Float) -> Unit = {},
     onResetBrowserDisplay: () -> Unit = {},
@@ -1023,11 +1025,13 @@ internal fun SettingsOverlayModal(
 
                     Spacer(modifier = Modifier.weight(1f))
 
+                    val handMode = LocalHandTrackingActive.current
                     SpatialSecondaryGlassButton(
                         text = "关闭",
                         icon = Icons.Rounded.Close,
-                        height = 42.dp,
-                        horizontalPadding = 18.dp,
+                        height = if (handMode) 56.dp else 42.dp,
+                        horizontalPadding = if (handMode) 26.dp else 18.dp,
+                        containerColor = if (handMode) Color(0xEC242E44) else SpatialPalette.SecondaryButtonBg,
                         onClick = onClose
                     )
                 }
@@ -1184,11 +1188,15 @@ internal fun SettingsOverlayModal(
                         SettingsTab.CONTROLS -> {
                             ControllerAntiDriftTab(
                                 config = state.controllerAntiDrift,
+                                handMicrogesturesEnabled = state.handMicrogesturesEnabled,
+                                hideControllersDuringPlayback = state.hideControllersDuringPlayback,
                                 browserDistanceMeters = state.browserDistanceMeters,
                                 browserScale = state.browserScale,
                                 browserYawDeg = state.browserYawDeg,
                                 browserPitchDeg = state.browserPitchDeg,
                                 onUpdateConfig = onUpdateControllerAntiDrift,
+                                onSetHandMicrogesturesEnabled = onSetHandMicrogesturesEnabled,
+                                onSetHideControllersDuringPlayback = onSetHideControllersDuringPlayback,
                                 onUpdateBrowserDistance = onUpdateBrowserDistance,
                                 onUpdateBrowserScale = onUpdateBrowserScale,
                                 onResetBrowserDisplay = onResetBrowserDisplay
@@ -2545,11 +2553,15 @@ private fun VoiceSearchSettingsTab(
 @Composable
 private fun ControllerAntiDriftTab(
     config: ControllerAntiDriftConfig,
+    handMicrogesturesEnabled: Boolean,
+    hideControllersDuringPlayback: Boolean,
     browserDistanceMeters: Float,
     browserScale: Float,
     browserYawDeg: Float,
     browserPitchDeg: Float,
     onUpdateConfig: (ControllerAntiDriftConfig) -> Unit,
+    onSetHandMicrogesturesEnabled: (Boolean) -> Unit,
+    onSetHideControllersDuringPlayback: (Boolean) -> Unit,
     onUpdateBrowserDistance: (Float) -> Unit,
     onUpdateBrowserScale: (Float) -> Unit,
     onResetBrowserDisplay: () -> Unit
@@ -2632,6 +2644,86 @@ private fun ControllerAntiDriftTab(
                         modifier = Modifier.weight(1f)
                     )
                 }
+            }
+        }
+
+        // 播放时不显示手柄开关卡片（使用手柄观影时同时隐藏手柄与虚拟手模型，仅保留交互射线）
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(24.dp),
+            color = SpatialPalette.ElevatedGlass,
+            border = BorderStroke(
+                1.dp,
+                if (hideControllersDuringPlayback) SpatialPalette.GlassBorderActive.copy(alpha = 0.42f) else SpatialPalette.GlassBorder
+            )
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp, vertical = 20.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Text(
+                        text = "播放时不显示手柄",
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = SpatialPalette.TextPrimary
+                    )
+                    Text(
+                        text = "使用手柄观影时，播放中不显示手柄与手，仅保留交互射线；退出播放或切换手势追踪时自动恢复显示。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SpatialPalette.TextSecondary
+                    )
+                }
+                Spacer(modifier = Modifier.width(16.dp))
+                AntiDriftSwitchPill(
+                    enabled = hideControllersDuringPlayback,
+                    onClick = { onSetHideControllersDuringPlayback(!hideControllersDuringPlayback) }
+                )
+            }
+        }
+
+        // 手追搓手指微手势开关卡片
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(24.dp),
+            color = SpatialPalette.ElevatedGlass,
+            border = BorderStroke(
+                1.dp,
+                if (handMicrogesturesEnabled) SpatialPalette.GlassBorderActive.copy(alpha = 0.42f) else SpatialPalette.GlassBorder
+            )
+        ) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 24.dp, vertical = 20.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Column(
+                    modifier = Modifier.weight(1f),
+                    verticalArrangement = Arrangement.spacedBy(5.dp)
+                ) {
+                    Text(
+                        text = "手追搓手指微手势",
+                        style = MaterialTheme.typography.headlineSmall,
+                        color = SpatialPalette.TextPrimary
+                    )
+                    Text(
+                        text = "手追观影时，大拇指在食指侧面左右滑快进/快退 15 秒，前后滑调节音量，轻点播放/暂停；画面空白处捏住拖拽也可控进度与音量。",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = SpatialPalette.TextSecondary
+                    )
+                }
+                Spacer(modifier = Modifier.width(16.dp))
+                AntiDriftSwitchPill(
+                    enabled = handMicrogesturesEnabled,
+                    onClick = { onSetHandMicrogesturesEnabled(!handMicrogesturesEnabled) }
+                )
             }
         }
 
@@ -4213,14 +4305,15 @@ internal fun NativeSearchField(
         )
 
         if (value.isNotEmpty() && isInteractive) {
+            val handMode = LocalHandTrackingActive.current
             SpatialGlassIconButton(
                 icon = Icons.Rounded.Close,
                 contentDescription = "清空搜索",
-                size = 32.dp,
-                iconSize = 15.dp,
+                size = if (handMode) 44.dp else 32.dp,
+                iconSize = if (handMode) 20.dp else 15.dp,
                 shape = CircleShape,
-                containerColor = Color.Transparent,
-                tint = SpatialPalette.TextSecondary,
+                containerColor = if (handMode) SpatialPalette.SecondaryButtonBg else Color.Transparent,
+                tint = if (handMode) SpatialPalette.TextPrimary else SpatialPalette.TextSecondary,
                 onClick = { onValueChange("") }
             )
         }

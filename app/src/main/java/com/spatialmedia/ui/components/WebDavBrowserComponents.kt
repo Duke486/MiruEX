@@ -151,14 +151,15 @@ internal fun WebDavDirectoryBrowserView(
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
         // 顶栏（左侧固定预留给统一左上角返回按钮，标题位置永不跳动）
+        val handMode = LocalHandTrackingActive.current
         Row(
             modifier = Modifier
                 .fillMaxWidth()
-                .height(54.dp),
+                .height(fixedBackTopBarHeight(handMode)),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(12.dp)
         ) {
-            Spacer(modifier = Modifier.width(FIXED_BACK_RESERVED_WIDTH))
+            Spacer(modifier = Modifier.width(fixedBackReservedWidth(handMode)))
 
             Row(
                 modifier = Modifier.weight(1f),

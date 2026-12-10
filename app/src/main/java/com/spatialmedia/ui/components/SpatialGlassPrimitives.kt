@@ -46,6 +46,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.State
+import androidx.compose.runtime.compositionLocalOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberUpdatedState
@@ -89,6 +90,12 @@ import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+
+/**
+ * 全局手势追踪状态上下文（由宿主面板顶层注入 `uiState.isHandTrackingActive`）：
+ * 供各页面返回按钮、弹窗关闭按钮与播控控件自动感知手追模式并放大命中热区与视觉反馈。
+ */
+val LocalHandTrackingActive = compositionLocalOf { false }
 
 /**
  * 空间射线悬停与按压双态封装（对齐 visionOS 视线聚焦与轻捏手感）。
@@ -1040,14 +1047,15 @@ internal fun SpatialStatusBanner(
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
             )
+            val handMode = LocalHandTrackingActive.current
             SpatialGlassIconButton(
                 icon = Icons.Rounded.Close,
                 contentDescription = "关闭提示",
-                size = 36.dp,
-                iconSize = 16.dp,
+                size = if (handMode) 48.dp else 36.dp,
+                iconSize = if (handMode) 22.dp else 16.dp,
                 shape = CircleShape,
-                containerColor = Color.Transparent,
-                tint = SpatialPalette.TextSecondary,
+                containerColor = if (handMode) SpatialPalette.SecondaryButtonBg else Color.Transparent,
+                tint = if (handMode) SpatialPalette.TextPrimary else SpatialPalette.TextSecondary,
                 onClick = onDismiss
             )
         }
@@ -1057,11 +1065,20 @@ internal fun SpatialStatusBanner(
 internal val FIXED_BACK_START_PADDING = 32.dp
 internal val FIXED_BACK_TOP_PADDING = 22.dp
 internal val FIXED_BACK_RESERVED_WIDTH = 156.dp
+internal val FIXED_BACK_HAND_RESERVED_WIDTH = 200.dp
+
+internal fun fixedBackReservedWidth(handMode: Boolean): Dp =
+    if (handMode) FIXED_BACK_HAND_RESERVED_WIDTH else FIXED_BACK_RESERVED_WIDTH
+
+internal fun fixedBackTopBarHeight(handMode: Boolean): Dp =
+    if (handMode) 68.dp else 54.dp
 
 /**
  * 全应用统一坐标的固定左上角大号「返回」毛玻璃胶囊按钮：
  * - 始终固定在面板左上角 `(32dp, 22dp)`，绝不随页面滚动、托盘展开或目录层级变化而移动；
- * - VR 射线友好大热区（`54dp` 高 × `>=128dp` 宽），一眼可见、一扫即中。
+ * - 手柄模式为克制 `54dp × >=128dp` 胶囊；
+ * - 手势追踪模式自动升级为 `68dp × >=172dp` 超大热区高亮胶囊（面积增大 ~70%、高对比描边与悬停反白），
+ *   彻底抵消远场手追捏合漂移，一抬手一捏即中。
  */
 @Composable
 internal fun FixedTopLeftBackButton(
@@ -1070,6 +1087,7 @@ internal fun FixedTopLeftBackButton(
     label: String = "返回",
     enabled: Boolean = true
 ) {
+    val handMode = LocalHandTrackingActive.current
     val hoverState = rememberSpatialHoverState()
     val hovered = enabled && hoverState.isHovered
     val pressed = enabled && hoverState.isPressed
@@ -1078,6 +1096,7 @@ internal fun FixedTopLeftBackButton(
         !enabled -> Color(0x88151A26)
         pressed -> SpatialPalette.SecondaryButtonPressedBg
         hovered -> SpatialPalette.PrimaryButtonBg
+        handMode -> Color(0xF2222C42)
         else -> Color(0xE8161C2A)
     }
     val contentColor = when {
@@ -1085,23 +1104,32 @@ internal fun FixedTopLeftBackButton(
         hovered && !pressed -> SpatialPalette.PrimaryButtonContent
         else -> SpatialPalette.TextPrimary
     }
+    val buttonHeight = if (handMode) 68.dp else 54.dp
+    val minWidth = if (handMode) 172.dp else 128.dp
+    val horizontalPad = if (handMode) 28.dp else 22.dp
+    val iconSize = if (handMode) 30.dp else 24.dp
+    val textSize = if (handMode) 20.sp else 17.sp
 
     Row(
         modifier = modifier
-            .height(54.dp)
-            .widthIn(min = 128.dp)
+            .height(buttonHeight)
+            .widthIn(min = minWidth)
             .zIndex(20f)
             .spatialHoverScale(
                 hovered = hovered,
                 pressed = pressed,
-                targetScale = 1.04f,
+                targetScale = if (handMode) 1.06f else 1.04f,
                 pressedScale = 0.96f
             )
             .clip(shape)
             .background(bgColor)
             .border(
-                width = if (hovered) 1.6.dp else 1.15.dp,
-                brush = if (hovered) SpatialPalette.FocusRimBrush else SpatialPalette.GlassRimBrush,
+                width = when {
+                    hovered -> if (handMode) 2.2.dp else 1.6.dp
+                    handMode -> 1.5.dp
+                    else -> 1.15.dp
+                },
+                brush = if (hovered || handMode) SpatialPalette.FocusRimBrush else SpatialPalette.GlassRimBrush,
                 shape = shape
             )
             .hoverable(hoverState.interactionSource, enabled = enabled)
@@ -1111,7 +1139,7 @@ internal fun FixedTopLeftBackButton(
                 enabled = enabled,
                 onClick = onClick
             )
-            .padding(horizontal = 22.dp),
+            .padding(horizontal = horizontalPad),
         verticalAlignment = Alignment.CenterVertically,
         horizontalArrangement = Arrangement.Center
     ) {
@@ -1119,12 +1147,100 @@ internal fun FixedTopLeftBackButton(
             imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
             contentDescription = label,
             tint = contentColor,
-            modifier = Modifier.size(24.dp)
+            modifier = Modifier.size(iconSize)
         )
-        Spacer(modifier = Modifier.width(8.dp))
+        Spacer(modifier = Modifier.width(if (handMode) 10.dp else 8.dp))
         Text(
             text = label,
-            fontSize = 17.sp,
+            fontSize = textSize,
+            fontWeight = FontWeight.Bold,
+            color = contentColor,
+            maxLines = 1
+        )
+    }
+}
+
+/**
+ * 弹窗/抽屉右上角关闭按钮：
+ * - 手柄模式保持紧凑圆形图标按钮；
+ * - 手势追踪模式自动升级为大热区带文字「关闭」高对比度胶囊，避免远场捏合难以点中小圆叉。
+ */
+@Composable
+internal fun SpatialModalCloseButton(
+    onClick: () -> Unit,
+    modifier: Modifier = Modifier,
+    label: String = "关闭",
+    compactSize: Dp = 36.dp,
+    compactIconSize: Dp = 18.dp,
+    handHeight: Dp = 48.dp
+) {
+    val handMode = LocalHandTrackingActive.current
+    if (!handMode) {
+        SpatialGlassIconButton(
+            icon = Icons.Rounded.Close,
+            contentDescription = label,
+            size = compactSize,
+            iconSize = compactIconSize,
+            shape = CircleShape,
+            tint = SpatialPalette.TextSecondary,
+            onClick = onClick,
+            modifier = modifier
+        )
+        return
+    }
+
+    val hoverState = rememberSpatialHoverState()
+    val hovered = hoverState.isHovered
+    val pressed = hoverState.isPressed
+    val shape = SpatialPalette.PillShape
+    val bgColor = when {
+        pressed -> SpatialPalette.SecondaryButtonPressedBg
+        hovered -> SpatialPalette.PrimaryButtonBg
+        else -> Color(0xEC242E44)
+    }
+    val contentColor = if (hovered && !pressed) {
+        SpatialPalette.PrimaryButtonContent
+    } else {
+        SpatialPalette.TextPrimary
+    }
+
+    Row(
+        modifier = modifier
+            .height(handHeight)
+            .widthIn(min = 108.dp)
+            .spatialHoverScale(
+                hovered = hovered,
+                pressed = pressed,
+                targetScale = 1.055f,
+                pressedScale = 0.96f
+            )
+            .clip(shape)
+            .background(bgColor)
+            .border(
+                width = if (hovered) 2.dp else 1.35.dp,
+                brush = SpatialPalette.FocusRimBrush,
+                shape = shape
+            )
+            .hoverable(hoverState.interactionSource)
+            .clickable(
+                interactionSource = hoverState.interactionSource,
+                indication = null,
+                onClick = onClick
+            )
+            .padding(horizontal = 18.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.Center
+    ) {
+        Icon(
+            imageVector = Icons.Rounded.Close,
+            contentDescription = label,
+            tint = contentColor,
+            modifier = Modifier.size(21.dp)
+        )
+        Spacer(modifier = Modifier.width(6.dp))
+        Text(
+            text = label,
+            fontSize = 15.5.sp,
             fontWeight = FontWeight.Bold,
             color = contentColor,
             maxLines = 1

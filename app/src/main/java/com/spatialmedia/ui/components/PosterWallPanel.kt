@@ -255,6 +255,8 @@ fun PosterWallPanel(
     onRelockPrivacySession: () -> Unit = {},
     onToggleServerLocked: (String) -> Unit = {},
     onUpdateControllerAntiDrift: (ControllerAntiDriftConfig) -> Unit = {},
+    onSetHandMicrogesturesEnabled: (Boolean) -> Unit = {},
+    onSetHideControllersDuringPlayback: (Boolean) -> Unit = {},
     onUpdateBrowserDistance: (Float) -> Unit = {},
     onUpdateBrowserScale: (Float) -> Unit = {},
     onResetBrowserDisplay: () -> Unit = {},
@@ -293,9 +295,11 @@ fun PosterWallPanel(
     val ambientBackdropUrl = remember(
         isAllServersLockedGate,
         showConnectionStateView,
+        isWebDavSource,
         state.selectedItem?.id,
         state.selectedItem?.backdropImageUrl,
         state.continueWatching.firstOrNull()?.id,
+        state.homeRandomPicks.firstOrNull()?.id,
         state.homeLatestMovies.firstOrNull()?.id,
         state.homeLatestShows.firstOrNull()?.id,
         state.items.firstOrNull()?.id,
@@ -307,8 +311,13 @@ fun PosterWallPanel(
             state.selectedItem?.backdropImageUrl
                 ?: state.selectedItem?.primaryImageUrl
                 ?: state.continueWatching.firstOrNull()?.let { it.backdropImageUrl ?: it.primaryImageUrl }
-                ?: state.homeLatestMovies.firstOrNull()?.let { it.backdropImageUrl ?: it.primaryImageUrl }
-                ?: state.homeLatestShows.firstOrNull()?.let { it.backdropImageUrl ?: it.primaryImageUrl }
+                ?: if (isWebDavSource) {
+                    state.homeLatestMovies.firstOrNull()?.let { it.backdropImageUrl ?: it.primaryImageUrl }
+                        ?: state.homeLatestShows.firstOrNull()?.let { it.backdropImageUrl ?: it.primaryImageUrl }
+                } else {
+                    null
+                }
+                ?: state.homeRandomPicks.firstOrNull()?.let { it.backdropImageUrl ?: it.primaryImageUrl }
                 ?: state.latestShelves.firstOrNull()?.items?.firstOrNull()?.let { it.backdropImageUrl ?: it.primaryImageUrl }
                 ?: state.items.firstOrNull()?.let { it.backdropImageUrl ?: it.primaryImageUrl }
         }
@@ -541,6 +550,8 @@ fun PosterWallPanel(
                     onToggleServerLocked = onToggleServerLocked,
                     onRequestUnlockServer = onRequestUnlockServer,
                     onUpdateControllerAntiDrift = onUpdateControllerAntiDrift,
+                    onSetHandMicrogesturesEnabled = onSetHandMicrogesturesEnabled,
+                    onSetHideControllersDuringPlayback = onSetHideControllersDuringPlayback,
                     onUpdateBrowserDistance = onUpdateBrowserDistance,
                     onUpdateBrowserScale = onUpdateBrowserScale,
                     onResetBrowserDisplay = onResetBrowserDisplay,
@@ -1100,11 +1111,19 @@ private fun CatalogBrowserView(
     val gridStateKey = if (isSearching) "$storageKey:search" else storageKey
     val latestGetSavedScrollAnchor by rememberUpdatedState(getSavedScrollAnchor)
 
+    val initialAnchor = remember(gridStateKey) {
+        if (isSearching) null else latestGetSavedScrollAnchor(storageKey)
+    }
     val gridState = remember(gridStateKey) {
-        val initialAnchor = if (isSearching) null else latestGetSavedScrollAnchor(storageKey)
         LazyGridState(
             firstVisibleItemIndex = initialAnchor?.firstVisibleItemIndex ?: 0,
             firstVisibleItemScrollOffset = initialAnchor?.firstVisibleItemScrollOffset ?: 0
+        )
+    }
+    var userHasScrolled by remember(gridStateKey) {
+        mutableStateOf(
+            (initialAnchor?.firstVisibleItemIndex ?: 0) > 0 ||
+                (initialAnchor?.firstVisibleItemScrollOffset ?: 0) > 0
         )
     }
     val coroutineScope = rememberCoroutineScope()
@@ -1115,12 +1134,12 @@ private fun CatalogBrowserView(
     }
 
     var restoredAnchorForKey by remember(gridStateKey) { mutableStateOf(false) }
-    val hasAnyHomeShelves = state.homeLatestMovies.isNotEmpty() ||
-        state.homeLatestShows.isNotEmpty() ||
-        state.homeRandomPicks.isNotEmpty() ||
-        state.latestShelves.isNotEmpty()
-    LaunchedEffect(gridStateKey, state.items.size, hasAnyHomeShelves) {
-        val hasContent = state.items.isNotEmpty() || hasAnyHomeShelves
+    val hasAnyHomeShelves = state.homeRandomPicks.isNotEmpty() ||
+        (isWebDavSource && (state.homeLatestMovies.isNotEmpty() || state.homeLatestShows.isNotEmpty())) ||
+        (!isWebDavSource && state.latestShelves.any { it.items.isNotEmpty() })
+    val hasAnyHomeContent = hasAnyHomeShelves || state.continueWatching.isNotEmpty()
+    LaunchedEffect(gridStateKey, state.items.size, hasAnyHomeContent) {
+        val hasContent = state.items.isNotEmpty() || hasAnyHomeContent
         if (!isSearching && !restoredAnchorForKey && hasContent) {
             val saved = latestGetSavedScrollAnchor(storageKey)
             if (saved != null &&
@@ -1128,6 +1147,7 @@ private fun CatalogBrowserView(
                 gridState.firstVisibleItemIndex == 0 &&
                 gridState.firstVisibleItemScrollOffset == 0
             ) {
+                userHasScrolled = true
                 gridState.scrollToItem(
                     index = saved.firstVisibleItemIndex,
                     scrollOffset = saved.firstVisibleItemScrollOffset
@@ -1137,9 +1157,30 @@ private fun CatalogBrowserView(
         }
     }
 
+    // 防止 Emby / WebDAV 首页上方栏目（Hero / 继续观看 / 随机推荐）随加载流式插入时，
+    // Compose LazyVerticalGrid 因追踪原有首项 key 自动将页面滚到中部或底部而非停在顶部！
+    LaunchedEffect(gridStateKey, gridState) {
+        snapshotFlow {
+            Triple(
+                gridState.isScrollInProgress,
+                gridState.firstVisibleItemIndex,
+                gridState.firstVisibleItemScrollOffset
+            )
+        }
+            .distinctUntilChanged()
+            .collect { (scrolling, firstIndex, firstOffset) ->
+                if (scrolling) {
+                    userHasScrolled = true
+                } else if (!userHasScrolled && (firstIndex > 0 || firstOffset > 0)) {
+                    gridState.scrollToItem(0, 0)
+                }
+            }
+    }
+
     val latestIsForeground by rememberUpdatedState(isForeground)
     val latestIsSearching by rememberUpdatedState(isSearching)
-    val latestHasContent by rememberUpdatedState(state.items.isNotEmpty() || hasAnyHomeShelves)
+    val latestHasContent by rememberUpdatedState(state.items.isNotEmpty() || hasAnyHomeContent)
+    val latestUserHasScrolled by rememberUpdatedState(userHasScrolled)
     val latestOnSaveScroll by rememberUpdatedState(onSaveScrollPosition)
     val latestHasMore by rememberUpdatedState(state.hasMoreItems && !isInfuseHome)
     val latestIsLoadingMore by rememberUpdatedState(state.isLoadingMore)
@@ -1157,6 +1198,7 @@ private fun CatalogBrowserView(
                     latestIsForeground &&
                     !latestIsSearching &&
                     latestHasContent &&
+                    latestUserHasScrolled &&
                     gridState.layoutInfo.totalItemsCount > 0
                 ) {
                     latestOnSaveScroll(
@@ -1170,7 +1212,11 @@ private fun CatalogBrowserView(
 
     DisposableEffect(gridStateKey, gridState) {
         onDispose {
-            if (!latestIsSearching && latestHasContent && gridState.layoutInfo.totalItemsCount > 0) {
+            if (!latestIsSearching &&
+                latestHasContent &&
+                latestUserHasScrolled &&
+                gridState.layoutInfo.totalItemsCount > 0
+            ) {
                 latestOnSaveScroll(
                     catalogRouteKey,
                     gridState.firstVisibleItemIndex,
@@ -1219,10 +1265,14 @@ private fun CatalogBrowserView(
             }
             val combinedPool = buildList {
                 if (isInfuseHome) {
-                    addAll(state.homeLatestMovies)
-                    addAll(state.homeLatestShows)
+                    if (isWebDavSource) {
+                        addAll(state.homeLatestMovies)
+                        addAll(state.homeLatestShows)
+                    }
                     addAll(state.homeRandomPicks)
-                    state.latestShelves.forEach { addAll(it.items) }
+                    if (!isWebDavSource) {
+                        state.latestShelves.forEach { addAll(it.items) }
+                    }
                 }
                 addAll(state.items)
             }
@@ -1262,6 +1312,11 @@ private fun CatalogBrowserView(
     val nonEmptyLatestShelves = remember(state.latestShelves) {
         state.latestShelves.filter { it.items.isNotEmpty() }
     }
+    val isCatalogLoading = state.isLoading ||
+        state.isTestingServer ||
+        state.serverConnectionStatus == ServerConnectionStatus.CONNECTING ||
+        (isInfuseHome && state.isHomeShelvesLoading) ||
+        effectiveTaskBanner?.isActive == true
     val isVoiceConfigured = state.volcAsrAccessToken.isNotBlank()
     val showSortControl = !isInfuseHome
     val showHeroSpotlight = !isSearching &&
@@ -1389,11 +1444,12 @@ private fun CatalogBrowserView(
                         }
                     }
 
+                    val handMode = LocalHandTrackingActive.current
                     SpatialSecondaryGlassButton(
                         text = "收起",
                         icon = Icons.Rounded.Close,
-                        height = 40.dp,
-                        horizontalPadding = 14.dp,
+                        height = if (handMode) 52.dp else 40.dp,
+                        horizontalPadding = if (handMode) 22.dp else 14.dp,
                         onClick = { sortTrayExpanded = false }
                     )
                 }
@@ -1545,7 +1601,9 @@ private fun CatalogBrowserView(
                     }
                 }
 
-                // 3. Infuse 全景首页（WebDAV 与 Emby 统一体验）：随机推荐 + 最新电影 + 最新剧集 + 媒体库
+                // 3. 首页书架：
+                //    - WebDAV：随机推荐 + 最新电影 + 最新剧集 + 收藏目录；
+                //    - Emby：随机推荐 + 我的媒体库 + 按媒体库分栏的最新内容（不重复展示全局「最新电影 / 最新剧集」）。
                 if (isInfuseHome) {
                     if (state.homeRandomPicks.isNotEmpty()) {
                         item(span = { GridItemSpan(POSTER_GRID_COLUMNS) }, key = "infuse_home_random_picks") {
@@ -1561,7 +1619,7 @@ private fun CatalogBrowserView(
                         }
                     }
 
-                    if (state.homeLatestMovies.isNotEmpty()) {
+                    if (isWebDavSource && state.homeLatestMovies.isNotEmpty()) {
                         item(span = { GridItemSpan(POSTER_GRID_COLUMNS) }, key = "infuse_home_latest_movies") {
                             InfuseHomePosterShelfStrip(
                                 title = "最新电影",
@@ -1574,7 +1632,7 @@ private fun CatalogBrowserView(
                         }
                     }
 
-                    if (state.homeLatestShows.isNotEmpty()) {
+                    if (isWebDavSource && state.homeLatestShows.isNotEmpty()) {
                         item(span = { GridItemSpan(POSTER_GRID_COLUMNS) }, key = "infuse_home_latest_shows") {
                             InfuseHomePosterShelfStrip(
                                 title = "最新剧集",
@@ -1605,7 +1663,7 @@ private fun CatalogBrowserView(
                             }
                         }
 
-                        if (!hasAnyHomeShelves && state.items.isNotEmpty()) {
+                        if (!hasAnyHomeContent && state.items.isNotEmpty()) {
                             item(span = { GridItemSpan(POSTER_GRID_COLUMNS) }, key = "webdav_home_fallback_heading") {
                                 SectionHeadingRow(
                                     title = "全部影片",
@@ -1623,7 +1681,18 @@ private fun CatalogBrowserView(
                                     onClick = { onOpenItem(item) }
                                 )
                             }
-                        } else if (!hasAnyHomeShelves && !state.isLoading && state.items.isEmpty()) {
+                        } else if (!hasAnyHomeContent && state.items.isEmpty() && isCatalogLoading) {
+                            item(span = { GridItemSpan(POSTER_GRID_COLUMNS) }, key = "loading_webdav_home") {
+                                CatalogLoadingNoticeCard(
+                                    title = if (effectiveTaskBanner?.isActive == true) {
+                                        "正在扫描并载入影库..."
+                                    } else {
+                                        "正在载入影库首页..."
+                                    },
+                                    subtitle = "首次载入完成后会自动保存首页快照，下次打开将直接秒显"
+                                )
+                            }
+                        } else if (!hasAnyHomeContent && !isCatalogLoading && state.items.isEmpty()) {
                             item(span = { GridItemSpan(POSTER_GRID_COLUMNS) }, key = "empty_webdav_home") {
                                 EmptyCatalogNoticeCard(
                                     isWebDavSource = true,
@@ -1660,7 +1729,14 @@ private fun CatalogBrowserView(
                                     )
                                 }
                             }
-                        } else if (!hasAnyHomeShelves && state.items.isNotEmpty()) {
+                        } else if (isCatalogLoading && state.libraries.isNotEmpty()) {
+                            item(span = { GridItemSpan(POSTER_GRID_COLUMNS) }, key = "loading_emby_home_shelves") {
+                                CatalogLoadingNoticeCard(
+                                    title = "正在载入各媒体库最新内容...",
+                                    subtitle = "载入完成后会自动记忆首页状态，下次打开直接呈现"
+                                )
+                            }
+                        } else if (!hasAnyHomeContent && state.items.isNotEmpty()) {
                             item(span = { GridItemSpan(POSTER_GRID_COLUMNS) }, key = "home_fallback_heading") {
                                 SectionHeadingRow(
                                     title = activeLibrary?.name ?: "精选片库",
@@ -1678,7 +1754,7 @@ private fun CatalogBrowserView(
                                     onClick = { onOpenItem(item) }
                                 )
                             }
-                        } else if (!hasAnyHomeShelves && !state.isLoading && state.libraries.isEmpty()) {
+                        } else if (!hasAnyHomeContent && !isCatalogLoading && state.libraries.isEmpty()) {
                             item(span = { GridItemSpan(POSTER_GRID_COLUMNS) }, key = "empty_emby_home") {
                                 EmptyCatalogNoticeCard(
                                     isWebDavSource = false,
@@ -1730,7 +1806,7 @@ private fun CatalogBrowserView(
                         }
                     }
 
-                    if (displayedItems.isEmpty() && !state.isLoading) {
+                    if (displayedItems.isEmpty() && !isCatalogLoading) {
                         item(span = { GridItemSpan(POSTER_GRID_COLUMNS) }, key = "empty_catalog_state") {
                             if (isCatalogFiltered) {
                                 Surface(
@@ -1871,8 +1947,9 @@ private fun CatalogBrowserView(
                 }
             }
 
-            val hasVisibleContent = state.items.isNotEmpty() || (isInfuseHome && hasAnyHomeShelves)
-            if (state.isLoading && !hasVisibleContent) {
+            val hasVisibleContent = state.items.isNotEmpty() ||
+                (isInfuseHome && (hasAnyHomeContent || state.libraries.isNotEmpty()))
+            if (isCatalogLoading && !hasVisibleContent) {
                 Box(
                     modifier = Modifier.fillMaxSize(),
                     contentAlignment = Alignment.Center
@@ -1886,7 +1963,13 @@ private fun CatalogBrowserView(
                             strokeWidth = 2.4.dp
                         )
                         Text(
-                            text = "正在加载片库...",
+                            text = when {
+                                state.serverConnectionStatus == ServerConnectionStatus.CONNECTING || state.isTestingServer ->
+                                    "正在连接媒体服务器并载入影库..."
+                                effectiveTaskBanner?.isActive == true ->
+                                    "正在扫描并载入影库..."
+                                else -> "正在载入影库..."
+                            },
                             style = MaterialTheme.typography.bodyMedium,
                             color = SpatialPalette.TextSecondary
                         )
@@ -2003,7 +2086,7 @@ private fun CatalogEditorialTopBar(
             modifier = Modifier.weight(1f)
         ) {
             if (reserveFixedBackSpace) {
-                Spacer(modifier = Modifier.width(FIXED_BACK_RESERVED_WIDTH))
+                Spacer(modifier = Modifier.width(fixedBackReservedWidth(LocalHandTrackingActive.current)))
             }
             Text(
                 text = libraryName,
@@ -4243,11 +4326,12 @@ private fun ScrapeActivityDetailOverlay(
 
                     Spacer(modifier = Modifier.weight(1f))
 
-                    SpatialGlassIconButton(
-                        icon = Icons.Rounded.Close,
-                        contentDescription = "关闭监控面板",
-                        size = 42.dp,
-                        onClick = onClose
+                    SpatialModalCloseButton(
+                        onClick = onClose,
+                        label = "关闭",
+                        compactSize = 42.dp,
+                        compactIconSize = 20.dp,
+                        handHeight = 54.dp
                     )
                 }
 
@@ -4655,6 +4739,45 @@ private fun ScrapeActivityLogRow(entry: ScrapeActivityEntry) {
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis,
                 modifier = Modifier.weight(1f)
+            )
+        }
+    }
+}
+
+@Composable
+private fun CatalogLoadingNoticeCard(
+    title: String,
+    subtitle: String
+) {
+    Surface(
+        modifier = Modifier
+            .fillMaxWidth()
+            .padding(vertical = 20.dp),
+        shape = RoundedCornerShape(24.dp),
+        color = SpatialPalette.ElevatedGlass,
+        border = BorderStroke(0.95.dp, SpatialPalette.GlassRimBrush)
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .padding(vertical = 36.dp, horizontal = 24.dp),
+            horizontalAlignment = Alignment.CenterHorizontally,
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
+            CircularProgressIndicator(
+                modifier = Modifier.size(28.dp),
+                color = SpatialPalette.TextPrimary,
+                strokeWidth = 2.4.dp
+            )
+            Text(
+                text = title,
+                style = MaterialTheme.typography.titleMedium,
+                color = SpatialPalette.TextPrimary
+            )
+            Text(
+                text = subtitle,
+                style = MaterialTheme.typography.bodySmall,
+                color = SpatialPalette.TextSecondary
             )
         }
     }

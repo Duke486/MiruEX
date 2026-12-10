@@ -38,6 +38,7 @@ import androidx.media3.exoplayer.audio.AudioSink
 import androidx.media3.exoplayer.DecoderReuseEvaluation
 import androidx.media3.exoplayer.mediacodec.MediaCodecSelector
 import androidx.media3.exoplayer.video.MediaCodecVideoRenderer
+import androidx.media3.exoplayer.video.VideoFrameMetadataListener
 import androidx.media3.exoplayer.video.VideoRendererEventListener
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.exoplayer.source.MediaSource
@@ -80,6 +81,7 @@ import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import java.util.Locale
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.abs
 import kotlin.math.sqrt
 
 const val DEFAULT_VIDEO_ASPECT_RATIO = 16f / 9f
@@ -902,6 +904,26 @@ class SpatialPlaybackEngine(
     private var currentOnAutoDetectedFormat: ((VideoFormatSpec, String) -> Unit)? = null
     private var hasNotifiedPlaybackEnded: Boolean = false
 
+    @Volatile
+    private var onPostSeekVideoFrameListener: (() -> Unit)? = null
+    private val lastRenderedVideoPtsUs = AtomicLong(C.TIME_UNSET)
+    private val pendingSeekTargetUs = AtomicLong(C.TIME_UNSET)
+
+    private val videoFrameMetadataListener = VideoFrameMetadataListener { presentationTimeUs, _, _, _ ->
+        val prevPts = lastRenderedVideoPtsUs.getAndSet(presentationTimeUs)
+        val ptsJumped = prevPts != C.TIME_UNSET &&
+            (presentationTimeUs < prevPts - 100_000L || presentationTimeUs - prevPts > 500_000L)
+        val targetUs = pendingSeekTargetUs.get()
+        val matchedPendingSeek = targetUs != C.TIME_UNSET &&
+            (ptsJumped || abs(presentationTimeUs - targetUs) <= 5_000_000L)
+        if (matchedPendingSeek) {
+            pendingSeekTargetUs.set(C.TIME_UNSET)
+        }
+        if (ptsJumped || matchedPendingSeek) {
+            onPostSeekVideoFrameListener?.invoke()
+        }
+    }
+
     // Phase 1 自动 VR 识别优先级状态：
     // 1. 用户手动切换 / 文件夹记忆 -> formatLockedByUserOrFolder = true（最高优先级，绝不被自动识别覆盖）
     // 2. 容器元数据（MP4 st3d/sv3d、MKV StereoMode/ProjectionPrivate、XMP）-> 权威识别
@@ -1304,7 +1326,12 @@ class SpatialPlaybackEngine(
         exoPlayer.setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF)
         exoPlayer.addListener(playerListener)
         exoPlayer.addAnalyticsListener(analyticsListener)
+        exoPlayer.setVideoFrameMetadataListener(videoFrameMetadataListener)
         assHandler.init(exoPlayer)
+    }
+
+    fun setOnPostSeekVideoFrameListener(listener: (() -> Unit)?) {
+        onPostSeekVideoFrameListener = listener
     }
 
     private fun updateDetectedVideoColorInfo(format: Format, source: String) {
@@ -1401,6 +1428,8 @@ class SpatialPlaybackEngine(
         hasTriggeredStereoKickForSession = false
         activeVideoDecoderName = ""
         activeVideoDecoderIsDolbyHardware = false
+        lastRenderedVideoPtsUs.set(C.TIME_UNSET)
+        pendingSeekTargetUs.set(C.TIME_UNSET)
         stopBufferingMonitor()
         expiredStreamRecovery.reset()
 
@@ -1462,6 +1491,7 @@ class SpatialPlaybackEngine(
 
     fun seekTo(positionMs: Long) {
         if (isReleased) return
+        val prevPosMs = currentSafePositionMs()
         val duration = currentSafeDurationMs()
         val clamped = if (duration > 0L) {
             positionMs.coerceIn(0L, duration)
@@ -1470,6 +1500,9 @@ class SpatialPlaybackEngine(
         }
         if (duration <= 0L || clamped < duration) {
             hasNotifiedPlaybackEnded = false
+        }
+        if (abs(clamped - prevPosMs) >= 400L) {
+            pendingSeekTargetUs.set(clamped * 1_000L)
         }
         exoPlayer.seekTo(clamped)
         if (_state.value.hasActiveLibassTrack) {
@@ -1705,6 +1738,8 @@ class SpatialPlaybackEngine(
         hasTriggeredStereoKickForSession = false
         activeVideoDecoderName = ""
         activeVideoDecoderIsDolbyHardware = false
+        lastRenderedVideoPtsUs.set(C.TIME_UNSET)
+        pendingSeekTargetUs.set(C.TIME_UNSET)
         stopBufferingMonitor()
         stopPositionTicker()
         expiredStreamRecovery.reset()
@@ -1780,6 +1815,10 @@ class SpatialPlaybackEngine(
         latestTrackProjectionData = null
         latestTrackMetadataHints = emptyList()
         currentSurface = null
+        onPostSeekVideoFrameListener = null
+        lastRenderedVideoPtsUs.set(C.TIME_UNSET)
+        pendingSeekTargetUs.set(C.TIME_UNSET)
+        exoPlayer.clearVideoFrameMetadataListener(videoFrameMetadataListener)
         exoPlayer.removeListener(playerListener)
         exoPlayer.removeListener(assHandler)
         exoPlayer.removeAnalyticsListener(analyticsListener)

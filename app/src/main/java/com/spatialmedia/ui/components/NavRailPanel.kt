@@ -26,6 +26,7 @@ import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.rounded.ArrowBack
 import androidx.compose.material.icons.rounded.Add
 import androidx.compose.material.icons.rounded.ChevronRight
 import androidx.compose.material.icons.rounded.CloudDone
@@ -65,6 +66,7 @@ import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.spatialmedia.domain.EnvironmentMode
+import com.spatialmedia.domain.LibraryViewMode
 import com.spatialmedia.domain.MediaLibrary
 import com.spatialmedia.domain.ServerConnectionStatus
 import com.spatialmedia.domain.SourceType
@@ -94,11 +96,45 @@ fun NavRailPanel(
     onOpenWebDavBrowser: () -> Unit = {},
     onOpenWebDavShortcut: (String) -> Unit = {},
     onSelectEnvironment: (EnvironmentMode) -> Unit = {},
+    onNavigateBack: () -> Unit = {},
     hoveredEntityIds: Set<Long> = emptySet(),
     modifier: Modifier = Modifier
 ) {
     var serverMenuExpanded by remember { mutableStateOf(false) }
     var envPickerExpanded by remember { mutableStateOf(false) }
+    val handBackLabel = remember(
+        state.isHandTrackingActive,
+        state.voiceSearch.isActive,
+        state.showPinUnlockModal,
+        state.showScrapeDetailSheet,
+        state.showSettings,
+        state.selectedItem,
+        state.activeCollection,
+        state.activeServer?.type,
+        state.libraryViewMode,
+        state.embyFolderStack.size,
+        state.destination,
+        state.webDavCurrentDir,
+        state.libraries.size
+    ) {
+        if (!state.isHandTrackingActive) {
+            null
+        } else {
+            when {
+                state.voiceSearch.isActive -> "取消语音"
+                state.showPinUnlockModal -> "关闭解锁"
+                state.showScrapeDetailSheet -> "关闭监控"
+                state.showSettings -> "关闭设置"
+                state.selectedItem != null || state.activeCollection != null -> "返回片库"
+                state.activeServer?.type == SourceType.EMBY &&
+                    state.libraryViewMode == LibraryViewMode.FOLDERS &&
+                    state.embyFolderStack.isNotEmpty() -> "返回上级"
+                state.destination == AppDestination.WebDavFiles && state.webDavCurrentDir != "/" -> "返回上级"
+                state.destination == AppDestination.WebDavFiles && state.libraries.isNotEmpty() -> "返回片库"
+                else -> null
+            }
+        }
+    }
 
     SpatialGlassPanel(
         modifier = modifier.antiDriftScrollGuard(hoveredEntityIds),
@@ -132,6 +168,20 @@ fun NavRailPanel(
             )
 
             HorizontalDivider(color = SpatialPalette.DividerHairline)
+
+            // 手追模式专属：处于可返回页面/弹窗时，在左手最顺手的导航栏顶部呈现超大高对比度返回胶囊
+            AnimatedVisibility(
+                visible = handBackLabel != null,
+                enter = fadeIn() + expandVertically(),
+                exit = fadeOut() + shrinkVertically()
+            ) {
+                if (handBackLabel != null) {
+                    NavRailHandBackCapsule(
+                        label = handBackLabel,
+                        onClick = onNavigateBack
+                    )
+                }
+            }
 
             // 唯一主导航区（严格按 state.destination 单选胶囊高亮）
             val activeServer = state.activeServer
@@ -1094,6 +1144,71 @@ private fun SettingsFooterPill(
                 )
             }
         }
+    }
+}
+
+@Composable
+private fun NavRailHandBackCapsule(
+    label: String,
+    onClick: () -> Unit
+) {
+    val hoverState = rememberSpatialHoverState()
+    val hovered = hoverState.isHovered
+    val pressed = hoverState.isPressed
+    val shape = SpatialPalette.PillShape
+    val bgColor = when {
+        pressed -> SpatialPalette.SecondaryButtonPressedBg
+        hovered -> SpatialPalette.PrimaryButtonBg
+        else -> Color(0xF025314B)
+    }
+    val contentColor = if (hovered && !pressed) {
+        SpatialPalette.PrimaryButtonContent
+    } else {
+        SpatialPalette.TextPrimary
+    }
+
+    Row(
+        modifier = Modifier
+            .fillMaxWidth()
+            .height(60.dp)
+            .spatialHoverScale(
+                hovered = hovered,
+                pressed = pressed,
+                targetScale = 1.045f,
+                pressedScale = 0.96f
+            )
+            .clip(shape)
+            .background(bgColor)
+            .border(
+                width = if (hovered) 2.dp else 1.4.dp,
+                brush = SpatialPalette.FocusRimBrush,
+                shape = shape
+            )
+            .hoverable(hoverState.interactionSource)
+            .clickable(
+                interactionSource = hoverState.interactionSource,
+                indication = null,
+                onClick = onClick
+            )
+            .padding(horizontal = 18.dp),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Icon(
+            imageVector = Icons.AutoMirrored.Rounded.ArrowBack,
+            contentDescription = label,
+            tint = contentColor,
+            modifier = Modifier.size(26.dp)
+        )
+        Text(
+            text = label,
+            fontSize = 18.sp,
+            fontWeight = FontWeight.Bold,
+            color = contentColor,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis,
+            modifier = Modifier.weight(1f)
+        )
     }
 }
 

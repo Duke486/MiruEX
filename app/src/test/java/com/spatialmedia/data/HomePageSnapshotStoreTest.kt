@@ -1,0 +1,231 @@
+package com.spatialmedia.data
+
+import com.spatialmedia.data.webdav.WebDavRepository
+import com.spatialmedia.domain.LibraryLatestShelf
+import com.spatialmedia.domain.MediaItem
+import com.spatialmedia.domain.MediaLibrary
+import com.spatialmedia.domain.MediaSourceInfo
+import com.spatialmedia.domain.MediaType
+import com.spatialmedia.domain.ServerConfig
+import com.spatialmedia.domain.SourceType
+import com.spatialmedia.ui.state.CinemaUiState
+import com.spatialmedia.ui.state.ServerSwitchStatePolicy
+import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
+import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
+import org.junit.Assert.assertTrue
+import org.junit.Rule
+import org.junit.Test
+import org.junit.rules.TemporaryFolder
+import java.io.File
+
+class HomePageSnapshotStoreTest {
+
+    @get:Rule
+    val tempFolder = TemporaryFolder()
+
+    @Test
+    fun `emby snapshot strips api_key on disk, drops movies and shows shelves, and rehydrates same-origin urls`() {
+        val store = HomePageSnapshotStore(tempFolder.root, persistAsync = false) { 123_456L }
+        val server = ServerConfig(
+            id = "emby-home-1",
+            name = "客厅 Emby",
+            type = SourceType.EMBY,
+            baseUrl = "http://192.168.1.50:8096/emby",
+            accessToken = "SUPER_SECRET_TOKEN_999",
+            userId = "user-1"
+        )
+        val movieLib = MediaLibrary(
+            id = "lib-movies",
+            name = "4K 电影",
+            collectionType = "movies",
+            imageUrl = "http://192.168.1.50:8096/emby/Items/lib-movies/Images/Primary?maxWidth=320&tag=libtag1&api_key=SUPER_SECRET_TOKEN_999"
+        )
+        val item = MediaItem(
+            id = "item-1",
+            title = "沙丘 2",
+            type = MediaType.MOVIE,
+            overview = "A".repeat(400),
+            primaryImageUrl = "http://192.168.1.50:8096/emby/Items/item-1/Images/Primary?maxWidth=320&quality=90&tag=t1&api_key=SUPER_SECRET_TOKEN_999",
+            backdropImageUrl = "https://image.tmdb.org/t/p/w780/backdrop.jpg",
+            mediaSources = listOf(MediaSourceInfo(id = "src-1", path = "/secret/path/movie.mkv"))
+        )
+
+        store.save(
+            server = server,
+            libraries = listOf(movieLib),
+            continueWatching = listOf(item),
+            homeRandomPicks = listOf(item),
+            homeLatestMovies = listOf(item),
+            homeLatestShows = listOf(item),
+            latestShelves = listOf(LibraryLatestShelf(library = movieLib, items = listOf(item)))
+        )
+
+        // 校验磁盘 JSON 零泄露：绝不含 api_key / token / 冗余 mediaSources
+        val snapshotDir = File(tempFolder.root, "home_page_snapshots")
+        val files = snapshotDir.listFiles().orEmpty()
+        assertEquals(1, files.size)
+        val rawDiskText = files.first().readText(Charsets.UTF_8)
+        assertFalse("Disk snapshot must never contain accessToken", rawDiskText.contains("SUPER_SECRET_TOKEN_999"))
+        assertFalse("Disk snapshot must never contain api_key query param", rawDiskText.contains("api_key"))
+        assertFalse("Disk snapshot must strip mediaSources", rawDiskText.contains("src-1"))
+
+        val loaded = store.load(server)
+        assertNotNull(loaded)
+        loaded!!
+        assertEquals(123_456L, loaded.savedAtEpochMs)
+        assertTrue(loaded.hasHomeContent)
+        assertTrue("Emby must not restore homeLatestMovies", loaded.homeLatestMovies.isEmpty())
+        assertTrue("Emby must not restore homeLatestShows", loaded.homeLatestShows.isEmpty())
+        assertEquals(1, loaded.latestShelves.size)
+        assertEquals(1, loaded.continueWatching.size)
+        assertEquals(1, loaded.homeRandomPicks.size)
+        assertEquals(240, loaded.continueWatching.first().overview.length)
+
+        // 同源图片精确还原 api_key 以命中 Coil 磁盘缓存；第三方 TMDB 图片绝不附带 Emby api_key
+        assertEquals(
+            "http://192.168.1.50:8096/emby/Items/item-1/Images/Primary?maxWidth=320&quality=90&tag=t1&api_key=SUPER_SECRET_TOKEN_999",
+            loaded.continueWatching.first().primaryImageUrl
+        )
+        assertEquals(
+            "https://image.tmdb.org/t/p/w780/backdrop.jpg",
+            loaded.continueWatching.first().backdropImageUrl
+        )
+        assertEquals(
+            "http://192.168.1.50:8096/emby/Items/lib-movies/Images/Primary?maxWidth=320&tag=libtag1&api_key=SUPER_SECRET_TOKEN_999",
+            loaded.libraries.first().imageUrl
+        )
+    }
+
+    @Test
+    fun `locked server never persists snapshot and deletes any prior snapshot`() {
+        val store = HomePageSnapshotStore(tempFolder.root, persistAsync = false)
+        val unlocked = ServerConfig(
+            id = "srv-priv",
+            name = "私人库",
+            type = SourceType.EMBY,
+            baseUrl = "http://10.0.0.5:8096",
+            accessToken = "tok-1",
+            userId = "u-1",
+            isLocked = false
+        )
+        val lib = MediaLibrary(id = "lib-1", name = "收藏", collectionType = "movies")
+        val item = MediaItem(id = "m-1", title = "影片", type = MediaType.MOVIE)
+
+        store.save(
+            server = unlocked,
+            libraries = listOf(lib),
+            continueWatching = listOf(item),
+            homeRandomPicks = emptyList(),
+            homeLatestMovies = emptyList(),
+            homeLatestShows = emptyList(),
+            latestShelves = listOf(LibraryLatestShelf(lib, listOf(item)))
+        )
+        assertNotNull(store.load(unlocked))
+
+        val locked = unlocked.copy(isLocked = true)
+        assertNull(store.load(locked))
+        // 解锁后也不应残留旧快照，因为 load(locked) 已立即清理磁盘
+        assertNull(store.load(unlocked))
+
+        store.save(
+            server = locked,
+            libraries = listOf(lib),
+            continueWatching = listOf(item),
+            homeRandomPicks = emptyList(),
+            homeLatestMovies = emptyList(),
+            homeLatestShows = emptyList(),
+            latestShelves = listOf(LibraryLatestShelf(lib, listOf(item)))
+        )
+        assertNull(store.load(unlocked))
+    }
+
+    @Test
+    fun `webdav snapshot restores movies and shows shelves and reconciles favorite directories`() {
+        val store = HomePageSnapshotStore(tempFolder.root, persistAsync = false)
+        val dav = ServerConfig(
+            id = "dav-1",
+            name = "NAS WebDAV",
+            type = SourceType.WEBDAV,
+            baseUrl = "https://user:pass@nas.local:5006/dav",
+            favoriteDirs = listOf("/Movies", "/VR")
+        )
+        val movie = MediaItem(
+            id = "dav-m1",
+            title = "测试电影",
+            type = MediaType.MOVIE,
+            primaryImageUrl = "https://user:pass@nas.local:5006/dav/Movies/poster.jpg"
+        )
+        val show = MediaItem(id = "dav-s1", title = "测试剧集", type = MediaType.SERIES)
+
+        store.save(
+            server = dav,
+            libraries = listOf(
+                MediaLibrary(id = WebDavRepository.AGGREGATED_LIBRARY_ID, name = "全部影片", collectionType = "all"),
+                MediaLibrary(id = "/Movies", name = "Movies", collectionType = "folders")
+            ),
+            continueWatching = listOf(movie),
+            homeRandomPicks = listOf(movie, show),
+            homeLatestMovies = listOf(movie),
+            homeLatestShows = listOf(show),
+            latestShelves = emptyList(),
+            webDavLastScanEpochMs = 999_000L
+        )
+
+        val snapshotDir = File(tempFolder.root, "home_page_snapshots")
+        val rawText = snapshotDir.listFiles()!!.first().readText(Charsets.UTF_8)
+        assertFalse("Disk snapshot must strip embedded WebDAV user:pass@", rawText.contains("user:pass@"))
+
+        val loaded = store.load(dav)
+        assertNotNull(loaded)
+        loaded!!
+        assertEquals(listOf(WebDavRepository.AGGREGATED_LIBRARY_ID, "/Movies", "/VR"), loaded.libraries.map { it.id })
+        assertEquals(1, loaded.homeLatestMovies.size)
+        assertEquals(1, loaded.homeLatestShows.size)
+        assertEquals(999_000L, loaded.webDavLastScanEpochMs)
+        assertEquals("https://nas.local:5006/dav/Movies/poster.jpg", loaded.homeLatestMovies.first().primaryImageUrl)
+
+        // 若用户清空了收藏目录或改了服务器地址，旧快照必须失效
+        assertNull(store.load(dav.copy(favoriteDirs = emptyList())))
+        assertNull(store.load(dav.copy(baseUrl = "https://other.nas:5006/dav")))
+    }
+
+    @Test
+    fun `buildColdSwitchState clears loading when home snapshot hits and strips emby movies and shows shelves`() {
+        val emby = ServerConfig(
+            id = "emby-1",
+            name = "Emby",
+            type = SourceType.EMBY,
+            baseUrl = "http://192.168.1.50:8096"
+        )
+        val lib = MediaLibrary(id = "lib-1", name = "电影库", collectionType = "movies")
+        val item = MediaItem(id = "m-1", title = "影片 A", type = MediaType.MOVIE)
+
+        val restored = ServerSwitchStatePolicy.buildColdSwitchState(
+            current = CinemaUiState(isLoading = true),
+            allServers = listOf(emby),
+            targetServer = emby,
+            preloadedLibraries = listOf(lib),
+            preloadedLatestShelves = listOf(LibraryLatestShelf(lib, listOf(item))),
+            preloadedHomeLatestMovies = listOf(item),
+            preloadedHomeLatestShows = listOf(item),
+            isHomeShelvesLoading = true
+        )
+
+        assertFalse("Preloaded snapshot must not show full-screen loading", restored.isLoading)
+        assertFalse("Preloaded snapshot must clear isHomeShelvesLoading", restored.isHomeShelvesLoading)
+        assertEquals(1, restored.latestShelves.size)
+        assertTrue("Emby must never expose homeLatestMovies", restored.homeLatestMovies.isEmpty())
+        assertTrue("Emby must never expose homeLatestShows", restored.homeLatestShows.isEmpty())
+
+        val emptyCold = ServerSwitchStatePolicy.buildColdSwitchState(
+            current = CinemaUiState(),
+            allServers = listOf(emby),
+            targetServer = emby,
+            isHomeShelvesLoading = true
+        )
+        assertTrue(emptyCold.isLoading)
+        assertTrue(emptyCold.isHomeShelvesLoading)
+    }
+}

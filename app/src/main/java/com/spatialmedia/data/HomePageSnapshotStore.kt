@@ -1,0 +1,414 @@
+package com.spatialmedia.data
+
+import com.spatialmedia.data.webdav.WebDavPathUtils
+import com.spatialmedia.data.webdav.WebDavRepository
+import com.spatialmedia.domain.LibraryLatestShelf
+import com.spatialmedia.domain.MediaItem
+import com.spatialmedia.domain.MediaLibrary
+import com.spatialmedia.domain.ServerConfig
+import com.spatialmedia.domain.SourceType
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import okhttp3.HttpUrl
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import java.io.File
+import java.nio.charset.StandardCharsets
+import java.security.MessageDigest
+import java.util.Locale
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
+
+/**
+ * 轻量级持久化首页快照模型（每服务器约 25–60 KB，冷启动 `< 5ms` 直读上屏）：
+ * - 仅保存首页可见的媒体库导航与书架条目，严禁冷启动为了渲染首页去全量解析/重建整个媒体库；
+ * - Emby 严格不保存/不加载 `homeLatestMovies` / `homeLatestShows`（已按媒体库分栏）；
+ * - Zero-Leak 零泄露：落盘前剥离全部 `api_key`/Token/凭据与冗余 `mediaSources`，且隐私锁定服务器绝不落盘。
+ */
+@Serializable
+data class HomePageSnapshot(
+    val schemaVersion: Int = CURRENT_SCHEMA_VERSION,
+    val serverId: String,
+    val serverType: SourceType,
+    val serverBaseUrl: String,
+    val savedAtEpochMs: Long = 0L,
+    val libraries: List<MediaLibrary> = emptyList(),
+    val continueWatching: List<MediaItem> = emptyList(),
+    val homeRandomPicks: List<MediaItem> = emptyList(),
+    val homeLatestMovies: List<MediaItem> = emptyList(),
+    val homeLatestShows: List<MediaItem> = emptyList(),
+    val latestShelves: List<LibraryLatestShelf> = emptyList(),
+    val webDavLastScanEpochMs: Long = 0L
+) {
+    val hasHomeContent: Boolean
+        get() = continueWatching.isNotEmpty() ||
+            homeRandomPicks.isNotEmpty() ||
+            (serverType == SourceType.WEBDAV && (homeLatestMovies.isNotEmpty() || homeLatestShows.isNotEmpty())) ||
+            (serverType == SourceType.EMBY && latestShelves.any { it.items.isNotEmpty() })
+
+    companion object {
+        const val CURRENT_SCHEMA_VERSION = 1
+    }
+}
+
+/**
+ * 按服务器独立维护轻量首页退出快照的原子磁盘缓存：
+ * - 写盘原子替换（`.tmp` → rename），防止强杀进程损坏 JSON；
+ * - Emby 读取时仅对同源图片 URL 内存回填 `api_key`，与 `EmbyApiClient` URL 逐字一致，0ms 命中 Coil 256MB 本地海报缓存；
+ * - 上锁隐私服务器调用 [load] 或 [save] 时会立即清理磁盘文件并拒绝落盘。
+ */
+class HomePageSnapshotStore(
+    private val filesDir: File,
+    private val persistAsync: Boolean = true,
+    private val clock: () -> Long = System::currentTimeMillis
+) {
+    private val lock = Any()
+    private val cacheDir = File(filesDir, SNAPSHOT_DIR_NAME)
+    private val json = Json {
+        ignoreUnknownKeys = true
+        encodeDefaults = false
+        prettyPrint = false
+    }
+    private val ioExecutor: ExecutorService = Executors.newSingleThreadExecutor { runnable ->
+        Thread(runnable, "home-snapshot-io").apply {
+            isDaemon = true
+        }
+    }
+
+    fun load(server: ServerConfig): HomePageSnapshot? {
+        if (server.id.isBlank()) return null
+        if (server.isLocked) {
+            delete(server.id)
+            return null
+        }
+        val file = snapshotFileFor(server.id)
+        val raw = synchronized(lock) {
+            if (!file.isFile) return null
+            runCatching {
+                json.decodeFromString<HomePageSnapshot>(file.readText(StandardCharsets.UTF_8))
+            }.getOrNull()
+        } ?: return null
+
+        if (raw.schemaVersion != HomePageSnapshot.CURRENT_SCHEMA_VERSION) return null
+        if (raw.serverId != server.id || raw.serverType != server.type) return null
+
+        val expectedBase = sanitizeBaseUrl(server.baseUrl)
+        if (expectedBase.isBlank() || !raw.serverBaseUrl.equals(expectedBase, ignoreCase = true)) {
+            return null
+        }
+
+        val serverOrigin = server.baseUrl.trim().toHttpUrlOrNull()
+        val rehydratedLibraries = when (server.type) {
+            SourceType.WEBDAV -> reconcileWebDavLibraries(server, raw.libraries)
+            SourceType.EMBY -> raw.libraries.map { lib ->
+                lib.copy(imageUrl = rehydrateEmbyImageUrl(lib.imageUrl, server, serverOrigin))
+            }
+        }
+        if (server.type == SourceType.WEBDAV && rehydratedLibraries.isEmpty()) {
+            return null
+        }
+
+        return when (server.type) {
+            SourceType.EMBY -> raw.copy(
+                libraries = rehydratedLibraries,
+                continueWatching = raw.continueWatching.map { rehydrateItem(it, server, serverOrigin) },
+                homeRandomPicks = raw.homeRandomPicks.map { rehydrateItem(it, server, serverOrigin) },
+                homeLatestMovies = emptyList(),
+                homeLatestShows = emptyList(),
+                latestShelves = raw.latestShelves.mapNotNull { shelf ->
+                    val items = shelf.items.map { rehydrateItem(it, server, serverOrigin) }
+                    if (items.isEmpty()) {
+                        null
+                    } else {
+                        LibraryLatestShelf(
+                            library = shelf.library.copy(
+                                imageUrl = rehydrateEmbyImageUrl(shelf.library.imageUrl, server, serverOrigin)
+                            ),
+                            items = items
+                        )
+                    }
+                }
+            )
+
+            SourceType.WEBDAV -> raw.copy(
+                libraries = rehydratedLibraries,
+                latestShelves = emptyList()
+            )
+        }
+    }
+
+    fun save(
+        server: ServerConfig,
+        libraries: List<MediaLibrary>,
+        continueWatching: List<MediaItem>,
+        homeRandomPicks: List<MediaItem>,
+        homeLatestMovies: List<MediaItem>,
+        homeLatestShows: List<MediaItem>,
+        latestShelves: List<LibraryLatestShelf>,
+        webDavLastScanEpochMs: Long = 0L,
+        blocking: Boolean = false
+    ) {
+        if (server.id.isBlank()) return
+        if (server.isLocked) {
+            delete(server.id)
+            return
+        }
+        val base = sanitizeBaseUrl(server.baseUrl)
+        if (base.isBlank()) return
+
+        val isEmby = server.type == SourceType.EMBY
+        val sanitizedSnapshot = HomePageSnapshot(
+            schemaVersion = HomePageSnapshot.CURRENT_SCHEMA_VERSION,
+            serverId = server.id,
+            serverType = server.type,
+            serverBaseUrl = base,
+            savedAtEpochMs = clock(),
+            libraries = libraries.map(::sanitizeLibraryForDisk),
+            continueWatching = continueWatching.take(MAX_SHELF_ITEMS).map(::sanitizeItemForDisk),
+            homeRandomPicks = homeRandomPicks.take(MAX_SHELF_ITEMS).map(::sanitizeItemForDisk),
+            homeLatestMovies = if (isEmby) emptyList() else homeLatestMovies.take(MAX_SHELF_ITEMS).map(::sanitizeItemForDisk),
+            homeLatestShows = if (isEmby) emptyList() else homeLatestShows.take(MAX_SHELF_ITEMS).map(::sanitizeItemForDisk),
+            latestShelves = if (isEmby) {
+                latestShelves.take(MAX_EMBY_SHELVES).mapNotNull { shelf ->
+                    val items = shelf.items.take(MAX_SHELF_ITEMS).map(::sanitizeItemForDisk)
+                    if (items.isEmpty()) null
+                    else LibraryLatestShelf(library = sanitizeLibraryForDisk(shelf.library), items = items)
+                }
+            } else {
+                emptyList()
+            },
+            webDavLastScanEpochMs = if (isEmby) 0L else webDavLastScanEpochMs.coerceAtLeast(0L)
+        )
+
+        if (sanitizedSnapshot.libraries.isEmpty() && !sanitizedSnapshot.hasHomeContent) {
+            return
+        }
+
+        val writeAction = Runnable {
+            writeAtomicallyLocked(server.id, sanitizedSnapshot)
+        }
+        if (blocking || !persistAsync || ioExecutor.isShutdown) {
+            writeAction.run()
+        } else {
+            runCatching { ioExecutor.execute(writeAction) }
+        }
+    }
+
+    fun delete(serverId: String) {
+        if (serverId.isBlank()) return
+        val action = Runnable {
+            synchronized(lock) {
+                val target = snapshotFileFor(serverId)
+                val tmp = File(target.parentFile, "${target.name}.tmp")
+                runCatching { if (target.exists()) target.delete() }
+                runCatching { if (tmp.exists()) tmp.delete() }
+            }
+        }
+        if (!persistAsync || ioExecutor.isShutdown) {
+            action.run()
+        } else {
+            runCatching { ioExecutor.execute(action) }
+        }
+    }
+
+    fun flushPendingWrites() {
+        if (!persistAsync || ioExecutor.isShutdown) return
+        runCatching {
+            ioExecutor.submit { }.get()
+        }
+    }
+
+    fun close() {
+        flushPendingWrites()
+        ioExecutor.shutdown()
+    }
+
+    private fun writeAtomicallyLocked(serverId: String, snapshot: HomePageSnapshot) {
+        synchronized(lock) {
+            runCatching {
+                if (!cacheDir.exists()) {
+                    cacheDir.mkdirs()
+                }
+                val target = snapshotFileFor(serverId)
+                val tmp = File(cacheDir, "${target.name}.tmp")
+                val payload = json.encodeToString(snapshot)
+                tmp.writeText(payload, StandardCharsets.UTF_8)
+                if (target.exists() && !target.delete()) {
+                    target.writeText(payload, StandardCharsets.UTF_8)
+                    tmp.delete()
+                } else if (!tmp.renameTo(target)) {
+                    target.writeText(payload, StandardCharsets.UTF_8)
+                    tmp.delete()
+                }
+            }
+        }
+    }
+
+    private fun snapshotFileFor(serverId: String): File {
+        val digest = MessageDigest.getInstance("SHA-256")
+            .digest(serverId.trim().toByteArray(StandardCharsets.UTF_8))
+        val hex = buildString(digest.size * 2) {
+            for (b in digest) {
+                append(String.format(Locale.ROOT, "%02x", b.toInt() and 0xFF))
+            }
+        }
+        return File(cacheDir, "$hex.json")
+    }
+
+    private fun reconcileWebDavLibraries(
+        server: ServerConfig,
+        cachedLibraries: List<MediaLibrary>
+    ): List<MediaLibrary> {
+        val favs = server.favoriteDirs
+            .map(WebDavPathUtils::normalizePath)
+            .distinct()
+        if (favs.isEmpty()) return emptyList()
+
+        val cachedById = cachedLibraries.associateBy { it.id }
+        val result = ArrayList<MediaLibrary>(favs.size + 1)
+        result += cachedById[WebDavRepository.AGGREGATED_LIBRARY_ID]
+            ?: MediaLibrary(
+                id = WebDavRepository.AGGREGATED_LIBRARY_ID,
+                name = WebDavRepository.AGGREGATED_LIBRARY_NAME,
+                collectionType = "all",
+                imageUrl = null
+            )
+        for (dir in favs) {
+            val existing = cachedById[dir]
+            if (existing != null) {
+                result += existing
+            } else {
+                val label = if (dir == "/") "根目录" else dir.trimEnd('/').substringAfterLast('/')
+                result += MediaLibrary(
+                    id = dir,
+                    name = label.ifBlank { dir },
+                    collectionType = "folders",
+                    imageUrl = null
+                )
+            }
+        }
+        return result
+    }
+
+    private fun sanitizeLibraryForDisk(library: MediaLibrary): MediaLibrary = library.copy(
+        imageUrl = sanitizeUrlForDisk(library.imageUrl)
+    )
+
+    private fun sanitizeItemForDisk(item: MediaItem): MediaItem = item.copy(
+        overview = if (item.overview.length > MAX_OVERVIEW_CHARS) {
+            item.overview.take(MAX_OVERVIEW_CHARS)
+        } else {
+            item.overview
+        },
+        primaryImageUrl = sanitizeUrlForDisk(item.primaryImageUrl),
+        thumbImageUrl = sanitizeUrlForDisk(item.thumbImageUrl),
+        backdropImageUrl = sanitizeUrlForDisk(item.backdropImageUrl),
+        mediaSources = emptyList()
+    )
+
+    private fun rehydrateItem(
+        item: MediaItem,
+        server: ServerConfig,
+        serverOrigin: HttpUrl?
+    ): MediaItem = item.copy(
+        primaryImageUrl = rehydrateEmbyImageUrl(item.primaryImageUrl, server, serverOrigin),
+        thumbImageUrl = rehydrateEmbyImageUrl(item.thumbImageUrl, server, serverOrigin),
+        backdropImageUrl = rehydrateEmbyImageUrl(item.backdropImageUrl, server, serverOrigin)
+    )
+
+    companion object {
+        private const val SNAPSHOT_DIR_NAME = "home_page_snapshots"
+        private const val MAX_SHELF_ITEMS = 16
+        private const val MAX_EMBY_SHELVES = 24
+        private const val MAX_OVERVIEW_CHARS = 240
+
+        private val SENSITIVE_QUERY_KEYS = setOf(
+            "api_key",
+            "apikey",
+            "token",
+            "access_token",
+            "sign",
+            "signature",
+            "password",
+            "pwd",
+            "secret",
+            "auth",
+            "key"
+        )
+        private val URL_CREDS_REGEX = Regex("""(?i)\b(https?|davs?)://[^/\s?#]+@""")
+
+        internal fun sanitizeBaseUrl(rawBaseUrl: String): String {
+            val trimmed = rawBaseUrl.trim().trimEnd('/')
+            if (trimmed.isEmpty()) return ""
+            val parsed = trimmed.toHttpUrlOrNull()
+            if (parsed != null) {
+                return parsed.newBuilder()
+                    .username("")
+                    .password("")
+                    .query(null)
+                    .fragment(null)
+                    .build()
+                    .toString()
+                    .trimEnd('/')
+            }
+            return URL_CREDS_REGEX.replace(trimmed) { "${it.groupValues[1]}://" }
+                .substringBefore('?')
+                .substringBefore('#')
+                .trimEnd('/')
+        }
+
+        internal fun sanitizeUrlForDisk(rawUrl: String?): String? {
+            val trimmed = rawUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            val parsed = trimmed.toHttpUrlOrNull()
+            if (parsed != null) {
+                val builder = parsed.newBuilder()
+                    .username("")
+                    .password("")
+                for (name in parsed.queryParameterNames) {
+                    if (name.trim().lowercase(Locale.ROOT) in SENSITIVE_QUERY_KEYS) {
+                        builder.removeAllQueryParameters(name)
+                    }
+                }
+                return builder.build().toString()
+            }
+            val withoutCreds = URL_CREDS_REGEX.replace(trimmed) { "${it.groupValues[1]}://" }
+            val qIdx = withoutCreds.indexOf('?')
+            if (qIdx < 0) return withoutCreds
+            val prefix = withoutCreds.substring(0, qIdx)
+            val rest = withoutCreds.substring(qIdx + 1)
+            val fragIdx = rest.indexOf('#')
+            val query = if (fragIdx >= 0) rest.substring(0, fragIdx) else rest
+            val fragment = if (fragIdx >= 0) rest.substring(fragIdx) else ""
+            val kept = query.split('&').filter { part ->
+                val key = part.substringBefore('=').trim().lowercase(Locale.ROOT)
+                key.isNotEmpty() && key !in SENSITIVE_QUERY_KEYS
+            }
+            return if (kept.isEmpty()) {
+                "$prefix$fragment"
+            } else {
+                "$prefix?${kept.joinToString("&")}$fragment"
+            }
+        }
+
+        internal fun rehydrateEmbyImageUrl(
+            sanitizedUrl: String?,
+            server: ServerConfig,
+            serverOrigin: HttpUrl? = server.baseUrl.trim().toHttpUrlOrNull()
+        ): String? {
+            val trimmed = sanitizedUrl?.trim()?.takeIf { it.isNotEmpty() } ?: return null
+            if (server.type != SourceType.EMBY || server.accessToken.isBlank() || serverOrigin == null) {
+                return trimmed
+            }
+            val parsed = trimmed.toHttpUrlOrNull() ?: return trimmed
+            val sameOrigin = parsed.scheme.equals(serverOrigin.scheme, ignoreCase = true) &&
+                parsed.host.equals(serverOrigin.host, ignoreCase = true) &&
+                parsed.port == serverOrigin.port
+            if (!sameOrigin) return trimmed
+            if (parsed.queryParameter("api_key") != null) return trimmed
+            return parsed.newBuilder()
+                .addQueryParameter("api_key", server.accessToken)
+                .build()
+                .toString()
+        }
+    }
+}

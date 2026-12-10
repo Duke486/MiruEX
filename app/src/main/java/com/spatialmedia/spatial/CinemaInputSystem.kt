@@ -6,8 +6,11 @@ import com.meta.spatial.core.SystemBase
 import com.meta.spatial.runtime.ButtonBits
 import com.meta.spatial.toolkit.AvatarAttachment
 import com.meta.spatial.toolkit.Controller
+import com.meta.spatial.toolkit.ControllerType
 import com.meta.spatial.toolkit.Transform
 import com.spatialmedia.domain.MicroScrubState
+import com.spatialmedia.player.HandPinchDragAction
+import com.spatialmedia.player.HandPinchDragController
 import com.spatialmedia.player.ThumbstickPlaybackAction
 import com.spatialmedia.player.ThumbstickPlaybackController
 import java.util.Locale
@@ -25,8 +28,13 @@ import kotlin.math.atan2
  *   播放中按住任一手柄侧扳机即可在空间中上下左右 360° 球面环绕移动银幕（含躺姿拉至头顶仰看），
  *   以 90Hz 原生渲染帧率直驱空间实体；按住侧扳机同时上下推摇杆可实时拉远/拉近银幕距离。
  * - **B 键（`ButtonB`）**：全局分层返回（关抽屉 → 隐藏播控 → 退出播放 / 关弹窗 → 关设置 → 退详情 / 退子目录）。
- * - **A 键（`ButtonA`）**：播放中随时一键切换播放/暂停（播控面板已配置 `PanelInputOptions` 仅由扳机点击，绝不双触发）。
- * - **X 键（`ButtonX`）**：播放中随时一键显隐播控栏。
+ * - **A 键（`ButtonA`）**：播放中未悬停可见播控/抽屉面板时一键切换播放/暂停（悬停面板时由 SDK 原生点击，绝不双触发）。
+ * - **X 键（`ButtonX`）**：播放中未悬停可见播控/抽屉面板时一键显隐播控栏。
+ * - **手势追踪（`ControllerType.HAND`，与手柄 `ControllerType.CONTROLLER` 严格隔离）**：
+ *   - 自动感知手追激活态并回调 `onHandTrackingActiveChanged`；
+ *   - 播放中食指大拇指捏合（`HandsHSR::update` 映射为左 `ButtonX` / 右 `ButtonA`）：悬停 HUD/抽屉时由 SDK 原生点击与拖进度条；
+ *     未悬停时驱动 [HandPinchDragController]（短捏显隐播控、水平捏拖微进度预览、垂直捏拖 1% 精细音量）；
+ *   - 屏蔽无名指捏合（`ButtonB`）与小指捏合（`ButtonSqueezeL/R`），避免误触发返回或拖屏，且不向手柄防漂移或摇杆状态机注入数据。
  * - **食指扳机（`ButtonTriggerL / ButtonTriggerR`）**：
  *   - 射线悬停播控或抽屉面板时：由 SDK 原生点击按钮；
  *   - 未悬停播控或抽屉面板时：点击画面/空白处一键显隐播控栏。
@@ -62,7 +70,8 @@ class CinemaInputSystem(
     private val onMicroScrubUpdate: (MicroScrubState) -> Unit,
     private val onMicroScrubCommit: (targetPositionMs: Long) -> Unit,
     private val onMicroScrubCancel: () -> Unit,
-    private val onHudHoverKeepAlive: () -> Unit
+    private val onHudHoverKeepAlive: () -> Unit,
+    private val onHandTrackingActiveChanged: (Boolean) -> Unit = {}
 ) : SystemBase() {
 
     private val controllerQuery = Query.where { has(Controller.id) }
@@ -70,9 +79,13 @@ class CinemaInputSystem(
     private val handCache = HashMap<Long, Boolean>(4)
 
     private val thumbstickController = ThumbstickPlaybackController()
+    private val handPinchDragController = HandPinchDragController()
+    private var lastHandTrackingActive: Boolean? = null
     private var wasPlaying: Boolean = false
     private var lastHoverPingMs: Long = 0L
     private var lastGripDistanceTimeMs: Long = 0L
+
+    fun isHandPinchDragging(): Boolean = handPinchDragController.isDragging
 
     // 侧扳机环绕拖拽状态（同时支持观影银幕与主界面面板，90Hz 渲染循环内零分配计算）
     private var draggingControllerId: Long? = null
@@ -96,13 +109,27 @@ class CinemaInputSystem(
         val playing = isPlayerActive()
         val hudVisible = isHudVisible()
 
-        // 仅对尚未缓存的手柄实体解析并登记左右手映射（零每帧 AvatarAttachment JNI 重复查询）
+        // 扫描本机控制器与手势实体：更新手追模式状态，并仅对尚未缓存的物理手柄登记左右手映射
+        var anyLocalHandActive = false
+        var anyLocalControllerActive = false
         for (i in 0 until controllerCount) {
             val entity = localControllers[i]
-            if (!handCache.containsKey(entity.id)) {
-                val ctrl = entity.tryGetComponent<Controller>() ?: continue
+            val ctrl = entity.tryGetComponent<Controller>() ?: continue
+            if (ctrl.type == ControllerType.CONTROLLER && !handCache.containsKey(entity.id)) {
                 resolveAndRegisterIsLeftHand(entity, ctrl)
             }
+            if (ctrl.isActive) {
+                when (ctrl.type) {
+                    ControllerType.HAND -> anyLocalHandActive = true
+                    ControllerType.CONTROLLER -> anyLocalControllerActive = true
+                    else -> Unit
+                }
+            }
+        }
+        val handModeActive = anyLocalHandActive && !anyLocalControllerActive
+        if (lastHandTrackingActive != handModeActive) {
+            lastHandTrackingActive = handModeActive
+            onHandTrackingActiveChanged(handModeActive)
         }
 
         // 播放状态切换边界：入场重置防漂移守卫（拦截卡死漂移摇杆），并安全结束跨模式拖拽与微进度状态
@@ -113,6 +140,7 @@ class CinemaInputSystem(
                 onBrowserOrbitEnd(lastDragScreenYawDeg, lastDragScreenPitchDeg)
             }
             resetThumbstickAndCancelScrub()
+            resetHandPinchAndCancelScrub()
         } else if (!playing && wasPlaying) {
             ControllerDriftFilter.resetPlaybackGuards(checkStuckOnEntry = false)
             if (draggingControllerId != null && draggingTargetIsPlayer) {
@@ -120,18 +148,23 @@ class CinemaInputSystem(
                 onScreenOrbitEnd(lastDragScreenYawDeg, lastDragScreenPitchDeg)
             }
             resetThumbstickAndCancelScrub()
+            resetHandPinchAndCancelScrub()
         }
         wasPlaying = playing
 
-        if (!playing) {
+        if (!playing || !handModeActive) {
+            resetHandPinchAndCancelScrub()
+        }
+        if (!playing || handModeActive) {
             resetThumbstickAndCancelScrub()
         }
 
-        // 1. 优先处理正在进行的侧扳机环绕拖拽（播放态拖银幕，非播放态拖主界面与左侧导航栏；拖拽期间上下摇杆调距）
+        // 1. 优先处理正在进行的侧扳机环绕拖拽（仅限物理手柄，播放态拖银幕，非播放态拖主界面与左侧导航栏；拖拽期间上下摇杆调距）
         val activeDragId = draggingControllerId
         if (activeDragId != null && draggingTargetIsPlayer == playing) {
             if (playing) {
                 resetThumbstickAndCancelScrub()
+                resetHandPinchAndCancelScrub()
             }
             var dragEntity: Entity? = null
             for (i in 0 until controllerCount) {
@@ -144,6 +177,7 @@ class CinemaInputSystem(
             val dragCtrl = dragEntity?.tryGetComponent<Controller>()
             val stillHolding = dragCtrl != null &&
                 dragCtrl.isActive &&
+                dragCtrl.type == ControllerType.CONTROLLER &&
                 dragCtrl.isDown(GRIP_BITS)
 
             if (stillHolding) {
@@ -216,16 +250,51 @@ class CinemaInputSystem(
         var allowHorizCombined = true
         var allowVertCombined = true
 
+        // 手势追踪捏合候选实体：严格与物理手柄分支隔离
+        val trackedPinchPointerId = handPinchDragController.activePointerId
+        var trackedHandEntity: Entity? = null
+        var trackedHandCtrl: Controller? = null
+        var trackedHandHoveringAnyPanel = false
+        var pinchingHandEntity: Entity? = null
+        var pinchingHandCtrl: Controller? = null
+        var pinchingHandHoveringAnyPanel = false
+        var fallbackHandEntity: Entity? = null
+        var fallbackHandCtrl: Controller? = null
+        var fallbackHandHoveringAnyPanel = false
+
         for (i in 0 until controllerCount) {
             val entity = localControllers[i]
             val controller = entity.tryGetComponent<Controller>() ?: continue
             if (!controller.isActive) continue
 
             val pointerId = entity.id
-            val isLeftHand = resolveAndRegisterIsLeftHand(entity, controller)
             val hoveringHud = playing && hudVisible && isPointerHoveringHud(pointerId)
             val hoveringDrawer = playing && isPointerHoveringDrawer(pointerId)
             val hoveringAnyPlayerPanel = hoveringHud || hoveringDrawer
+
+            if (controller.type == ControllerType.HAND) {
+                // 手势追踪分支：绝不触发侧键拖屏（小指捏合）、B 键返回（无名指捏合）或手柄防漂移/摇杆状态机
+                if (playing && handModeActive) {
+                    if (trackedPinchPointerId != null && pointerId == trackedPinchPointerId) {
+                        trackedHandEntity = entity
+                        trackedHandCtrl = controller
+                        trackedHandHoveringAnyPanel = hoveringAnyPlayerPanel
+                    } else if (controller.isDown(HAND_INDEX_PINCH_BITS) && pinchingHandEntity == null) {
+                        pinchingHandEntity = entity
+                        pinchingHandCtrl = controller
+                        pinchingHandHoveringAnyPanel = hoveringAnyPlayerPanel
+                    } else if (fallbackHandEntity == null) {
+                        fallbackHandEntity = entity
+                        fallbackHandCtrl = controller
+                        fallbackHandHoveringAnyPanel = hoveringAnyPlayerPanel
+                    }
+                }
+                continue
+            }
+
+            if (controller.type != ControllerType.CONTROLLER) continue
+
+            val isLeftHand = resolveAndRegisterIsLeftHand(entity, controller)
 
             // 2. 侧扳机按下瞬间：播放态拖动银幕，主界面态拖动主浏览器+左侧导航栏
             if (controller.isPressed(GRIP_BITS)) {
@@ -248,6 +317,7 @@ class CinemaInputSystem(
                     lastDragScreenPitchDeg = targetPitch
                     if (playing) {
                         resetThumbstickAndCancelScrub()
+                        resetHandPinchAndCancelScrub()
                         onScreenOrbitStart()
                     } else {
                         onBrowserOrbitStart()
@@ -265,13 +335,13 @@ class CinemaInputSystem(
 
             if (!playing) continue
 
-            // 4. 播放态下按钮无论播控栏是否开启均即时生效（HUD 面板已限定仅 Trigger 点击，A/X 绝不冲突！）
-            if (controller.isPressed(ButtonBits.ButtonA)) {
+            // 4. 播放态下未悬停可见播控/抽屉面板时按钮即时生效（悬停面板时交由 SDK 默认 clickButtons 原生点击，绝不双触发）
+            if (!hoveringAnyPlayerPanel && controller.isPressed(ButtonBits.ButtonA)) {
                 onPlayPause()
                 return
             }
 
-            if (controller.isPressed(ButtonBits.ButtonX)) {
+            if (!hoveringAnyPlayerPanel && controller.isPressed(ButtonBits.ButtonX)) {
                 onToggleHud()
                 return
             }
@@ -328,25 +398,67 @@ class CinemaInputSystem(
             }
         }
 
-        // 6. 驱动 4XVR 风格摇杆状态机（±15s 短拨 / 长按微进度悬浮预览 / 1% 精细音量 + 粘性轴锁防串轴）
+        // 6. 播放态连续输入状态机：手追模式驱动捏合虚拟摇杆，手柄模式驱动 4XVR 模拟摇杆
         if (playing) {
             val (posMs, durMs) = getPlaybackClock()
-            val action = thumbstickController.tick(
-                horizDir = if (anyControllerHasActiveStick) combinedHorizDir else 0,
-                vertDir = if (anyControllerHasActiveStick) combinedVertDir else 0,
-                nowMs = now,
-                currentPositionMs = posMs,
-                durationMs = durMs,
-                allowHorizontal = allowHorizCombined,
-                allowVertical = allowVertCombined
-            )
-            when (action) {
-                ThumbstickPlaybackAction.None -> Unit
-                is ThumbstickPlaybackAction.QuickSeek -> onSeekStep(action.deltaMs)
-                is ThumbstickPlaybackAction.MicroScrubPreview -> onMicroScrubUpdate(action.state)
-                is ThumbstickPlaybackAction.MicroScrubCommit -> onMicroScrubCommit(action.targetPositionMs)
-                ThumbstickPlaybackAction.MicroScrubCancel -> onMicroScrubCancel()
-                is ThumbstickPlaybackAction.VolumeStep -> onVolumeStep(action.deltaPercent)
+            if (handModeActive) {
+                if (trackedPinchPointerId != null && trackedHandEntity == null) {
+                    // 捏合中手势丢失追踪或触发系统手势（isActive 变为 false）：立即安全重置防微进度浮层卡死
+                    resetHandPinchAndCancelScrub()
+                } else {
+                    val selectedEntity = trackedHandEntity ?: pinchingHandEntity ?: fallbackHandEntity
+                    val selectedCtrl = trackedHandCtrl ?: pinchingHandCtrl ?: fallbackHandCtrl
+                    val selectedHoveringPanel = when {
+                        trackedHandEntity != null -> trackedHandHoveringAnyPanel
+                        pinchingHandEntity != null -> pinchingHandHoveringAnyPanel
+                        else -> fallbackHandHoveringAnyPanel
+                    }
+                    if (selectedEntity != null && selectedCtrl != null) {
+                        val isPinching = selectedCtrl.isDown(HAND_INDEX_PINCH_BITS)
+                        val aim = selectedEntity.tryGetComponent<Transform>()?.transform?.forward()
+                        val (aimYawDeg, aimPitchDeg) = if (aim != null) {
+                            directionToYawPitchDeg(aim.x, aim.y, aim.z)
+                        } else {
+                            Float.NaN to Float.NaN
+                        }
+                        val action = handPinchDragController.tick(
+                            isPinching = isPinching,
+                            pointerId = selectedEntity.id,
+                            aimYawDeg = aimYawDeg,
+                            aimPitchDeg = aimPitchDeg,
+                            nowMs = now,
+                            currentPositionMs = posMs,
+                            durationMs = durMs,
+                            canStartNewPinch = !selectedHoveringPanel
+                        )
+                        when (action) {
+                            HandPinchDragAction.None -> Unit
+                            HandPinchDragAction.ToggleHud -> onToggleHud()
+                            is HandPinchDragAction.MicroScrubPreview -> onMicroScrubUpdate(action.state)
+                            is HandPinchDragAction.MicroScrubCommit -> onMicroScrubCommit(action.targetPositionMs)
+                            HandPinchDragAction.MicroScrubCancel -> onMicroScrubCancel()
+                            is HandPinchDragAction.VolumeStep -> onVolumeStep(action.deltaPercent)
+                        }
+                    }
+                }
+            } else {
+                val action = thumbstickController.tick(
+                    horizDir = if (anyControllerHasActiveStick) combinedHorizDir else 0,
+                    vertDir = if (anyControllerHasActiveStick) combinedVertDir else 0,
+                    nowMs = now,
+                    currentPositionMs = posMs,
+                    durationMs = durMs,
+                    allowHorizontal = allowHorizCombined,
+                    allowVertical = allowVertCombined
+                )
+                when (action) {
+                    ThumbstickPlaybackAction.None -> Unit
+                    is ThumbstickPlaybackAction.QuickSeek -> onSeekStep(action.deltaMs)
+                    is ThumbstickPlaybackAction.MicroScrubPreview -> onMicroScrubUpdate(action.state)
+                    is ThumbstickPlaybackAction.MicroScrubCommit -> onMicroScrubCommit(action.targetPositionMs)
+                    ThumbstickPlaybackAction.MicroScrubCancel -> onMicroScrubCancel()
+                    is ThumbstickPlaybackAction.VolumeStep -> onVolumeStep(action.deltaPercent)
+                }
             }
         }
 
@@ -359,6 +471,12 @@ class CinemaInputSystem(
 
     private fun resetThumbstickAndCancelScrub() {
         if (thumbstickController.reset()) {
+            onMicroScrubCancel()
+        }
+    }
+
+    private fun resetHandPinchAndCancelScrub() {
+        if (handPinchDragController.reset()) {
             onMicroScrubCancel()
         }
     }
@@ -493,6 +611,8 @@ class CinemaInputSystem(
 
     companion object {
         private val GRIP_BITS = ButtonBits.ButtonSqueezeL or ButtonBits.ButtonSqueezeR
+        // SDK 0.15.0 HandsHSR::update 将左手食指捏合映射为 ButtonX、右手食指捏合映射为 ButtonA
+        private val HAND_INDEX_PINCH_BITS = ButtonBits.ButtonA or ButtonBits.ButtonX
         private val THUMB_UP_BITS = ButtonBits.ButtonThumbLU or ButtonBits.ButtonThumbRU
         private val THUMB_DOWN_BITS = ButtonBits.ButtonThumbLD or ButtonBits.ButtonThumbRD
         private val THUMB_LEFT_BITS = ButtonBits.ButtonThumbLL or ButtonBits.ButtonThumbRL

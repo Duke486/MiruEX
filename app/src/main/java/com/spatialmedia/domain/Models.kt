@@ -271,6 +271,65 @@ data class VideoColorConfig(
 }
 
 /**
+ * 实时近距自动对焦（Autofocus）舒适减压强度档位：
+ * - [comfortDistanceMeters]：触发近距减压的舒适视距阈值（更远的中远景严格静默归零）；
+ * - [reliefFactor]：超限视差减压比例（保留真实立体层次而非压扁成 2D）；
+ * - [maxReliefDeg]：动态单眼水平减压上限（度，严防过度推远导致背景发散外斜）。
+ */
+@Serializable
+enum class VrAutofocusStrength(
+    val label: String,
+    val comfortDistanceMeters: Float,
+    val reliefFactor: Float,
+    val maxReliefDeg: Float
+) {
+    SOFT(
+        label = "柔和",
+        comfortDistanceMeters = 0.50f,
+        reliefFactor = 0.60f,
+        maxReliefDeg = 4.0f
+    ),
+    STANDARD(
+        label = "标准",
+        comfortDistanceMeters = 0.62f,
+        reliefFactor = 0.70f,
+        maxReliefDeg = 6.0f
+    ),
+    STRONG(
+        label = "强力",
+        comfortDistanceMeters = 0.75f,
+        reliefFactor = 0.80f,
+        maxReliefDeg = 7.5f
+    )
+}
+
+/**
+ * 持久化全局近距自动对焦开关、舒适强度与调试遥测浮层配置。
+ */
+@Serializable
+data class VrAutofocusConfig(
+    val enabled: Boolean = false,
+    val strength: VrAutofocusStrength = VrAutofocusStrength.STANDARD,
+    val debugOverlayEnabled: Boolean = false
+)
+
+/**
+ * 近距自动对焦实时运行遥测快照（节流同步至 UI 状态徽章与调试面板，避免 60Hz 重组风暴）。
+ */
+data class VrStereoRuntimeSnapshot(
+    val autofocusOffsetDeg: Float = 0f,
+    val rawDisparityDeg: Float? = null,
+    val residualDisparityDeg: Float? = null,
+    val estimatedDistanceMeters: Float? = null,
+    val confidence: Float = 0f,
+    val matchedPatchCount: Int = 0,
+    val totalPatchCount: Int = 0,
+    val isReliefActive: Boolean = false,
+    val statusReason: String = "未开启",
+    val activeZone: String = ""
+)
+
+/**
  * 持久化空间字幕参数：
  * - [scaleFactor] 默认 `0.90f`（90%），确保位于视频前方的字幕层在立体视差与微曲面弧度下略小于视频层、边界内收不外溢；
  * - [fontSizeSp] 同时作用于文本字幕字号与 `libass` 相对字体倍率（`fontSizeSp / 24f`）。
@@ -421,10 +480,13 @@ data class AppSecretsConfig(
     val defaultUserAgent: String = ServerConfig.DEFAULT_USER_AGENT,
     val privacyPinHash: String = "",
     val controllerAntiDrift: ControllerAntiDriftConfig = ControllerAntiDriftConfig(),
+    val handMicrogesturesEnabled: Boolean = true,
+    val hideControllersDuringPlayback: Boolean = false,
     val embyPosterAspect: PosterCardAspect = PosterCardAspect.PORTRAIT,
     val videoColorConfig: VideoColorConfig = VideoColorConfig(),
     val subtitleTuningConfig: SubtitleTuningConfig = SubtitleTuningConfig(),
-    val cinemaDisplayConfig: CinemaDisplayConfig = CinemaDisplayConfig()
+    val cinemaDisplayConfig: CinemaDisplayConfig = CinemaDisplayConfig(),
+    val vrAutofocusConfig: VrAutofocusConfig = VrAutofocusConfig()
 ) {
     companion object {
         const val SEED_VOLC_ASR_RESOURCE_ID = "volc.seedasr.sauc.duration"
@@ -814,6 +876,7 @@ data class VoiceSearchUiState(
             phase == VoiceSearchPhase.FINALIZING
 }
 
+@Serializable
 data class LibraryLatestShelf(
     val library: MediaLibrary,
     val items: List<MediaItem>
