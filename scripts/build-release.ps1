@@ -1,7 +1,7 @@
 ﻿[CmdletBinding()]
 param(
-    [string]$Version = "1.1.1",
-    [int]$VersionCode = 3,
+    [string]$Version = "1.1.2",
+    [int]$VersionCode = 4,
     [switch]$SkipTests,
     [switch]$AllowUnsigned
 )

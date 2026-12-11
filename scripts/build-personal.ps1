@@ -2,8 +2,8 @@
 param(
     [ValidateSet("debug", "release")]
     [string]$BuildType = "debug",
-    [string]$Version = "1.1.1-personal",
-    [int]$VersionCode = 3,
+    [string]$Version = "1.1.2-personal",
+    [int]$VersionCode = 4,
     [switch]$Install,
     [switch]$Launch
 )

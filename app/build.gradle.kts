@@ -54,8 +54,8 @@ val injectedVolcResourceId = if (personalBuild) {
     "volc.seedasr.sauc.duration"
 }
 
-val resolvedVersionCode = providers.gradleProperty("appVersionCode").orNull?.trim()?.toIntOrNull() ?: 3
-val resolvedVersionName = providers.gradleProperty("appVersionName").orNull?.trim()?.takeIf { it.isNotEmpty() } ?: "1.1.1"
+val resolvedVersionCode = providers.gradleProperty("appVersionCode").orNull?.trim()?.toIntOrNull() ?: 4
+val resolvedVersionName = providers.gradleProperty("appVersionName").orNull?.trim()?.takeIf { it.isNotEmpty() } ?: "1.1.2"
 
 // Release 签名配置：优先读取未入 Git 的 keystore.properties，其次读取 CI 环境变量
 val keystoreProperties = loadPropertiesIfPresent("keystore.properties")

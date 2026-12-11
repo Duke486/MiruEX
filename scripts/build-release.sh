@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-VERSION="${1:-1.1.1}"
-VERSION_CODE="${2:-3}"
+VERSION="${1:-1.1.2}"
+VERSION_CODE="${2:-4}"
 SKIP_TESTS="${SKIP_TESTS:-false}"
 ALLOW_UNSIGNED="${ALLOW_UNSIGNED:-false}"
 

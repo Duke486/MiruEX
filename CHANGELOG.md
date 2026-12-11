@@ -2,6 +2,27 @@
 
 本文件记录 MiruEX 的所有正式公开发布版本。
 
+## [v1.1.2] - 2026-12-11
+
+聚焦 **架构模块化与空间热路径稳定性加固**、**隐私安全与局域网配置防护强化** 及 **开源许可 / TMDB 归属与品牌合规完善** 的正式维护版本。
+
+### 架构与运行稳定性加固
+- **状态管理模块化与 90Hz 热路径零分配优化**
+  - 将 `CinemaViewModel` 拆分为独立的状态模型（`CinemaUiState`）、状态归约（`CinemaStateReducers`）、会话缓存（`CinemaSessionCache`）与领域策略（`CinemaDomainPolicies`）模块，降低维护复杂度与重绘耦合。
+  - 消除 `SpatialEnvironment3DManager`、输入防漂移与摇杆轴滤波等空间渲染/输入热路径中的逐帧内存分配，进一步稳定 Quest 3 90Hz 帧时表现。
+- **媒体源、刮削与播放内核边界加固**
+  - 强化 Emby、WebDAV、NFO、STRM、TMDB/AI 刮削、OkHttp 重定向/UA 拦截器、ASS 字幕引擎及容器 VR 元数据检测的异常边界处理，并大幅扩充全模块 JVM 单元测试覆盖率。
+  - 收紧 `proguard-rules.pro` 精准保留规则，在 Release 构建自动裁剪调试级 `Log.v/d/i`，并在发布脚本中增加 APK 解压条目级零密钥扫描校验。
+
+### 安全、隐私与合规完善
+- **隐私锁与局域网导入安全加固**
+  - `PrivacyLockHelper` 升级为 **PBKDF2WithHmacSHA256（100,000 次迭代 + 16 字节随机盐，`v2` 格式）**，同时完整向下兼容历史 `v1` 密码哈希，老用户无缝升级解锁。
+  - `LanConfigServer` 对全部 `POST /api/config` 请求统一强制校验会话安全令牌，并在隐私锁未解锁时禁止通过局域网接口覆盖已上锁的媒体源配置。
+  - 新增 `network_security_config.xml`，在完整保留局域网/自建 HTTP 媒体源兼容性的同时，强制对 TMDB、火山引擎与 OpenAI 域名的公网通信仅允许 HTTPS；补齐 `android.hardware.microphone` 可选硬件声明。
+- **开源许可、TMDB 归属与品牌统一**
+  - 新增仓库与 APK 内置第三方开源许可声明（`THIRD_PARTY_NOTICES.md` / `THIRD_PARTY_NOTICES.txt`）与 Meta Spatial SDK 链接例外声明（`LICENSE-EXCEPTION.md`），在设置页内新增隐私说明、TMDB 官方合规归属声明与开源许可摘要。
+  - 统一应用内界面、局域网导入页、默认 `User-Agent`、Emby 客户端标识与脱敏诊断日志为 `MiruEX` 品牌标识，更新全套展示截图为原创无版权示例画面。
+
 ## [v1.1.1] - 2026-12-10
 
 聚焦 **空间生命周期与播放稳定性**、**安全与隐私锁加固** 及 **Quest 3 90Hz 渲染与大库性能优化** 的全面稳定性维护版本。

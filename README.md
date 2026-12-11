@@ -84,7 +84,7 @@
 1. 前往 [Releases](https://github.com/Duke486/MiruEX/releases/latest) 下载正式签名的 `MiruEX-v*.apk`，可搭配同名 `.sha256` 文件校验完整性。
 2. 通过 SideQuest、Meta Quest Developer Hub 或 ADB 安装到头显：
    ```powershell
-   adb install -r MiruEX-v1.1.1-quest-release.apk
+   adb install -r MiruEX-v1.1.2-quest-release.apk
    ```
 3. 在 Quest 应用库右上角切换到 **未知来源** 打开 **MiruEX**，进入左侧 **设置 → 局域网网页导入**，在同一 Wi-Fi 下用手机或电脑浏览器填好 Emby 或 WebDAV 信息就能开始看片。
 
@@ -107,13 +107,13 @@
 .\scripts\generate-keystore.ps1
 
 # 执行安全检查、全量测试并生成签名 Release APK 与校验文件，输出位于 dist/
-.\scripts\build-release.ps1 -Version "1.1.1" -VersionCode 3
+.\scripts\build-release.ps1 -Version "1.1.2" -VersionCode 4
 ```
 
 Linux / macOS：
 
 ```bash
-./scripts/build-release.sh 1.1.1 3
+./scripts/build-release.sh 1.1.2 4
 ```
 
 **自用设备注入本地密钥：**
