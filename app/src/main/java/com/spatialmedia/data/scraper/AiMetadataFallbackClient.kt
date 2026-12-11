@@ -94,6 +94,16 @@ private data class ChatUsage(
 )
 
 /**
+ * AI 批量推理详细结果：区分「AI 已正常评估但无命中」与「网络/鉴权失败或配额跳过」，
+ * 防止后续增量扫库把早就由 AI 判断过的影片反复重复送给 AI 消耗 Token。
+ */
+data class AiBatchInferenceResult(
+    val suggestions: Map<String, AiParsedSuggestion>,
+    val evaluatedIds: Set<String>,
+    val skippedByQuota: Boolean = false
+)
+
+/**
  * OpenAI Chat Completions 兼容协议的 AI 元数据兜底客户端。
  *
  * 特性：
@@ -186,12 +196,32 @@ class AiMetadataFallbackClient(
      * 批量推理低置信度/未命中媒体的真实片名与类型。
      * 自动按 `maxBatchSize`（默认 15）分批，超每日 Token 上限或请求异常时安全降级跳过。
      */
-    suspend fun inferMetadataBatch(inputs: List<AiFallbackInput>): Map<String, AiParsedSuggestion> {
-        if (inputs.isEmpty()) return emptyMap()
+    suspend fun inferMetadataBatch(inputs: List<AiFallbackInput>): Map<String, AiParsedSuggestion> =
+        inferMetadataBatchDetailed(inputs).suggestions
+
+    /**
+     * 批量推理低置信度/未命中媒体并返回详细评估集合（`evaluatedIds` 仅包含 HTTP 2xx 且响应成功解析的批次）。
+     */
+    suspend fun inferMetadataBatchDetailed(inputs: List<AiFallbackInput>): AiBatchInferenceResult {
+        if (inputs.isEmpty()) {
+            return AiBatchInferenceResult(
+                suggestions = emptyMap(),
+                evaluatedIds = emptySet(),
+                skippedByQuota = false
+            )
+        }
         val config = configProvider()
-        if (!config.isConfigured) return emptyMap()
+        if (!config.isConfigured) {
+            return AiBatchInferenceResult(
+                suggestions = emptyMap(),
+                evaluatedIds = emptySet(),
+                skippedByQuota = false
+            )
+        }
 
         val aggregated = linkedMapOf<String, AiParsedSuggestion>()
+        val evaluatedIds = linkedSetOf<String>()
+        var skippedByQuota = false
         val batches = inputs.chunked(maxBatchSize)
 
         for (batch in batches) {
@@ -214,13 +244,14 @@ class AiMetadataFallbackClient(
             }
 
             if (reservedDateKey == null) {
+                skippedByQuota = true
                 logger?.log(TAG, "AI 每日 Token 预算已达上限，自动跳过本批次（共 ${batch.size} 项）")
                 break
             }
 
             var reconciled = false
             try {
-                val (batchResult, actualTokens) = executeSingleBatch(
+                val (batchResult, actualTokens, succeeded) = executeSingleBatch(
                     config = config,
                     userPrompt = userPrompt,
                     estimatedPromptTokens = estimatedPromptTokens
@@ -242,6 +273,13 @@ class AiMetadataFallbackClient(
                         reconciled = true
                     }
                 }
+                if (succeeded) {
+                    batch.forEach { input ->
+                        if (input.id.isNotBlank()) {
+                            evaluatedIds += input.id
+                        }
+                    }
+                }
                 batchResult.forEach { suggestion ->
                     if (suggestion.id.isNotBlank() && suggestion.title.isNotBlank()) {
                         aggregated[suggestion.id] = suggestion
@@ -261,14 +299,18 @@ class AiMetadataFallbackClient(
             }
         }
 
-        return aggregated
+        return AiBatchInferenceResult(
+            suggestions = aggregated,
+            evaluatedIds = evaluatedIds,
+            skippedByQuota = skippedByQuota
+        )
     }
 
     private suspend fun executeSingleBatch(
         config: AiClientConfig,
         userPrompt: String,
         estimatedPromptTokens: Int
-    ): Pair<List<AiParsedSuggestion>, Int?> {
+    ): Triple<List<AiParsedSuggestion>, Int?, Boolean> {
         val endpointUrl = resolveCompletionsEndpoint(config.baseUrl)
         val payload = json.encodeToString(
             ChatCompletionsRequest(
@@ -311,7 +353,7 @@ class AiMetadataFallbackClient(
             } finally {
                 cancelHandle?.dispose()
             }
-        } ?: return emptyList<AiParsedSuggestion>() to null
+        } ?: return Triple(emptyList(), null, false)
 
         return try {
             val parsedResponse = json.decodeFromString<ChatCompletionsResponse>(responseText)
@@ -319,11 +361,11 @@ class AiMetadataFallbackClient(
             val actualTokens = parsedResponse.usage?.totalTokens?.takeIf { it > 0 }
                 ?: (estimatedPromptTokens + estimateTokens(content))
 
-            parseSuggestionsFromContent(content) to actualTokens
+            Triple(parseSuggestionsFromContent(content), actualTokens, true)
         } catch (e: Exception) {
             if (e is CancellationException) throw e
             logger?.log(TAG, "AI 兜底响应 JSON 解析失败，已自动降级", e)
-            emptyList<AiParsedSuggestion>() to null
+            Triple(emptyList(), null, false)
         }
     }
 

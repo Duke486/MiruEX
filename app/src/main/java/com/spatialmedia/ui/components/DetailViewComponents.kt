@@ -137,8 +137,13 @@ private val MediaPartCardScrimBrush = Brush.verticalGradient(
     1.0f to Color(0xBD080B12)
 )
 
+private val DetailInfoCardShape = RoundedCornerShape(26.dp)
+private val MediaPartCardShape = RoundedCornerShape(22.dp)
+private val DetailRelatedCardShape = RoundedCornerShape(18.dp)
+private val EpisodeCompactCellShape = RoundedCornerShape(14.dp)
+
 /**
- * Apple TV+ / visionOS 沉浸式影院详情页：
+ * 沉浸式影院详情页：
  * - 全幅圆润背景剧照配以丝滑深烟熏暗角过渡，突出影片原色与编辑级排版；
  * - 零卸载底层片库列表，返回瞬间精准还原滚动位置；
  * - 支持纯白胶囊主播放、从头播放、WebDAV 换源匹配（保留 NativeSettingsField 输入法稳定）与三视图分集浏览。
@@ -276,7 +281,7 @@ internal fun ItemDetailView(
             verticalArrangement = Arrangement.spacedBy(if (isStandaloneMedia) 32.dp else 28.dp)
         ) {
             // 顶部占位栏（左侧留空给始终固定在统一左上角坐标的返回按钮，右侧展示作品来源与看完状态）
-            item(key = "detail_top_bar") {
+            item(key = "detail_top_bar", contentType = "detail_top_bar") {
                 val handMode = LocalHandTrackingActive.current
                 Row(
                     modifier = Modifier
@@ -347,8 +352,8 @@ internal fun ItemDetailView(
                 }
             }
 
-            // Apple TV+ 电影级主视觉：单影片放大海报与标题呼吸感，剧集保持高挑比例与选集无缝衔接
-            item(key = "detail_hero") {
+            // 电影级主视觉：单影片放大海报与标题呼吸感，剧集保持高挑比例与选集无缝衔接
+            item(key = "detail_hero", contentType = "detail_hero") {
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     horizontalArrangement = Arrangement.spacedBy(if (isStandaloneMedia) 44.dp else 38.dp),
@@ -524,9 +529,11 @@ internal fun ItemDetailView(
                         val focusedEpisode = remember(episodes, focusedEpisodeId) {
                             focusedEpisodeId?.let { id -> episodes.firstOrNull { it.id == id } }
                         }
-                        val primaryEpisode = focusedEpisode
-                            ?: episodes.firstOrNull { !it.played }
-                            ?: episodes.firstOrNull()
+                        val primaryEpisode = remember(episodes, focusedEpisode) {
+                            focusedEpisode
+                                ?: episodes.firstOrNull { !it.played }
+                                ?: episodes.firstOrNull()
+                        }
                         val hasProgress = when {
                             item.type == MediaType.SERIES && primaryEpisode != null -> primaryEpisode.positionMs > 0L
                             hasMultiParts && primaryPart != null -> primaryPart.item.positionMs > 0L
@@ -652,7 +659,7 @@ internal fun ItemDetailView(
 
             // 平权多 CD / 多分段选盘区（VR 多 CD 影片核心体验：CD1 / CD2 / CD3 完全平等，类选集一键直播与连播）
             if (hasMultiParts) {
-                item(key = "media_parts_selector") {
+                item(key = "media_parts_selector", contentType = "media_parts_selector") {
                     MediaPartsSelectorSection(
                         parts = detailParts,
                         parentItem = item,
@@ -663,7 +670,7 @@ internal fun ItemDetailView(
 
             // 电影 / 独立视频：剧情简介 + 结构化媒体信息（支持按 CD 切换查看编码详情）
             if (isStandaloneMedia) {
-                item(key = "standalone_info_grid") {
+                item(key = "standalone_info_grid", contentType = "standalone_info_grid") {
                     StandaloneMediaShowcaseSection(
                         item = item,
                         techBadges = techBadges,
@@ -677,7 +684,7 @@ internal fun ItemDetailView(
 
                 val inspectedItem = detailParts.firstOrNull { it.item.id == inspectedPartId }?.item ?: item
                 if (inspectedItem.mediaSources.isNotEmpty() || !inspectedItem.filePath.isNullOrBlank()) {
-                    item(key = "media_technical_info") {
+                    item(key = "media_technical_info", contentType = "media_technical_info") {
                         MediaInfoSection(
                             inspectedItem = inspectedItem,
                             parts = detailParts,
@@ -691,7 +698,7 @@ internal fun ItemDetailView(
             // 剧集分季胶囊 + 三视图分段胶囊 + 悬浮分集卡片
             if (item.type == MediaType.SERIES) {
                 if (seasons.isNotEmpty() || episodes.isNotEmpty()) {
-                    item(key = "season_selector") {
+                    item(key = "season_selector", contentType = "season_selector") {
                         Column(verticalArrangement = Arrangement.spacedBy(14.dp)) {
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -729,7 +736,11 @@ internal fun ItemDetailView(
                                         modifier = Modifier.weight(1f),
                                         horizontalArrangement = Arrangement.spacedBy(10.dp)
                                     ) {
-                                        items(seasons, key = { it.id }) { season ->
+                                        items(
+                                            items = seasons,
+                                            key = { it.id },
+                                            contentType = { "season_tab" }
+                                        ) { season ->
                                             SeasonCapsuleTab(
                                                 season = season,
                                                 selected = season.id == selectedSeasonId,
@@ -751,7 +762,7 @@ internal fun ItemDetailView(
                 }
 
                 if (isLoading && episodes.isEmpty()) {
-                    item(key = "episodes_loading") {
+                    item(key = "episodes_loading", contentType = "episodes_loading") {
                         Box(
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -769,7 +780,8 @@ internal fun ItemDetailView(
                         EpisodeViewMode.GRID -> {
                             items(
                                 items = episodeGridRows,
-                                key = { row -> "ep_grid_${row.first().id}" }
+                                key = { row -> "ep_grid_${row.first().id}" },
+                                contentType = { "episode_grid_row" }
                             ) { rowItems ->
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -791,7 +803,11 @@ internal fun ItemDetailView(
                         }
 
                         EpisodeViewMode.LIST -> {
-                            items(episodes, key = { "ep_list_${it.id}" }) { episode ->
+                            items(
+                                items = episodes,
+                                key = { "ep_list_${it.id}" },
+                                contentType = { "episode_list_card" }
+                            ) { episode ->
                                 EpisodeCinemaCard(
                                     episode = episode,
                                     isFocused = episode.id == focusedEpisodeId,
@@ -803,7 +819,8 @@ internal fun ItemDetailView(
                         EpisodeViewMode.COMPACT -> {
                             items(
                                 items = episodeCompactRows,
-                                key = { row -> "ep_matrix_${row.first().id}" }
+                                key = { row -> "ep_matrix_${row.first().id}" },
+                                contentType = { "episode_compact_row" }
                             ) { rowItems ->
                                 Row(
                                     modifier = Modifier.fillMaxWidth(),
@@ -829,7 +846,7 @@ internal fun ItemDetailView(
 
             // 所属合集（BoxSet）：横向卡片列表，点击可展开合集浏览全部作品
             if (detailCollections.isNotEmpty()) {
-                item(key = "detail_collections_section") {
+                item(key = "detail_collections_section", contentType = "detail_collections_section") {
                     ItemCollectionsSection(
                         collections = detailCollections,
                         onOpenCollection = onOpenCollection
@@ -839,7 +856,7 @@ internal fun ItemDetailView(
 
             // 其他类似（Similar）：横向推荐列表，点击推入详情栈并支持逐级返回
             if (detailSimilarItems.isNotEmpty()) {
-                item(key = "detail_similar_section") {
+                item(key = "detail_similar_section", contentType = "detail_similar_section") {
                     SimilarItemsSection(
                         items = detailSimilarItems,
                         posterAspect = posterAspect,
@@ -848,7 +865,7 @@ internal fun ItemDetailView(
                 }
             }
 
-            item(key = "detail_bottom_spacer") {
+            item(key = "detail_bottom_spacer", contentType = "detail_bottom_spacer") {
                 Spacer(modifier = Modifier.height(64.dp))
             }
         }
@@ -884,7 +901,7 @@ private fun StandaloneMediaShowcaseSection(
     detectedFormatLabel: String,
     isWebDavSource: Boolean
 ) {
-    val cardShape = RoundedCornerShape(26.dp)
+    val cardShape = DetailInfoCardShape
     val safeFileName = remember(item.filePath) {
         item.filePath
             ?.trim()
@@ -1483,7 +1500,6 @@ private fun EpisodeStillGridCard(
 ) {
     val hoverState = rememberSpatialHoverState()
     val hovered = hoverState.isHovered
-    val pressed = hoverState.isPressed
     val progress = if (episode.runtimeTicks > 0L) {
         (episode.playbackPositionTicks.toFloat() / episode.runtimeTicks).coerceIn(0f, 1f)
     } else {
@@ -1506,8 +1522,7 @@ private fun EpisodeStillGridCard(
                 .fillMaxWidth()
                 .aspectRatio(16f / 9f)
                 .spatialHoverLift(
-                    hovered = hovered,
-                    pressed = pressed,
+                    hoverState = hoverState,
                     liftDp = 5.dp,
                     hoverScale = 1.032f,
                     pressedScale = 0.975f,
@@ -1515,14 +1530,13 @@ private fun EpisodeStillGridCard(
                 )
                 .clip(cardShape)
                 .background(SpatialPalette.ElevatedGlass)
-                .border(
-                    width = when {
-                        hovered -> 1.5.dp
-                        isFocused -> 2.dp
-                        else -> 0.9.dp
-                    },
-                    brush = if (hovered || isFocused) SpatialPalette.FocusRimBrush else SpatialPalette.GlassRimBrush,
-                    shape = cardShape
+                .spatialHoverBorderAndSheen(
+                    hoverState = hoverState,
+                    shape = cardShape,
+                    selected = isFocused,
+                    drawSheen = true,
+                    normalBorderWidth = 0.9.dp,
+                    focusedBorderWidth = if (isFocused && !hovered) 2.dp else 1.5.dp
                 )
         ) {
             val episodeThumbModel = rememberBoundedImageRequest(episode.primaryImageUrl, 384, 216)
@@ -1554,14 +1568,6 @@ private fun EpisodeStillGridCard(
                         if (hovered) EpisodeStillHoveredScrimBrush else EpisodeStillNormalScrimBrush
                     )
             )
-
-            if (hovered) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(SpatialPalette.CardHoverSheenBrush)
-                )
-            }
 
             Row(
                 modifier = Modifier
@@ -1718,7 +1724,7 @@ private fun EpisodeCompactMatrixCell(
     } else {
         0f
     }
-    val cellShape = RoundedCornerShape(14.dp)
+    val cellShape = EpisodeCompactCellShape
     val bgColor = when {
         pressed -> SpatialPalette.PressedGlass
         hovered || isFocused -> SpatialPalette.PrimaryButtonBg
@@ -1848,7 +1854,7 @@ private fun MediaPartsSelectorSection(
             )
         }
 
-        val rows = parts.chunked(columns)
+        val rows = remember(parts, columns) { parts.chunked(columns) }
         Column(verticalArrangement = Arrangement.spacedBy(18.dp)) {
             rows.forEach { rowItems ->
                 Row(
@@ -1882,7 +1888,7 @@ private fun MediaPartEqualCard(
     val hoverState = rememberSpatialHoverState()
     val hovered = hoverState.isHovered
     val pressed = hoverState.isPressed
-    val cardShape = RoundedCornerShape(22.dp)
+    val cardShape = MediaPartCardShape
     val partItem = part.item
     val imageUrl = partItem.thumbImageUrl
         ?: partItem.backdropImageUrl
@@ -2115,7 +2121,7 @@ private fun MediaInfoSection(
     selectedPartId: String,
     onSelectPart: (String) -> Unit
 ) {
-    val cardShape = RoundedCornerShape(26.dp)
+    val cardShape = DetailInfoCardShape
     val primarySource: MediaSourceInfo? = inspectedItem.mediaSources.firstOrNull()
     val displayPath = remember(primarySource?.path, inspectedItem.filePath) {
         MediaPartHelper.sanitizePathForDisplay(primarySource?.path ?: inspectedItem.filePath)
@@ -2195,18 +2201,20 @@ private fun MediaInfoSection(
                         overflow = TextOverflow.Ellipsis
                     )
                 }
-                val summaryItems = buildList {
-                    primarySource?.container?.trim()?.takeIf { it.isNotEmpty() }?.let {
-                        add(it.uppercase(Locale.US))
-                    }
-                    primarySource?.sizeBytes?.takeIf { it > 0L }?.let {
-                        add(formatBytesReadable(it))
-                    }
-                    primarySource?.bitrate?.takeIf { it > 0L }?.let {
-                        add(formatBitrateReadable(it))
-                    }
-                    formatDateCreatedReadable(inspectedItem.dateCreated)?.let {
-                        add("添加于 $it")
+                val summaryItems = remember(primarySource, inspectedItem.dateCreated) {
+                    buildList {
+                        primarySource?.container?.trim()?.takeIf { it.isNotEmpty() }?.let {
+                            add(it.uppercase(Locale.US))
+                        }
+                        primarySource?.sizeBytes?.takeIf { it > 0L }?.let {
+                            add(formatBytesReadable(it))
+                        }
+                        primarySource?.bitrate?.takeIf { it > 0L }?.let {
+                            add(formatBitrateReadable(it))
+                        }
+                        formatDateCreatedReadable(inspectedItem.dateCreated)?.let {
+                            add("添加于 $it")
+                        }
                     }
                 }
                 if (summaryItems.isNotEmpty()) {
@@ -2455,7 +2463,11 @@ private fun ItemCollectionsSection(
         }
 
         LazyRow(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
-            items(collections, key = { "col_${it.id}" }) { collection ->
+            items(
+                items = collections,
+                key = { "col_${it.id}" },
+                contentType = { "detail_collection_card" }
+            ) { collection ->
                 DetailRelatedCard(
                     item = collection,
                     widthDp = 240,
@@ -2500,7 +2512,11 @@ private fun SimilarItemsSection(
         }
 
         LazyRow(horizontalArrangement = Arrangement.spacedBy(18.dp)) {
-            items(items, key = { "sim_${it.id}" }) { similar ->
+            items(
+                items = items,
+                key = { "sim_${it.id}" },
+                contentType = { "detail_similar_card" }
+            ) { similar ->
                 DetailRelatedCard(
                     item = similar,
                     widthDp = cardWidth,
@@ -2527,7 +2543,7 @@ private fun DetailRelatedCard(
     val hoverState = rememberSpatialHoverState()
     val hovered = hoverState.isHovered
     val pressed = hoverState.isPressed
-    val shape = RoundedCornerShape(18.dp)
+    val shape = DetailRelatedCardShape
     val imageUrl = imageUrlOverride ?: item.thumbImageUrl ?: item.primaryImageUrl ?: item.backdropImageUrl
     val reqW = (widthDp * 2).coerceIn(320, 560)
     val reqH = (reqW / aspectRatio).roundToInt().coerceIn(220, 560)
@@ -2731,7 +2747,11 @@ internal fun CollectionDetailOverlay(
                     horizontalArrangement = Arrangement.spacedBy(18.dp),
                     verticalArrangement = Arrangement.spacedBy(20.dp)
                 ) {
-                    gridItems(items, key = { "col_item_${it.id}" }) { child ->
+                    gridItems(
+                        items = items,
+                        key = { "col_item_${it.id}" },
+                        contentType = { "collection_grid_card" }
+                    ) { child ->
                         DetailRelatedCard(
                             item = child,
                             widthDp = when (posterAspect) {

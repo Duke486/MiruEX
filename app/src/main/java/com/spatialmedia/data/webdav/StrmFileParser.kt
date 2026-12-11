@@ -7,7 +7,7 @@ import java.nio.charset.StandardCharsets
  * `.strm` 文件解析结果：
  * - [primaryUrl] 为首个有效流媒体地址（通常是 AList / OpenList / CloudDrive2 / 网盘 302 入口或直链）；
  * - [fallbackUrls] 为多行 `.strm` 中其余备用地址；
- * - [inlineHeaders] 为 Kodi / Infuse 风格 `url|User-Agent=...&Referer=...` 管道尾缀声明的请求头；
+ * - [inlineHeaders] 为标准 `url|User-Agent=...&Referer=...` 管道尾缀声明的请求头；
  * - [userAgentOverride] 为管道头中显式指定的 `User-Agent`（若存在则优先覆盖服务器默认 UA）。
  */
 data class ParsedStrmTarget(
@@ -23,7 +23,7 @@ data class ParsedStrmTarget(
  * 工业级 `.strm` 文本解析器（零 Android 原生依赖，纯 Kotlin 可直测）：
  * - 自动剥离 UTF-8 BOM、空行与 `#` / `;` 注释行（兼容 `#EXTM3U` / `#EXTINF`）；
  * - 兼容绝对 `http://` / `https://` URL 与 WebDAV 相对路径（`/path/video.mkv`、`../video.mkv`、`video.mkv`）；
- * - 兼容 Kodi/Infuse 管道头语法 `https://host/file.mkv|User-Agent=MyUA&Referer=https://ref.example/`；
+ * - 兼容标准管道头语法 `https://host/file.mkv|User-Agent=MyUA&Referer=https://ref.example/`；
  * - 安全百分号编码原始未转义空格与中文/Unicode 字符，绝不二次转义既有 `%XX` 序列或破坏查询参数。
  */
 object StrmFileParser {

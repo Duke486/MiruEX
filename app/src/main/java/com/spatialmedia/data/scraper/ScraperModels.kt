@@ -15,7 +15,7 @@ enum class MetadataSource {
 }
 
 /**
- * Infuse 风格文件名与目录上下文的确定性解析结果。
+ * 标准媒体库文件名与目录上下文的确定性解析结果。
  */
 @Serializable
 data class ParsedMediaFilename(
@@ -53,7 +53,10 @@ data class ScrapedMetadata(
     val mediaBadges: List<String> = emptyList(),
     val source: MetadataSource = MetadataSource.FILENAME,
     val confidence: Float = 0f,
-    val isManualOverride: Boolean = false
+    val isManualOverride: Boolean = false,
+    val scrapeSignature: String = "",
+    val tmdbAttempted: Boolean = false,
+    val aiAttempted: Boolean = false
 )
 
 /**
@@ -160,7 +163,9 @@ data class LocalMetadataHint(
 data class ScrapeTarget(
     val itemId: String,
     val relativePath: String,
-    val localMetadata: LocalMetadataHint? = null
+    val localMetadata: LocalMetadataHint? = null,
+    val scrapeSignature: String = "",
+    val skipTmdbL2: Boolean = false
 )
 
 /**

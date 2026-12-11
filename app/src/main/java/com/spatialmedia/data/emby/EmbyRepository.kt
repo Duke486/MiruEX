@@ -253,7 +253,11 @@ class EmbyRepository(
 
     override suspend fun getEpisodes(seriesId: String, seasonId: String): Result<List<Episode>> = safeCall {
         val response = apiClient.getEpisodes(seriesId = seriesId, seasonId = seasonId)
-        response.items.map { dto ->
+        response.items
+            .filterNot { dto ->
+                dto.isMissing || dto.locationType.equals("Virtual", ignoreCase = true)
+            }
+            .map { dto ->
             val primaryTag = dto.imageTags["Primary"]
             Episode(
                 id = dto.id,

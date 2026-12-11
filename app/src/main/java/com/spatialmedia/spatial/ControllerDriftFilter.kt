@@ -2,6 +2,7 @@ package com.spatialmedia.spatial
 
 import com.spatialmedia.domain.ControllerAntiDriftConfig
 import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.hypot
 
 /**
@@ -30,21 +31,21 @@ object ControllerDriftFilter {
     // PanelScrollState 在 90Hz 下满偏约 22.5 * 0.0111 ≈ 0.25f，用作未收到 onPointerEvent 时的兜底归一化基准
     private const val NOMINAL_FULL_SCROLL_DELTA = 0.26f
 
+    /**
+     * 不可变模拟摇杆采样快照：通过 [AtomicReference] 原子发布，90Hz 渲染线程与 UI 线程全程无锁读取且零字段撕裂。
+     */
     data class AnalogStickSample(
-        @Volatile var x: Float,
-        @Volatile var y: Float,
-        @Volatile var magnitude: Float,
-        @Volatile var timestampMs: Long
-    ) {
-        @Volatile
-        internal var active: Boolean = true
-    }
+        val x: Float,
+        val y: Float,
+        val magnitude: Float,
+        val timestampMs: Long
+    )
 
     private class PlaybackHandGuard {
-        var lastRawMask: Int = 0
+        @Volatile var lastRawMask: Int = 0
         var activeSinceMs: Long = 0L
-        var stuckUntilNeutral: Boolean = false
-        var needsEntryCheck: Boolean = false
+        @Volatile var stuckUntilNeutral: Boolean = false
+        @Volatile var needsEntryCheck: Boolean = false
 
         fun reset(checkStuckOnNextTick: Boolean) {
             lastRawMask = 0
@@ -59,7 +60,7 @@ object ControllerDriftFilter {
 
     private val monotonicOriginNs: Long = System.nanoTime()
     private val entityHandMap = ConcurrentHashMap<Int, Boolean>() // entityId.toInt() -> isLeftHand
-    private val latestAnalogSamples = ConcurrentHashMap<Int, AnalogStickSample>()
+    private val latestAnalogSamples = ConcurrentHashMap<Int, AtomicReference<AnalogStickSample?>>()
 
     private val leftPlaybackGuard = PlaybackHandGuard()
     private val rightPlaybackGuard = PlaybackHandGuard()
@@ -92,32 +93,19 @@ object ControllerDriftFilter {
         val sy = if (scrollY.isFinite()) scrollY.coerceIn(-1f, 1f) else 0f
         val mag = hypot(sx.toDouble(), sy.toDouble()).toFloat().coerceIn(0f, 1f)
         val deviceId = entityId.toInt()
-        val existingSample = latestAnalogSamples[deviceId]
-        if (existingSample != null) {
-            synchronized(existingSample) {
-                existingSample.x = sx
-                existingSample.y = sy
-                existingSample.magnitude = mag
-                existingSample.timestampMs = nowMs
-                existingSample.active = true
-            }
+        val snapshot = AnalogStickSample(
+            x = sx,
+            y = sy,
+            magnitude = mag,
+            timestampMs = nowMs
+        )
+        val existingSlot = latestAnalogSamples[deviceId]
+        if (existingSlot != null) {
+            existingSlot.set(snapshot)
         } else {
-            val created = AnalogStickSample(
-                x = sx,
-                y = sy,
-                magnitude = mag,
-                timestampMs = nowMs
-            )
-            val raced = latestAnalogSamples.putIfAbsent(deviceId, created)
-            if (raced != null) {
-                synchronized(raced) {
-                    raced.x = sx
-                    raced.y = sy
-                    raced.magnitude = mag
-                    raced.timestampMs = nowMs
-                    raced.active = true
-                }
-            }
+            val createdSlot = AtomicReference<AnalogStickSample?>(snapshot)
+            val racedSlot = latestAnalogSamples.putIfAbsent(deviceId, createdSlot)
+            racedSlot?.set(snapshot)
         }
         val isLeft = entityHandMap[deviceId]
         if (isLeft != null) {
@@ -129,10 +117,7 @@ object ControllerDriftFilter {
     }
 
     fun clearAnalogScrollSample(entityId: Long) {
-        val sample = latestAnalogSamples[entityId.toInt()] ?: return
-        synchronized(sample) {
-            sample.active = false
-        }
+        latestAnalogSamples[entityId.toInt()]?.set(null)
     }
 
     /**
@@ -149,8 +134,9 @@ object ControllerDriftFilter {
      * 与卡死屏蔽（`stuckUntilNeutral`），防止随后射线离开视频面板回退至数字路径时误吞首次正常推杆。
      */
     fun notifyPlaybackStickObservedNeutral(isLeftHand: Boolean) {
-        synchronized(this) {
-            val guard = if (isLeftHand) leftPlaybackGuard else rightPlaybackGuard
+        val guard = if (isLeftHand) leftPlaybackGuard else rightPlaybackGuard
+        if (!guard.needsEntryCheck && !guard.stuckUntilNeutral) return
+        synchronized(guard) {
             if (guard.needsEntryCheck || guard.stuckUntilNeutral) {
                 guard.lastRawMask = 0
                 guard.activeSinceMs = 0L
@@ -163,17 +149,15 @@ object ControllerDriftFilter {
     /**
      * 读取指定手柄实体最近一帧的连续模拟摇杆向量（`x`: 右正左负, `y`: 上正下负，范围 `-1..+1`）；
      * 超出 [ttlMs] 未刷新时返回 `null`，由调用方无缝回退至数字方向位。
+     * 全程无锁读取不可变快照，彻底消除 90Hz 渲染线程与 UI 线程的锁竞争。
      */
     fun readFreshAnalogStick(
         entityId: Long,
         nowMs: Long = monotonicNowMs(),
         ttlMs: Long = PLAYBACK_ANALOG_TTL_MS
     ): AnalogStickSample? {
-        val sample = latestAnalogSamples[entityId.toInt()] ?: return null
-        val isFresh = synchronized(sample) {
-            sample.active && (nowMs - sample.timestampMs) in 0L..ttlMs
-        }
-        return if (isFresh) sample else null
+        val sample = latestAnalogSamples[entityId.toInt()]?.get() ?: return null
+        return if ((nowMs - sample.timestampMs) in 0L..ttlMs) sample else null
     }
 
     private fun readFreshSampleMagnitude(
@@ -181,14 +165,8 @@ object ControllerDriftFilter {
         nowMs: Long,
         ttlMs: Long
     ): Float {
-        val sample = latestAnalogSamples[deviceId] ?: return -1f
-        return synchronized(sample) {
-            if (sample.active && (nowMs - sample.timestampMs) in 0L..ttlMs) {
-                sample.magnitude
-            } else {
-                -1f
-            }
-        }
+        val sample = latestAnalogSamples[deviceId]?.get() ?: return -1f
+        return if ((nowMs - sample.timestampMs) in 0L..ttlMs) sample.magnitude else -1f
     }
 
     fun isHandAntiDriftActive(isLeftHand: Boolean): Boolean {
@@ -354,8 +332,10 @@ object ControllerDriftFilter {
      * 播放状态切换时重置播放态防漂移守卫，自动识别进入播放时已持续偏斜卡死的漂移摇杆。
      */
     fun resetPlaybackGuards(checkStuckOnEntry: Boolean = true) {
-        synchronized(this) {
+        synchronized(leftPlaybackGuard) {
             leftPlaybackGuard.reset(checkStuckOnEntry)
+        }
+        synchronized(rightPlaybackGuard) {
             rightPlaybackGuard.reset(checkStuckOnEntry)
         }
     }
@@ -376,9 +356,13 @@ object ControllerDriftFilter {
         if (deadzonePercent <= 0) return rawDirMask
         if (deadzonePercent >= 100) return 0
 
-        synchronized(this) {
-            val guard = if (isLeftHand) leftPlaybackGuard else rightPlaybackGuard
+        val guard = if (isLeftHand) leftPlaybackGuard else rightPlaybackGuard
+        // 静止归中快路径：无锁跳过绝大多数空闲帧
+        if (rawDirMask == 0 && guard.lastRawMask == 0 && !guard.needsEntryCheck && !guard.stuckUntilNeutral) {
+            return 0
+        }
 
+        synchronized(guard) {
             if (rawDirMask == 0) {
                 guard.lastRawMask = 0
                 guard.activeSinceMs = 0L

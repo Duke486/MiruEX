@@ -23,7 +23,9 @@ import com.spatialmedia.ui.components.PosterWallPanel
 import com.spatialmedia.ui.state.CinemaUiState
 import com.spatialmedia.ui.state.PlayerHudDrawer
 import com.spatialmedia.ui.theme.SpatialCinemaTheme
+import kotlinx.coroutines.flow.combine
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.filterNotNull
 import kotlinx.coroutines.flow.map
 import kotlin.math.hypot
 
@@ -58,7 +60,8 @@ private fun CinemaUiState.withoutPlaybackTelemetry(): CinemaUiState = copy(
     playbackQueueIndex = -1,
     autoPlayNextEnabled = true,
     nextQueueCandidate = null,
-    microScrubState = DEFAULT_MICRO_SCRUB_STATE
+    microScrubState = DEFAULT_MICRO_SCRUB_STATE,
+    voiceSearch = if (voiceSearch.audioLevel != 0f) voiceSearch.copy(audioLevel = 0f) else voiceSearch
 )
 
 /**
@@ -135,16 +138,22 @@ class BrowserPanelActivity : ComponentActivity() {
 
         setContent {
             SpatialCinemaTheme {
+                // 观影期间隐藏的 3.65MP 浏览器面板完全冻结状态推送（0 重组），退出播放瞬间恢复最新快照；
+                // 语音录音期间 12.5Hz 音频电平通过独立 StateFlow 下发至绘制期 lambda，杜绝整页重组。
                 val browserUiStateFlow = remember(viewModel) {
-                    viewModel.uiState
-                        .map { it.withoutPlaybackTelemetry() }
-                        .distinctUntilChanged()
+                    combine(
+                        viewModel.uiState,
+                        viewModel.playerState.map { it.isActive }.distinctUntilChanged()
+                    ) { ui, isPlayerActive ->
+                        if (isPlayerActive) null else ui.withoutPlaybackTelemetry()
+                    }.filterNotNull().distinctUntilChanged()
                 }
                 val uiState by browserUiStateFlow.collectAsState(
                     initial = remember(viewModel) {
                         viewModel.uiState.value.withoutPlaybackTelemetry()
                     }
                 )
+                val voiceAudioLevelState = viewModel.voiceAudioLevel.collectAsState()
                 CompositionLocalProvider(LocalHandTrackingActive provides uiState.isHandTrackingActive) {
                 PosterWallPanel(
                     state = uiState,
@@ -238,7 +247,8 @@ class BrowserPanelActivity : ComponentActivity() {
                     onSetHideControllersDuringPlayback = viewModel::setHideControllersDuringPlayback,
                     onUpdateBrowserDistance = viewModel::setBrowserDistance,
                     onUpdateBrowserScale = viewModel::setBrowserScale,
-                    onResetBrowserDisplay = viewModel::resetBrowserDisplaySettings
+                    onResetBrowserDisplay = viewModel::resetBrowserDisplaySettings,
+                    voiceAudioLevelProvider = { voiceAudioLevelState.value }
                 )
                 }
             }

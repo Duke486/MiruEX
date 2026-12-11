@@ -6,7 +6,7 @@ import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
-class InfuseFilenameParserTest {
+class MediaFilenameParserTest {
 
     private data class ParserCase(
         val path: String,
@@ -175,7 +175,7 @@ class InfuseFilenameParserTest {
                 minConfidence = 0.90f
             ),
             ParserCase(
-                path = "[电影天堂www.dytt89.com]流浪地球2.2023.BD.1080P.国语中字.mp4",
+                path = "[站点标签www.site.example]流浪地球2.2023.BD.1080P.国语中字.mp4",
                 expectedTitle = "流浪地球2",
                 expectedYear = 2023,
                 requiredBadges = setOf("BLURAY", "1080P"),
@@ -510,7 +510,7 @@ class InfuseFilenameParserTest {
         assertTrue("测试用例总数应不少于 50 条", cases.size >= 50)
 
         for (case in cases) {
-            val parsed = InfuseFilenameParser.parse(case.path)
+            val parsed = MediaFilenameParser.parse(case.path)
             assertEquals("片名不匹配: ${case.path}", case.expectedTitle, parsed.cleanTitle)
             if (case.expectedSecondaryTitle != null) {
                 assertEquals("双语副片名不匹配: ${case.path}", case.expectedSecondaryTitle, parsed.secondaryTitle)
@@ -545,46 +545,46 @@ class InfuseFilenameParserTest {
 
     @Test
     fun `parses Chinese numerals for seasons and episodes`() {
-        assertEquals(1, InfuseFilenameParser.parseChineseOrArabicInt("一"))
-        assertEquals(2, InfuseFilenameParser.parseChineseOrArabicInt("两"))
-        assertEquals(10, InfuseFilenameParser.parseChineseOrArabicInt("十"))
-        assertEquals(12, InfuseFilenameParser.parseChineseOrArabicInt("十二"))
-        assertEquals(25, InfuseFilenameParser.parseChineseOrArabicInt("二十五"))
-        assertEquals(108, InfuseFilenameParser.parseChineseOrArabicInt("一百零八"))
-        assertEquals(42, InfuseFilenameParser.parseChineseOrArabicInt("042"))
-        assertNull(InfuseFilenameParser.parseChineseOrArabicInt(""))
+        assertEquals(1, MediaFilenameParser.parseChineseOrArabicInt("一"))
+        assertEquals(2, MediaFilenameParser.parseChineseOrArabicInt("两"))
+        assertEquals(10, MediaFilenameParser.parseChineseOrArabicInt("十"))
+        assertEquals(12, MediaFilenameParser.parseChineseOrArabicInt("十二"))
+        assertEquals(25, MediaFilenameParser.parseChineseOrArabicInt("二十五"))
+        assertEquals(108, MediaFilenameParser.parseChineseOrArabicInt("一百零八"))
+        assertEquals(42, MediaFilenameParser.parseChineseOrArabicInt("042"))
+        assertNull(MediaFilenameParser.parseChineseOrArabicInt(""))
     }
 
     @Test
     fun `handles empty path gracefully`() {
-        val parsed = InfuseFilenameParser.parse("   ")
+        val parsed = MediaFilenameParser.parse("   ")
         assertEquals("", parsed.cleanTitle)
         assertEquals(0f, parsed.confidence, 0.001f)
     }
 
     @Test
     fun `preserves hyphenated titles like Spider-Man and strips release group only when tail is untouched`() {
-        val spiderTech = InfuseFilenameParser.parse("Spider-Man.2002.1080p.BluRay-WiKi.mkv")
+        val spiderTech = MediaFilenameParser.parse("Spider-Man.2002.1080p.BluRay-WiKi.mkv")
         assertEquals("Spider-Man", spiderTech.cleanTitle)
         assertEquals(2002, spiderTech.year)
         assertTrue("1080P" in spiderTech.mediaBadges)
         assertTrue("BLURAY" in spiderTech.mediaBadges)
 
-        val spiderParen = InfuseFilenameParser.parse("Spider-Man (2002).mkv")
+        val spiderParen = MediaFilenameParser.parse("Spider-Man (2002).mkv")
         assertEquals("Spider-Man", spiderParen.cleanTitle)
         assertEquals(2002, spiderParen.year)
 
-        val spiderBare = InfuseFilenameParser.parse("Spider-Man.mkv")
+        val spiderBare = MediaFilenameParser.parse("Spider-Man.mkv")
         assertEquals("Spider-Man", spiderBare.cleanTitle)
 
-        val bareWithGroup = InfuseFilenameParser.parse("Dune.Part.Two-FLUX.mkv")
+        val bareWithGroup = MediaFilenameParser.parse("Dune.Part.Two-FLUX.mkv")
         assertEquals("Dune Part Two", bareWithGroup.cleanTitle)
     }
 
     @Test
     fun `handles long digit cryptic filenames linearly without ReDoS backtracking`() {
         val startNs = System.nanoTime()
-        val parsed = InfuseFilenameParser.parse("VID_1234567890123456789012345678901234567890X.mp4")
+        val parsed = MediaFilenameParser.parse("VID_1234567890123456789012345678901234567890X.mp4")
         val elapsedMs = (System.nanoTime() - startNs) / 1_000_000L
 
         assertEquals("VID 1234567890123456789012345678901234567890X", parsed.cleanTitle)

@@ -31,8 +31,8 @@
   自动适配竖屏和超宽屏比例，观影时可一键切换 MR 透视、影院氛围光和纯黑暗场。主界面距离和尺寸可自由调整，按住手柄侧扳机即可拖动屏幕位置，躺着看也没问题；还支持播放时隐藏手柄和独立设置手柄防漂移。Quest 3 裸手追踪同样可用：拇指在食指侧面滑动就能快进退、调音量或暂停，在空白处捏住拖拽也能直接控制进度和音量。
 - **特效字幕、蓝光位图字幕与全格式音频**
   支持内封和外挂 ASS、SSA、SRT、VTT 字幕，完整还原定位、特效样式和双语排版；同时支持内封 PGS、VobSub、DVB 和外挂 `.sup` 蓝光位图字幕，字幕大小、远近和高度都能实时微调。内置多格式音频解码，直接支持 AC3、EAC3、DTS、TrueHD 和 FLAC。
-- **用手机网页就能配好，数据只留本地**
-  不想在头显里打字，可以在局域网内用手机或电脑浏览器把服务器地址和密钥直接传到头显，也支持配置火山引擎豆包语音进行中文搜片。所有账号与密钥都加密存在头显本地，不上传任何数据，还可以给指定媒体源单独加上 4 位隐私密码锁。
+- **用手机网页就能配好，凭据仅留本机**
+  不想在头显里打字，可以在可信局域网内用手机或电脑浏览器把服务器地址和密钥直接传到头显，也支持配置火山引擎豆包语音进行中文搜片。所有账号与密钥均通过本机 Keystore 加密存储，开发者不收集或上传任何用户数据与遥测信息（仅在您主动配置并触发 TMDB 刮削、自定义 AI 匹配或语音搜索时，应用会直连您指定的第三方服务完成请求），还可以给指定媒体源单独加上 4 位隐私密码锁。
 
 ---
 
@@ -130,8 +130,9 @@ Linux / macOS：
 
 ## 声明与开源协议
 
-- MiruEX 仅为本地与自建媒体服务器的播放器客户端，不提供任何影视内容或数据源。宣传截图中的画面、海报与字幕仅用于效果展示，版权归各自权利方所有；如有侵权请通过 [Issues](https://github.com/Duke486/MiruEX/issues) 联系移除。
-- 本项目基于 Meta Spatial SDK、AndroidX Media3、Jellyfin Media3 FFmpeg Decoder、Jetpack Compose、OkHttp 与 Coil 构建，采用 [GNU GPL v3](LICENSE) 协议开源。
+- MiruEX 仅为本地与自建媒体服务器的播放器客户端，不提供任何影视内容或数据源，仅限个人学习、研究与合法自用；用户及再分发者需自行遵守所在地区的版权与音视频编解码相关法规。宣传截图中的作品画面、海报与片名均采用虚构或开源/公开领域展示素材。
+- **TMDB 归属声明**：*This product uses the TMDB API but is not endorsed or certified by TMDB.*（本产品使用 TMDB API，但未获得 TMDB 的认可或认证。）
+- 本项目基于 Meta Spatial SDK、AndroidX Media3、Jellyfin Media3 FFmpeg Decoder、libass-android、Jetpack Compose、OkHttp 与 Coil 构建；原创源码采用 [GNU GPL v3](LICENSE) 协议开源并附带针对 Meta Spatial SDK 的 [链接例外声明](LICENSE-EXCEPTION.md)，完整第三方组件版权与许可清单见 [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md)。Meta、Meta Quest 与 Horizon OS 为 Meta Platforms, Inc. 的商标，本项目与 Meta 官方无隶属或背书关系。
 
 ---
 

@@ -5,6 +5,7 @@ import android.media.AudioManager
 import android.media.MediaFormat
 import android.net.Uri
 import android.os.Handler
+import android.os.Looper
 import android.os.SystemClock
 import android.view.Surface
 import androidx.annotation.OptIn
@@ -86,8 +87,10 @@ import java.util.IdentityHashMap
 import java.util.Locale
 import java.util.concurrent.ExecutorService
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicInteger
 import java.util.concurrent.atomic.AtomicLong
+import java.util.concurrent.atomic.AtomicReference
 import kotlin.math.abs
 import kotlin.math.sqrt
 
@@ -207,7 +210,7 @@ data class FormattedTrackDisplay(
 )
 
 /**
- * 纯 Kotlin 音轨与字幕视觉元数据格式化器（Apple TV+ / Infuse Pro 级信息层级）：
+ * 纯 Kotlin 音轨与字幕视觉元数据格式化器（专业影院级信息层级）：
  * - 自动将 ISO 639-1 / 639-2 语言代码映射为自然简体中文名称（如 `zh`/`chi` -> `中文`，`jpn` -> `日语`）；
  * - 智能去重容器自带的冗余后缀（彻底消灭 `中文简体 (ZH) (zh)` 类重复拼接）；
  * - 将编码（`TrueHD`、`Atmos`、`DTS-HD`、`ASS`、`PGS 位图`）、声道（`7.1`/`5.1`）与外挂标记拆分为独立徽章。
@@ -719,6 +722,7 @@ class SpatialPlaybackEngine(
         const val MAX_CAUSE_DEPTH = 10
         const val QUEST_AUDIO_KICK_INITIAL_DELAY_MS = 85L
         const val QUEST_AUDIO_KICK_HOLD_MS = 35L
+        const val DEFAULT_INITIAL_VOLUME_PERCENT = 100
 
         /**
          * 原生 libass 渲染画布像素上限（严格封顶 1080p = 2,073,600 px）：
@@ -745,11 +749,13 @@ class SpatialPlaybackEngine(
             ".sub", ".idx", ".vobsub"
         )
 
-        private val assHandlerAvailableTracksField: Field? = runCatching {
-            AssHandler::class.java.getDeclaredField("availableTracks").apply {
-                isAccessible = true
-            }
-        }.getOrNull()
+        private val assHandlerAvailableTracksField: Field? by lazy(LazyThreadSafetyMode.PUBLICATION) {
+            runCatching {
+                AssHandler::class.java.getDeclaredField("availableTracks").apply {
+                    isAccessible = true
+                }
+            }.getOrNull()
+        }
 
         /**
          * 判断当前 `PlaybackException` 是否应触发「剥离外挂字幕并纯视频重试」安全降级：
@@ -782,177 +788,61 @@ class SpatialPlaybackEngine(
     }
 
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
+    private val mainHandler: Handler? = runCatching {
+        Looper.getMainLooper()?.let { Handler(it) }
+    }.getOrNull()
     private val expiredStreamRecovery = ExpiredStreamRecovery()
     private val audioManager: AudioManager? =
         context.getSystemService(Context.AUDIO_SERVICE) as? AudioManager
+    private val volumeIpcCoordinator = AudioVolumeIpcCoordinator(
+        backend = audioManager?.let { AndroidSystemVolumeBackend(it) }
+    )
+    private val volumeMutationVersion = AtomicLong(0L)
+    @Volatile
+    private var pendingPlayerGain: Float? = null
+    private var hasModifiedSystemVolume: Boolean = false
+
     private val createdLibassTracks: MutableSet<AssTrack> =
         Collections.synchronizedSet(Collections.newSetFromMap(IdentityHashMap()))
-    private val libassCleanupExecutor: ExecutorService =
+    private val libassCleanupExecutorLazy: Lazy<ExecutorService> = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
         Executors.newSingleThreadExecutor { runnable ->
             Thread(runnable, "spatial-libass-cleanup").apply {
                 isDaemon = true
             }
         }
-    val assHandler: AssHandler = AssHandler(
-        renderType = AssRenderType.OVERLAY_CANVAS,
-        config = AssHandlerConfig(
-            glyphSize = LIBASS_GLYPH_CACHE_MAX,
-            cacheSize = LIBASS_CACHE_SIZE_MB,
-            maxRenderPixels = LIBASS_MAX_RENDER_PIXELS
+    }
+    private val libassCleanupExecutor: ExecutorService
+        get() = libassCleanupExecutorLazy.value
+
+    // AssHandler 自身仅持有轻量字段与 lazy<Ass>，按需懒构建既保持对外签名 100% 兼容，
+    // 又不会在冷启动阶段触发 ExoPlayer / DefaultRenderersFactory / libass.so 初始化。
+    private val assHandlerLazy: Lazy<AssHandler> = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        AssHandler(
+            renderType = AssRenderType.OVERLAY_CANVAS,
+            config = AssHandlerConfig(
+                glyphSize = LIBASS_GLYPH_CACHE_MAX,
+                cacheSize = LIBASS_CACHE_SIZE_MB,
+                maxRenderPixels = LIBASS_MAX_RENDER_PIXELS
+            )
         )
-    )
-    private val subtitleParserFactory = EnhancedSubtitleParserFactory(
-        assHandler = assHandler,
-        onLibassTrackCreated = { track ->
-            createdLibassTracks.add(track)
-        }
-    )
-
-    private val renderersFactory = object : DefaultRenderersFactory(context) {
-        override fun buildVideoRenderers(
-            context: Context,
-            extensionRendererMode: Int,
-            mediaCodecSelector: MediaCodecSelector,
-            enableDecoderFallback: Boolean,
-            eventHandler: Handler,
-            eventListener: VideoRendererEventListener,
-            allowedVideoJoiningTimeMs: Long,
-            out: ArrayList<Renderer>
-        ) {
-            val builder = MediaCodecVideoRenderer.Builder(context)
-                .setCodecAdapterFactory(codecAdapterFactory)
-                .setMediaCodecSelector(mediaCodecSelector)
-                .setAllowedJoiningTimeMs(allowedVideoJoiningTimeMs)
-                .setEnableDecoderFallback(enableDecoderFallback)
-                .setEventHandler(eventHandler)
-                .setEventListener(eventListener)
-                .setMaxDroppedFramesToNotify(MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY)
-            out.add(
-                object : MediaCodecVideoRenderer(builder) {
-                    override fun onOutputFormatChanged(format: Format, outputMediaFormat: MediaFormat?) {
-                        super.onOutputFormatChanged(format, outputMediaFormat)
-                        val expectedGen = playbackGeneration.get()
-                        if (outputMediaFormat != null) {
-                            val transfer = if (outputMediaFormat.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
-                                outputMediaFormat.getInteger(MediaFormat.KEY_COLOR_TRANSFER)
-                            } else {
-                                Format.NO_VALUE
-                            }
-                            val standard = if (outputMediaFormat.containsKey(MediaFormat.KEY_COLOR_STANDARD)) {
-                                outputMediaFormat.getInteger(MediaFormat.KEY_COLOR_STANDARD)
-                            } else {
-                                Format.NO_VALUE
-                            }
-                            val range = if (outputMediaFormat.containsKey(MediaFormat.KEY_COLOR_RANGE)) {
-                                outputMediaFormat.getInteger(MediaFormat.KEY_COLOR_RANGE)
-                            } else {
-                                Format.NO_VALUE
-                            }
-                            val codecName = codecInfo?.name?.takeIf { it.isNotBlank() }
-                            val decoderNameNow = codecName ?: activeVideoDecoderName
-                            val isDolbyHwNow = if (codecName != null) {
-                                VideoColorDetector.isDolbyVisionHardwareDecoder(codecName)
-                            } else {
-                                activeVideoDecoderIsDolbyHardware
-                            }
-                            if (codecName != null) {
-                                activeVideoDecoderName = codecName
-                                activeVideoDecoderIsDolbyHardware = isDolbyHwNow
-                            }
-                            val bitHint = format.colorInfo?.lumaBitdepth?.takeIf { it > 0 } ?: 8
-                            val isDvHint = format.sampleMimeType.equals(MimeTypes.VIDEO_DOLBY_VISION, ignoreCase = true)
-                            val detected = VideoColorDetector.fromMediaFormatValues(
-                                colorTransfer = transfer,
-                                colorStandard = standard,
-                                colorRange = range,
-                                bitDepthHint = bitHint,
-                                isDvHint = isDvHint
-                            )
-                            val effectiveDetected = if (detected != null && isDolbyHwNow) {
-                                VideoColorDetector.withHardwareToneMapped(detected, true)
-                            } else {
-                                detected
-                            }
-                            logger.log(
-                                TAG,
-                                "Codec output format: decoder=${decoderNameNow.ifBlank { "unknown" }}, " +
-                                    "mime=${format.sampleMimeType}, transfer=$transfer, standard=$standard, range=$range, " +
-                                    "hwToneMapped=${effectiveDetected?.isHardwareToneMapped ?: isDolbyHwNow}"
-                            )
-                            if (effectiveDetected != null) {
-                                scope.launch {
-                                    mergeDetectedVideoColorInfo(
-                                        incoming = effectiveDetected,
-                                        source = "codecOutput",
-                                        expectedGeneration = expectedGen
-                                    )
-                                }
-                            }
-                        }
-                    }
-                }
-            )
-        }
     }
-        .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
-        .setEnableDecoderFallback(true)
-        .withAssSupport(assHandler)
+    val assHandler: AssHandler
+        get() = assHandlerLazy.value
 
-    private val loadControl: LoadControl = AdaptiveCinemaLoadControl(
-        delegate = DefaultLoadControl.Builder()
-            .setAllocator(DefaultAllocator(true, ALLOCATOR_SEGMENT_BYTES))
-            .setBufferDurationsMs(
-                MIN_BUFFER_MS,
-                MAX_BUFFER_MS,
-                BUFFER_FOR_PLAYBACK_MS,
-                BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS
-            )
-            .setBackBuffer(BACK_BUFFER_MS, true)
-            .setTargetBufferBytes(TARGET_BUFFER_BYTES)
-            .setPrioritizeTimeOverSizeThresholds(true)
-            .build(),
-        baseRebufferMs = BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS.toLong()
+    private class LazyPlayerComponents(
+        val assHandler: AssHandler,
+        val subtitleParserFactory: EnhancedSubtitleParserFactory,
+        val extractorsFactory: ExtractorsFactory,
+        val exoPlayer: ExoPlayer
     )
 
-    private val baseExtractorsFactory = DefaultExtractorsFactory()
-        .setConstantBitrateSeekingEnabled(true)
-        .setSubtitleParserFactory(subtitleParserFactory)
+    @Volatile
+    private var playerComponents: LazyPlayerComponents? = null
 
-    private fun replaceMatroskaWithAss(extractors: Array<Extractor>): Array<Extractor> {
-        for (index in extractors.indices) {
-            if (extractors[index] is MatroskaExtractor) {
-                extractors[index] = AssMatroskaExtractor(subtitleParserFactory, assHandler)
-            }
-        }
-        return extractors
-    }
+    val isPlayerInitialized: Boolean
+        get() = playerComponents != null
 
-    // 保留所有默认解复用器顺序（含 URI/HTTP 响应头嗅探排序），将 MatroskaExtractor 替换为支持 MKV 内嵌字体与原生 libass 轨提取的 AssMatroskaExtractor
-    private val extractorsFactory = object : ExtractorsFactory {
-        override fun createExtractors(): Array<Extractor> =
-            replaceMatroskaWithAss(baseExtractorsFactory.createExtractors())
-
-        override fun createExtractors(
-            uri: Uri,
-            responseHeaders: Map<String, List<String>>
-        ): Array<Extractor> =
-            replaceMatroskaWithAss(baseExtractorsFactory.createExtractors(uri, responseHeaders))
-    }
-
-    // 显式声明影院立体声媒体音频属性并禁用 Android 14 系统虚拟空间化（SPATIALIZATION_BEHAVIOR_NEVER），
-    // 防止 Quest 3 Horizon OS 将刚起播的立体声/多声道 AudioTrack 误混成干瘪单声道
-    private val mediaAudioAttributes: AudioAttributes = AudioAttributes.Builder()
-        .setUsage(C.USAGE_MEDIA)
-        .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
-        .setSpatializationBehavior(C.SPATIALIZATION_BEHAVIOR_NEVER)
-        .build()
-
-    private val exoPlayer: ExoPlayer = ExoPlayer.Builder(context, renderersFactory)
-        .setLoadControl(loadControl)
-        .setAudioAttributes(mediaAudioAttributes, true)
-        .build()
-
-    private val _state = MutableStateFlow(PlayerUiState(volumePercent = readSystemVolumePercent()))
+    private val _state = MutableStateFlow(PlayerUiState(volumePercent = DEFAULT_INITIAL_VOLUME_PERCENT))
     val state: StateFlow<PlayerUiState> = _state.asStateFlow()
 
     private var currentSurface: Surface? = null
@@ -1186,7 +1076,12 @@ class SpatialPlaybackEngine(
                 }
             }
 
-            if (activeLibassSelected || assHandler.render != null || assHandler.track != null || assHandler.hasTracks()) {
+            val activeAssHandler = playerComponents?.assHandler
+            if (activeLibassSelected ||
+                activeAssHandler?.render != null ||
+                activeAssHandler?.track != null ||
+                activeAssHandler?.hasTracks() == true
+            ) {
                 hasUsedLibassInSession = true
             }
 
@@ -1383,7 +1278,7 @@ class SpatialPlaybackEngine(
             eventTime: AnalyticsListener.EventTime,
             audioTrackConfig: AudioSink.AudioTrackConfig
         ) {
-            // Quest 3 Horizon OS 已知系统混音缺陷（4XVR 等播放器同类现象）：
+            // Quest 3 Horizon OS 已知系统混音限制（多款 VR 播放器同类现象）：
             // 仅在每次打开视频起播、首个 AudioTrack 就绪时执行一次音频路由刷新，
             // 严禁在快进/快退/暂停恢复重建 AudioTrack 时重复触发，避免频繁弹出系统音量条。
             if (!hasTriggeredStereoKickForSession) {
@@ -1396,12 +1291,257 @@ class SpatialPlaybackEngine(
     }
 
     init {
-        exoPlayer.setSeekParameters(SeekParameters.CLOSEST_SYNC)
-        exoPlayer.setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF)
-        exoPlayer.addListener(playerListener)
-        exoPlayer.addAnalyticsListener(analyticsListener)
-        exoPlayer.setVideoFrameMetadataListener(videoFrameMetadataListener)
-        assHandler.init(exoPlayer)
+        refreshInitialSystemVolumeAsync()
+    }
+
+    /**
+     * 在主线程空闲时机（如首帧后通过 `IdleHandler` 或延迟任务）按需预热 ExoPlayer / RenderersFactory /
+     * 系统音量步进缓存，确保冷启动首帧零阻塞，同时首次点播影片秒开。
+     * - 已初始化或已释放时零开销直接返回；
+     * - 非主线程调用时自动切回主线程 Looper 创建 ExoPlayer 与绑定 AssHandler。
+     */
+    fun warmupIfNeeded() {
+        if (isReleased) return
+        volumeIpcCoordinator.warmupAsync()
+        if (playerComponents != null) return
+        val mainLooper = runCatching { Looper.getMainLooper() }.getOrNull()
+        if (mainLooper != null && Looper.myLooper() != mainLooper) {
+            postToMainThread {
+                if (!isReleased && playerComponents == null) {
+                    ensurePlayerInitialized()
+                }
+            }
+            return
+        }
+        ensurePlayerInitialized()
+    }
+
+    private fun ensurePlayerInitialized(): LazyPlayerComponents? {
+        if (isReleased) return null
+        playerComponents?.let { return it }
+
+        val mainLooper = runCatching { Looper.getMainLooper() }.getOrNull()
+        check(mainLooper == null || Looper.myLooper() == mainLooper) {
+            "SpatialPlaybackEngine ExoPlayer must be initialized on the main thread"
+        }
+
+        val initStartMs = SystemClock.elapsedRealtime()
+        val handler = assHandler
+        val subtitleParserFactory = EnhancedSubtitleParserFactory(
+            assHandler = handler,
+            onLibassTrackCreated = { track ->
+                createdLibassTracks.add(track)
+            }
+        )
+
+        val renderersFactory = object : DefaultRenderersFactory(context) {
+            override fun buildVideoRenderers(
+                context: Context,
+                extensionRendererMode: Int,
+                mediaCodecSelector: MediaCodecSelector,
+                enableDecoderFallback: Boolean,
+                eventHandler: Handler,
+                eventListener: VideoRendererEventListener,
+                allowedVideoJoiningTimeMs: Long,
+                out: ArrayList<Renderer>
+            ) {
+                val builder = MediaCodecVideoRenderer.Builder(context)
+                    .setCodecAdapterFactory(codecAdapterFactory)
+                    .setMediaCodecSelector(mediaCodecSelector)
+                    .setAllowedJoiningTimeMs(allowedVideoJoiningTimeMs)
+                    .setEnableDecoderFallback(enableDecoderFallback)
+                    .setEventHandler(eventHandler)
+                    .setEventListener(eventListener)
+                    .setMaxDroppedFramesToNotify(MAX_DROPPED_VIDEO_FRAME_COUNT_TO_NOTIFY)
+                out.add(
+                    object : MediaCodecVideoRenderer(builder) {
+                        override fun onOutputFormatChanged(format: Format, outputMediaFormat: MediaFormat?) {
+                            super.onOutputFormatChanged(format, outputMediaFormat)
+                            val expectedGen = playbackGeneration.get()
+                            if (outputMediaFormat != null) {
+                                val transfer = if (outputMediaFormat.containsKey(MediaFormat.KEY_COLOR_TRANSFER)) {
+                                    outputMediaFormat.getInteger(MediaFormat.KEY_COLOR_TRANSFER)
+                                } else {
+                                    Format.NO_VALUE
+                                }
+                                val standard = if (outputMediaFormat.containsKey(MediaFormat.KEY_COLOR_STANDARD)) {
+                                    outputMediaFormat.getInteger(MediaFormat.KEY_COLOR_STANDARD)
+                                } else {
+                                    Format.NO_VALUE
+                                }
+                                val range = if (outputMediaFormat.containsKey(MediaFormat.KEY_COLOR_RANGE)) {
+                                    outputMediaFormat.getInteger(MediaFormat.KEY_COLOR_RANGE)
+                                } else {
+                                    Format.NO_VALUE
+                                }
+                                val codecName = codecInfo?.name?.takeIf { it.isNotBlank() }
+                                val decoderNameNow = codecName ?: activeVideoDecoderName
+                                val isDolbyHwNow = if (codecName != null) {
+                                    VideoColorDetector.isDolbyVisionHardwareDecoder(codecName)
+                                } else {
+                                    activeVideoDecoderIsDolbyHardware
+                                }
+                                if (codecName != null) {
+                                    activeVideoDecoderName = codecName
+                                    activeVideoDecoderIsDolbyHardware = isDolbyHwNow
+                                }
+                                val bitHint = format.colorInfo?.lumaBitdepth?.takeIf { it > 0 } ?: 8
+                                val isDvHint = format.sampleMimeType.equals(MimeTypes.VIDEO_DOLBY_VISION, ignoreCase = true)
+                                val detected = VideoColorDetector.fromMediaFormatValues(
+                                    colorTransfer = transfer,
+                                    colorStandard = standard,
+                                    colorRange = range,
+                                    bitDepthHint = bitHint,
+                                    isDvHint = isDvHint
+                                )
+                                val effectiveDetected = if (detected != null && isDolbyHwNow) {
+                                    VideoColorDetector.withHardwareToneMapped(detected, true)
+                                } else {
+                                    detected
+                                }
+                                logger.log(
+                                    TAG,
+                                    "Codec output format: decoder=${decoderNameNow.ifBlank { "unknown" }}, " +
+                                        "mime=${format.sampleMimeType}, transfer=$transfer, standard=$standard, range=$range, " +
+                                        "hwToneMapped=${effectiveDetected?.isHardwareToneMapped ?: isDolbyHwNow}"
+                                )
+                                if (effectiveDetected != null) {
+                                    scope.launch {
+                                        mergeDetectedVideoColorInfo(
+                                            incoming = effectiveDetected,
+                                            source = "codecOutput",
+                                            expectedGeneration = expectedGen
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                )
+            }
+        }
+            .setExtensionRendererMode(DefaultRenderersFactory.EXTENSION_RENDERER_MODE_ON)
+            .setEnableDecoderFallback(true)
+            .withAssSupport(handler)
+
+        val loadControl: LoadControl = AdaptiveCinemaLoadControl(
+            delegate = DefaultLoadControl.Builder()
+                .setAllocator(DefaultAllocator(true, ALLOCATOR_SEGMENT_BYTES))
+                .setBufferDurationsMs(
+                    MIN_BUFFER_MS,
+                    MAX_BUFFER_MS,
+                    BUFFER_FOR_PLAYBACK_MS,
+                    BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS
+                )
+                .setBackBuffer(BACK_BUFFER_MS, true)
+                .setTargetBufferBytes(TARGET_BUFFER_BYTES)
+                .setPrioritizeTimeOverSizeThresholds(true)
+                .build(),
+            baseRebufferMs = BUFFER_FOR_PLAYBACK_AFTER_REBUFFER_MS.toLong()
+        )
+
+        val baseExtractorsFactory = DefaultExtractorsFactory()
+            .setConstantBitrateSeekingEnabled(true)
+            .setSubtitleParserFactory(subtitleParserFactory)
+
+        // 保留所有默认解复用器顺序（含 URI/HTTP 响应头嗅探排序），将 MatroskaExtractor 替换为支持 MKV 内嵌字体与原生 libass 轨提取的 AssMatroskaExtractor
+        val extractorsFactory = object : ExtractorsFactory {
+            private fun replaceMatroskaWithAss(extractors: Array<Extractor>): Array<Extractor> {
+                for (index in extractors.indices) {
+                    if (extractors[index] is MatroskaExtractor) {
+                        extractors[index] = AssMatroskaExtractor(subtitleParserFactory, handler)
+                    }
+                }
+                return extractors
+            }
+
+            override fun createExtractors(): Array<Extractor> =
+                replaceMatroskaWithAss(baseExtractorsFactory.createExtractors())
+
+            override fun createExtractors(
+                uri: Uri,
+                responseHeaders: Map<String, List<String>>
+            ): Array<Extractor> =
+                replaceMatroskaWithAss(baseExtractorsFactory.createExtractors(uri, responseHeaders))
+        }
+
+        // 显式声明影院立体声媒体音频属性并禁用 Android 14 系统虚拟空间化（SPATIALIZATION_BEHAVIOR_NEVER），
+        // 防止 Quest 3 Horizon OS 将刚起播的立体声/多声道 AudioTrack 误混成干瘪单声道
+        val mediaAudioAttributes: AudioAttributes = AudioAttributes.Builder()
+            .setUsage(C.USAGE_MEDIA)
+            .setContentType(C.AUDIO_CONTENT_TYPE_MOVIE)
+            .setSpatializationBehavior(C.SPATIALIZATION_BEHAVIOR_NEVER)
+            .build()
+
+        val player = ExoPlayer.Builder(context, renderersFactory)
+            .setLoadControl(loadControl)
+            .setAudioAttributes(mediaAudioAttributes, true)
+            .build()
+
+        player.setSeekParameters(SeekParameters.CLOSEST_SYNC)
+        player.setVideoChangeFrameRateStrategy(C.VIDEO_CHANGE_FRAME_RATE_STRATEGY_OFF)
+        player.addListener(playerListener)
+        player.addAnalyticsListener(analyticsListener)
+        player.setVideoFrameMetadataListener(videoFrameMetadataListener)
+        handler.init(player)
+
+        pendingPlayerGain?.let { gain ->
+            player.volume = gain
+        }
+
+        val components = LazyPlayerComponents(
+            assHandler = handler,
+            subtitleParserFactory = subtitleParserFactory,
+            extractorsFactory = extractorsFactory,
+            exoPlayer = player
+        )
+        playerComponents = components
+
+        val initCostMs = (SystemClock.elapsedRealtime() - initStartMs).coerceAtLeast(0L)
+        logger.log(TAG, "Lazy-initialized ExoPlayer pipeline in ${initCostMs}ms")
+        return components
+    }
+
+    private fun postToMainThread(block: () -> Unit) {
+        if (isReleased) return
+        val handler = mainHandler
+        if (handler != null) {
+            handler.post {
+                if (!isReleased) {
+                    block()
+                }
+            }
+        } else {
+            scope.launch {
+                if (!isReleased) {
+                    block()
+                }
+            }
+        }
+    }
+
+    private fun applyPlayerGain(gain: Float) {
+        val clampedGain = gain.coerceIn(0f, 1f)
+        pendingPlayerGain = clampedGain
+        playerComponents?.exoPlayer?.volume = clampedGain
+    }
+
+    private fun refreshInitialSystemVolumeAsync() {
+        val expectedVersion = volumeMutationVersion.get()
+        volumeIpcCoordinator.readSystemVolumeAsync { _, _, systemPercent ->
+            if (isReleased || volumeMutationVersion.get() != expectedVersion) return@readSystemVolumeAsync
+            postToMainThread {
+                if (!isReleased && volumeMutationVersion.get() == expectedVersion && !_state.value.isActive) {
+                    _state.update { current ->
+                        if (current.isActive || current.volumePercent == systemPercent) {
+                            current
+                        } else {
+                            current.copy(volumePercent = systemPercent)
+                        }
+                    }
+                }
+            }
+        }
     }
 
     fun setOnPostSeekVideoFrameListener(listener: (() -> Unit)?) {
@@ -1460,29 +1600,42 @@ class SpatialPlaybackEngine(
 
     fun attachSurface(surface: Surface?) {
         if (isReleased) return
-        if (surface != null && !surface.isValid) {
+        if (surface == null) {
+            val wasNonNull = currentSurface != null
+            currentSurface = null
+            surfaceNeedsRebind = false
+            playerComponents?.exoPlayer?.setVideoSurface(null)
+            if (wasNonNull) {
+                logger.log(TAG, "Detached video surface (null)")
+            }
+            return
+        }
+        if (!surface.isValid) {
             logger.log(TAG, "Ignored invalid video surface")
             return
         }
         val isSame = surface === currentSurface
-        if (isSame && !surfaceNeedsRebind) return
+        val existingPlayer = playerComponents?.exoPlayer
+        if (isSame && !surfaceNeedsRebind && existingPlayer != null) return
         currentSurface = surface
         surfaceNeedsRebind = false
-        exoPlayer.setVideoSurface(surface)
-        logger.log(TAG, "Attached video surface=${surface != null} (rebind=$isSame)")
+        val player = (existingPlayer ?: ensurePlayerInitialized()?.exoPlayer) ?: return
+        player.setVideoSurface(surface)
+        logger.log(TAG, "Attached video surface=true (rebind=$isSame)")
     }
 
     fun clearSurface(surface: Surface?) {
         if (isReleased) return
+        val player = playerComponents?.exoPlayer
         if (surface == null) {
             currentSurface = null
             surfaceNeedsRebind = true
-            exoPlayer.clearVideoSurface()
+            player?.clearVideoSurface()
             logger.log(TAG, "Cleared video surface (forced)")
         } else if (surface === currentSurface) {
             currentSurface = null
             surfaceNeedsRebind = true
-            exoPlayer.clearVideoSurface(surface)
+            player?.clearVideoSurface(surface)
             logger.log(TAG, "Cleared active video surface")
         }
     }
@@ -1518,6 +1671,7 @@ class SpatialPlaybackEngine(
         candidateFailureReasons.clear()
         subtitlesStrippedForSession = false
         resetRawVideoSizeState()
+        ensurePlayerInitialized() ?: return
         syncInitialVolumeForSession()
 
         // 严格重置本次播放会话的自动 VR 识别状态
@@ -1541,31 +1695,34 @@ class SpatialPlaybackEngine(
 
     fun togglePlayPause() {
         if (isReleased) return
+        val player = playerComponents?.exoPlayer ?: return
         when {
-            exoPlayer.playbackState == Player.STATE_ENDED -> {
+            player.playbackState == Player.STATE_ENDED -> {
                 hasNotifiedPlaybackEnded = false
                 _state.update { it.copy(playbackEnded = false) }
-                exoPlayer.seekTo(0L)
-                exoPlayer.play()
+                player.seekTo(0L)
+                player.play()
             }
-            exoPlayer.isPlaying -> pause()
+            player.isPlaying -> pause()
             else -> play()
         }
     }
 
     fun play() {
         if (isReleased) return
-        exoPlayer.play()
+        playerComponents?.exoPlayer?.play()
     }
 
     fun pause() {
         if (isReleased) return
-        exoPlayer.pause()
+        val player = playerComponents?.exoPlayer ?: return
+        player.pause()
         _state.update { it.copy(positionMs = currentSafePositionMs()) }
     }
 
     fun seekTo(positionMs: Long) {
         if (isReleased) return
+        val player = playerComponents?.exoPlayer ?: return
         val prevPosMs = currentSafePositionMs()
         val duration = currentSafeDurationMs()
         val clamped = if (duration > 0L) {
@@ -1579,8 +1736,8 @@ class SpatialPlaybackEngine(
         if (abs(clamped - prevPosMs) >= 400L) {
             pendingSeekTargetUs.set(clamped * 1_000L)
         }
-        exoPlayer.seekTo(clamped)
-        if (_state.value.hasActiveLibassTrack) {
+        player.seekTo(clamped)
+        if (_state.value.hasActiveLibassTrack && assHandlerLazy.isInitialized()) {
             assHandler.videoTimeCallback?.invoke(clamped * 1_000L)
         }
         _state.update { it.copy(positionMs = clamped, playbackEnded = false) }
@@ -1588,6 +1745,7 @@ class SpatialPlaybackEngine(
 
     fun seekBy(deltaMs: Long) {
         if (isReleased) return
+        if (playerComponents == null) return
         seekTo(currentSafePositionMs() + deltaMs)
     }
 
@@ -1602,39 +1760,48 @@ class SpatialPlaybackEngine(
     fun setVolumePercent(percent: Int): Int {
         val clamped = percent.coerceIn(0, 100)
         if (isReleased) return clamped
+        val mutationVersion = volumeMutationVersion.incrementAndGet()
         pendingMixerKickRestore = null
         audioRouteKickJob?.cancel()
         audioRouteKickJob = null
         hasTriggeredStereoKickForSession = true
-        val maxSteps = runCatching {
-            audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 0
-        }.getOrDefault(0)
-        val mapping = PlaybackVolumeMapper.mapPercentToSteps(
-            volumePercent = clamped,
-            maxSystemSteps = maxSteps
-        )
-        if (maxSteps > 0) {
-            runCatching {
-                val currentStep = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC)
-                if (currentStep != mapping.systemStep) {
-                    audioManager?.setStreamVolume(AudioManager.STREAM_MUSIC, mapping.systemStep, 0)
+        hasModifiedSystemVolume = true
+
+        val cachedMaxSteps = volumeIpcCoordinator.cachedMaxStepsOrZero()
+        if (cachedMaxSteps > 0) {
+            val mapping = PlaybackVolumeMapper.mapPercentToSteps(
+                volumePercent = clamped,
+                maxSystemSteps = cachedMaxSteps
+            )
+            applyPlayerGain(mapping.playerGain)
+            _state.update { it.copy(volumePercent = mapping.clampedPercent) }
+            volumeIpcCoordinator.enqueueTargetStep(mapping.systemStep)
+            return mapping.clampedPercent
+        }
+
+        // 冷启动初期后台尚未缓存 maxSteps 时，主线程零阻塞先行应用软增益，后台按最新百分比合帧落盘并回补软增益
+        applyPlayerGain(clamped / 100f)
+        _state.update { it.copy(volumePercent = clamped) }
+        volumeIpcCoordinator.enqueueTargetPercent(clamped) { resolvedGain ->
+            if (!isReleased && volumeMutationVersion.get() == mutationVersion) {
+                postToMainThread {
+                    if (!isReleased && volumeMutationVersion.get() == mutationVersion) {
+                        applyPlayerGain(resolvedGain)
+                    }
                 }
             }
         }
-        exoPlayer.volume = mapping.playerGain
-        _state.update { it.copy(volumePercent = mapping.clampedPercent) }
-        return mapping.clampedPercent
+        return clamped
     }
 
     private fun restorePendingMixerKickIfNeeded(applyExoVolume: Boolean = true) {
         val pending = pendingMixerKickRestore ?: return
         pendingMixerKickRestore = null
-        runCatching {
-            audioManager?.setStreamVolume(AudioManager.STREAM_MUSIC, pending.systemStep, 0)
-        }
+        hasModifiedSystemVolume = true
+        volumeIpcCoordinator.enqueueTargetStep(pending.systemStep)
         if (applyExoVolume) {
             runCatching {
-                exoPlayer.volume = pending.playerGain
+                applyPlayerGain(pending.playerGain)
             }
         }
     }
@@ -1653,8 +1820,7 @@ class SpatialPlaybackEngine(
             if (isReleased || playbackGeneration.get() != expectedGen || !_state.value.isActive) return@launch
             val currentPct = _state.value.volumePercent
             if (currentPct <= 0) return@launch
-            val am = audioManager ?: return@launch
-            val maxSteps = runCatching { am.getStreamMaxVolume(AudioManager.STREAM_MUSIC) }.getOrDefault(0)
+            val maxSteps = volumeIpcCoordinator.cachedMaxStepsOrZero()
             if (maxSteps <= 1) return@launch
 
             val targetMapping = PlaybackVolumeMapper.mapPercentToSteps(currentPct, maxSteps)
@@ -1667,21 +1833,20 @@ class SpatialPlaybackEngine(
                 .coerceIn(0.02f, 1.0f)
 
             pendingMixerKickRestore = targetMapping
+            hasModifiedSystemVolume = true
             runCatching {
-                exoPlayer.volume = compensatedGain
-                am.setStreamVolume(AudioManager.STREAM_MUSIC, kickStep, 0)
+                applyPlayerGain(compensatedGain)
             }
+            volumeIpcCoordinator.enqueueTargetStep(kickStep, forceApply = true)
             try {
                 delay(QUEST_AUDIO_KICK_HOLD_MS)
             } finally {
                 if (pendingMixerKickRestore === targetMapping) {
                     pendingMixerKickRestore = null
-                    runCatching {
-                        am.setStreamVolume(AudioManager.STREAM_MUSIC, targetMapping.systemStep, 0)
-                    }
                     if (!isReleased) {
+                        volumeIpcCoordinator.enqueueTargetStep(targetMapping.systemStep)
                         runCatching {
-                            exoPlayer.volume = targetMapping.playerGain
+                            applyPlayerGain(targetMapping.playerGain)
                         }
                     }
                 }
@@ -1691,82 +1856,96 @@ class SpatialPlaybackEngine(
         }
     }
 
-    private fun readSystemVolumePercent(): Int {
-        val am = audioManager ?: return 100
-        return runCatching {
-            val max = am.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
-            val cur = am.getStreamVolume(AudioManager.STREAM_MUSIC)
-            PlaybackVolumeMapper.percentFromSystemStep(cur, max)
-        }.getOrDefault(100)
-    }
-
     private fun syncInitialVolumeForSession() {
-        val initialPct = if (_state.value.isActive) {
-            _state.value.volumePercent
-        } else {
-            readSystemVolumePercent()
-        }
-        val maxSteps = runCatching {
-            audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 0
-        }.getOrDefault(0)
-        val mapping = PlaybackVolumeMapper.mapPercentToSteps(
-            volumePercent = initialPct,
-            maxSystemSteps = maxSteps
-        )
-        if (maxSteps > 0) {
-            runCatching {
-                val currentStep = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC)
-                if (currentStep != mapping.systemStep) {
-                    audioManager?.setStreamVolume(AudioManager.STREAM_MUSIC, mapping.systemStep, 0)
+        val syncVersion = volumeMutationVersion.incrementAndGet()
+        hasModifiedSystemVolume = true
+        if (_state.value.isActive) {
+            val activePct = _state.value.volumePercent
+            val cachedMaxSteps = volumeIpcCoordinator.cachedMaxStepsOrZero()
+            if (cachedMaxSteps > 0) {
+                val mapping = PlaybackVolumeMapper.mapPercentToSteps(activePct, cachedMaxSteps)
+                applyPlayerGain(mapping.playerGain)
+                _state.update { it.copy(volumePercent = mapping.clampedPercent) }
+                volumeIpcCoordinator.enqueueTargetStep(mapping.systemStep)
+            } else {
+                applyPlayerGain(activePct / 100f)
+                volumeIpcCoordinator.enqueueTargetPercent(activePct) { resolvedGain ->
+                    if (!isReleased && volumeMutationVersion.get() == syncVersion) {
+                        postToMainThread {
+                            if (!isReleased && volumeMutationVersion.get() == syncVersion) {
+                                applyPlayerGain(resolvedGain)
+                            }
+                        }
+                    }
                 }
             }
+            return
         }
-        exoPlayer.volume = mapping.playerGain
-        _state.update { it.copy(volumePercent = mapping.clampedPercent) }
+
+        // 全新播放会话：先用缓存值零延迟初始化软增益，同时在后台 MediaLib-AudioIpc 线程同步设备物理音量键变化
+        val cachedMaxSteps = volumeIpcCoordinator.cachedMaxStepsOrZero()
+        val optimisticPct = _state.value.volumePercent
+        if (cachedMaxSteps > 0) {
+            val optimisticMapping = PlaybackVolumeMapper.mapPercentToSteps(optimisticPct, cachedMaxSteps)
+            applyPlayerGain(optimisticMapping.playerGain)
+        } else {
+            applyPlayerGain(optimisticPct / 100f)
+        }
+
+        volumeIpcCoordinator.syncSessionVolumeAsync(
+            shouldStillApply = { !isReleased && volumeMutationVersion.get() == syncVersion },
+            onSynced = { mapping ->
+                postToMainThread {
+                    if (!isReleased && volumeMutationVersion.get() == syncVersion) {
+                        applyPlayerGain(mapping.playerGain)
+                        _state.update { it.copy(volumePercent = mapping.clampedPercent) }
+                    }
+                }
+            }
+        )
     }
 
-    private fun restoreSystemVolumeAfterPlayback() {
-        val finalPercent = _state.value.volumePercent
-        val maxSteps = runCatching {
-            audioManager?.getStreamMaxVolume(AudioManager.STREAM_MUSIC) ?: 0
-        }.getOrDefault(0)
-        if (maxSteps > 0) {
-            val roundedStep = PlaybackVolumeMapper.systemStepForRestore(finalPercent, maxSteps)
-            runCatching {
-                val currentStep = audioManager?.getStreamVolume(AudioManager.STREAM_MUSIC)
-                if (currentStep != roundedStep) {
-                    audioManager?.setStreamVolume(AudioManager.STREAM_MUSIC, roundedStep, 0)
-                }
-            }
+    private fun restoreSystemVolumeAfterPlayback(finalPercent: Int) {
+        val restoreVersion = volumeMutationVersion.incrementAndGet()
+        if (hasModifiedSystemVolume) {
+            hasModifiedSystemVolume = false
+            volumeIpcCoordinator.enqueueRestoreVolume(
+                finalPercent = finalPercent,
+                shouldStillApply = { !isReleased && volumeMutationVersion.get() == restoreVersion }
+            )
         }
-        exoPlayer.volume = 1f
+        applyPlayerGain(1f)
     }
 
     fun selectAudioTrack(trackId: String) {
         if (isReleased) return
+        val player = playerComponents?.exoPlayer ?: return
         val target = _state.value.audioTracks.firstOrNull { it.id == trackId } ?: return
-        val group = exoPlayer.currentTracks.groups.getOrNull(target.groupIndex) ?: return
+        val group = player.currentTracks.groups.getOrNull(target.groupIndex) ?: return
         if (group.type != C.TRACK_TYPE_AUDIO || target.trackIndex !in 0 until group.length) return
 
-        val updatedParams = exoPlayer.trackSelectionParameters
+        val updatedParams = player.trackSelectionParameters
             .buildUpon()
             .clearOverridesOfType(C.TRACK_TYPE_AUDIO)
             .setTrackTypeDisabled(C.TRACK_TYPE_AUDIO, false)
             .addOverride(TrackSelectionOverride(group.mediaTrackGroup, target.trackIndex))
             .build()
-        exoPlayer.trackSelectionParameters = updatedParams
+        player.trackSelectionParameters = updatedParams
         logger.log(TAG, "Selected audio track id=$trackId (${target.label})")
     }
 
     fun selectSubtitleTrack(trackId: String?) {
         if (isReleased) return
+        val player = playerComponents?.exoPlayer
         if (trackId == null) {
-            val updatedParams = exoPlayer.trackSelectionParameters
-                .buildUpon()
-                .clearOverridesOfType(C.TRACK_TYPE_TEXT)
-                .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
-                .build()
-            exoPlayer.trackSelectionParameters = updatedParams
+            if (player != null) {
+                val updatedParams = player.trackSelectionParameters
+                    .buildUpon()
+                    .clearOverridesOfType(C.TRACK_TYPE_TEXT)
+                    .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, true)
+                    .build()
+                player.trackSelectionParameters = updatedParams
+            }
             _state.update {
                 it.copy(
                     currentSubtitleText = "",
@@ -1778,17 +1957,18 @@ class SpatialPlaybackEngine(
             return
         }
 
+        if (player == null) return
         val target = _state.value.subtitleTracks.firstOrNull { it.id == trackId } ?: return
-        val group = exoPlayer.currentTracks.groups.getOrNull(target.groupIndex) ?: return
+        val group = player.currentTracks.groups.getOrNull(target.groupIndex) ?: return
         if (group.type != C.TRACK_TYPE_TEXT || target.trackIndex !in 0 until group.length) return
 
-        val updatedParams = exoPlayer.trackSelectionParameters
+        val updatedParams = player.trackSelectionParameters
             .buildUpon()
             .clearOverridesOfType(C.TRACK_TYPE_TEXT)
             .setTrackTypeDisabled(C.TRACK_TYPE_TEXT, false)
             .addOverride(TrackSelectionOverride(group.mediaTrackGroup, target.trackIndex))
             .build()
-        exoPlayer.trackSelectionParameters = updatedParams
+        player.trackSelectionParameters = updatedParams
         logger.log(TAG, "Selected subtitle track id=$trackId (${target.label})")
     }
 
@@ -1831,12 +2011,19 @@ class SpatialPlaybackEngine(
 
     fun stop() {
         if (isReleased) return
+        val components = playerComponents
+        val wasActive = _state.value.isActive
+        val preservedVolumePercent = _state.value.volumePercent
         playbackGeneration.incrementAndGet()
         recoveryJob?.cancel()
         recoveryJob = null
         audioRouteKickJob?.cancel()
         audioRouteKickJob = null
-        restorePendingMixerKickIfNeeded()
+        val hadPendingKick = pendingMixerKickRestore != null
+        pendingMixerKickRestore = null
+        if (hadPendingKick) {
+            hasModifiedSystemVolume = true
+        }
         hasTriggeredStereoKickForSession = false
         activeVideoDecoderName = ""
         activeVideoDecoderIsDolbyHardware = false
@@ -1861,51 +2048,72 @@ class SpatialPlaybackEngine(
         activeSubtitleUrls = emptySet()
         hasNotifiedPlaybackEnded = false
         resetRawVideoSizeState()
-        restoreSystemVolumeAfterPlayback()
-        val prevAssRender = assHandler.render
-        val prevAssTracks = snapshotLibassSessionTracks()
-        val hadLibassActivity = hasUsedLibassInSession ||
-            prevAssRender != null ||
-            prevAssTracks.isNotEmpty() ||
-            assHandler.hasTracks()
+        restoreSystemVolumeAfterPlayback(preservedVolumePercent)
         surfaceNeedsRebind = true
-        exoPlayer.stop()
-        exoPlayer.clearMediaItems()
-        releasePreviousLibassResources(
-            prevRender = prevAssRender,
-            prevTracks = prevAssTracks,
-            hadLibassActivity = hadLibassActivity,
-            expectedGeneration = playbackGeneration.get()
-        )
-        _state.value = PlayerUiState(volumePercent = readSystemVolumePercent())
-        logger.log(TAG, "Playback stopped")
+
+        if (components != null) {
+            val handler = components.assHandler
+            val prevAssRender = handler.render
+            val prevAssTracks = snapshotLibassSessionTracks(handler)
+            val hadLibassActivity = hasUsedLibassInSession ||
+                prevAssRender != null ||
+                prevAssTracks.isNotEmpty() ||
+                handler.hasTracks()
+            components.exoPlayer.stop()
+            components.exoPlayer.clearMediaItems()
+            releasePreviousLibassResources(
+                handler = handler,
+                prevRender = prevAssRender,
+                prevTracks = prevAssTracks,
+                hadLibassActivity = hadLibassActivity,
+                expectedGeneration = playbackGeneration.get()
+            )
+        } else if (assHandlerLazy.isInitialized() && hasUsedLibassInSession) {
+            val handler = assHandlerLazy.value
+            val prevAssRender = handler.render
+            val prevAssTracks = snapshotLibassSessionTracks(handler)
+            releasePreviousLibassResources(
+                handler = handler,
+                prevRender = prevAssRender,
+                prevTracks = prevAssTracks,
+                hadLibassActivity = true,
+                expectedGeneration = playbackGeneration.get()
+            )
+        }
+
+        if (wasActive || components != null) {
+            _state.value = PlayerUiState(volumePercent = preservedVolumePercent)
+            logger.log(TAG, "Playback stopped")
+        } else {
+            _state.value = PlayerUiState(volumePercent = preservedVolumePercent)
+        }
     }
 
-    private fun snapshotLibassSessionTracks(): List<AssTrack> {
+    private fun snapshotLibassSessionTracks(handler: AssHandler): List<AssTrack> {
         val unique = Collections.newSetFromMap(IdentityHashMap<AssTrack, Boolean>())
         synchronized(createdLibassTracks) {
             unique.addAll(createdLibassTracks)
         }
-        synchronized(assHandler) {
-            assHandler.track?.let { unique.add(it) }
-            readAssHandlerAvailableTracksLocked()?.values?.let { unique.addAll(it) }
+        synchronized(handler) {
+            handler.track?.let { unique.add(it) }
+            readAssHandlerAvailableTracksLocked(handler)?.values?.let { unique.addAll(it) }
         }
         return unique.toList()
     }
 
     @Suppress("UNCHECKED_CAST")
-    private fun readAssHandlerAvailableTracksLocked(): MutableMap<String, AssTrack>? =
+    private fun readAssHandlerAvailableTracksLocked(handler: AssHandler): MutableMap<String, AssTrack>? =
         runCatching {
-            assHandlerAvailableTracksField?.get(assHandler) as? MutableMap<String, AssTrack>
+            assHandlerAvailableTracksField?.get(handler) as? MutableMap<String, AssTrack>
         }.getOrNull()
 
-    private fun pruneStaleTracksFromHandler(prevTracks: List<AssTrack>) {
+    private fun pruneStaleTracksFromHandler(handler: AssHandler, prevTracks: List<AssTrack>) {
         if (prevTracks.isEmpty()) return
         synchronized(createdLibassTracks) {
             prevTracks.forEach { createdLibassTracks.remove(it) }
         }
-        synchronized(assHandler) {
-            val map = readAssHandlerAvailableTracksLocked() ?: return
+        synchronized(handler) {
+            val map = readAssHandlerAvailableTracksLocked(handler) ?: return
             if (map.isEmpty()) return
             val iterator = map.entries.iterator()
             while (iterator.hasNext()) {
@@ -1918,6 +2126,7 @@ class SpatialPlaybackEngine(
     }
 
     private fun releasePreviousLibassResources(
+        handler: AssHandler,
         prevRender: AssRender?,
         prevTracks: List<AssTrack>,
         hadLibassActivity: Boolean,
@@ -1928,9 +2137,9 @@ class SpatialPlaybackEngine(
 
         // 若 onMediaItemTransition 未触发（例如相同 MediaItem 重试或从空态 stop），先剔除残留旧轨索引，
         // 并绝不 release 仍由 assHandler.render 持有的 AssRender（否则 AssHandler.createRenderIfNeeded 会跳过重建导致永久僵尸）。
-        pruneStaleTracksFromHandler(prevTracks)
+        pruneStaleTracksFromHandler(handler, prevTracks)
 
-        val currentHandlerRender = assHandler.render
+        val currentHandlerRender = handler.render
         val orphanRender = if (prevRender != null && prevRender !== currentHandlerRender) prevRender else null
         val liveRenderToDetach = if (prevRender != null && prevRender === currentHandlerRender) prevRender else null
 
@@ -1942,9 +2151,9 @@ class SpatialPlaybackEngine(
         runCatching {
             libassCleanupExecutor.execute {
                 if (liveRenderToDetach != null) {
-                    synchronized(assHandler) {
-                        if (!isReleased && assHandler.render === liveRenderToDetach) {
-                            val activeTrack = assHandler.track
+                    synchronized(handler) {
+                        if (!isReleased && handler.render === liveRenderToDetach) {
+                            val activeTrack = handler.track
                             if (activeTrack == null || prevTracks.any { it === activeTrack }) {
                                 runCatching { liveRenderToDetach.setTrack(null) }
                             }
@@ -1957,12 +2166,12 @@ class SpatialPlaybackEngine(
                 for (track in prevTracks) {
                     runCatching { track.release() }
                 }
-                synchronized(assHandler) {
+                synchronized(handler) {
                     if (!isReleased &&
                         playbackGeneration.get() == expectedGeneration &&
-                        !assHandler.hasTracks()
+                        !handler.hasTracks()
                     ) {
-                        runCatching { assHandler.ass.clearFont() }
+                        runCatching { handler.ass.clearFont() }
                     }
                 }
             }
@@ -1973,15 +2182,26 @@ class SpatialPlaybackEngine(
         if (isReleased) return
         isReleased = true
         playbackGeneration.incrementAndGet()
+        volumeMutationVersion.incrementAndGet()
         recoveryJob?.cancel()
         recoveryJob = null
         audioRouteKickJob?.cancel()
         audioRouteKickJob = null
-        restorePendingMixerKickIfNeeded(applyExoVolume = false)
-        restoreSystemVolumeAfterPlayback()
+        val hadPendingKick = pendingMixerKickRestore != null
+        pendingMixerKickRestore = null
+        val shouldRestoreVolume = hasModifiedSystemVolume || hadPendingKick || _state.value.isActive
+        hasModifiedSystemVolume = false
+        val finalVolumePercent = _state.value.volumePercent
+        if (shouldRestoreVolume) {
+            // 先提交最后一次恢复系统音量任务，再优雅 shutdown()，不丢单且绝不阻塞主线程
+            volumeIpcCoordinator.restoreVolumeAndShutdownAsync(finalVolumePercent)
+        } else {
+            volumeIpcCoordinator.shutdownWithoutRestore()
+        }
         hasTriggeredStereoKickForSession = false
         activeVideoDecoderName = ""
         activeVideoDecoderIsDolbyHardware = false
+        val hadLibassSession = hasUsedLibassInSession
         hasUsedLibassInSession = false
         stopBufferingMonitor()
         stopPositionTicker()
@@ -1998,33 +2218,59 @@ class SpatialPlaybackEngine(
         onPostSeekVideoFrameListener = null
         lastRenderedVideoPtsUs.set(C.TIME_UNSET)
         pendingSeekTargetUs.set(C.TIME_UNSET)
-        exoPlayer.clearVideoFrameMetadataListener(videoFrameMetadataListener)
-        exoPlayer.removeListener(playerListener)
-        exoPlayer.removeListener(assHandler)
-        exoPlayer.removeAnalyticsListener(analyticsListener)
-        exoPlayer.release()
-        runCatching { assHandler.renderCallback?.invoke(null) }
-        assHandler.renderCallback = null
-        assHandler.videoTimeCallback = null
-        val remainingTracks = snapshotLibassSessionTracks()
-        createdLibassTracks.clear()
-        // 严格排在所有先前异步 track/render 释放任务之后再执行 assHandler.release()，确保先释放子句柄再释放 ASS_Library
-        val scheduledFinalRelease = runCatching {
-            libassCleanupExecutor.execute {
-                for (track in remainingTracks) {
-                    runCatching { track.release() }
-                }
-                runCatching { assHandler.release() }
-            }
-            libassCleanupExecutor.shutdown()
-            true
-        }.getOrDefault(false)
-        if (!scheduledFinalRelease) {
-            for (track in remainingTracks) {
-                runCatching { track.release() }
-            }
-            runCatching { assHandler.release() }
+
+        val components = playerComponents
+        playerComponents = null
+        if (components != null) {
+            val player = components.exoPlayer
+            player.clearVideoFrameMetadataListener(videoFrameMetadataListener)
+            player.removeListener(playerListener)
+            player.removeListener(components.assHandler)
+            player.removeAnalyticsListener(analyticsListener)
+            player.release()
         }
+
+        if (assHandlerLazy.isInitialized()) {
+            val handler = assHandlerLazy.value
+            runCatching { handler.renderCallback?.invoke(null) }
+            handler.renderCallback = null
+            handler.videoTimeCallback = null
+            val remainingTracks = snapshotLibassSessionTracks(handler)
+            createdLibassTracks.clear()
+            val needsAsyncCleanup = libassCleanupExecutorLazy.isInitialized() ||
+                hadLibassSession ||
+                remainingTracks.isNotEmpty() ||
+                handler.render != null ||
+                handler.hasTracks()
+            if (needsAsyncCleanup) {
+                // 严格排在所有先前异步 track/render 释放任务之后再执行 assHandler.release()，确保先释放子句柄再释放 ASS_Library
+                val scheduledFinalRelease = runCatching {
+                    libassCleanupExecutor.execute {
+                        for (track in remainingTracks) {
+                            runCatching { track.release() }
+                        }
+                        runCatching { handler.release() }
+                    }
+                    libassCleanupExecutor.shutdown()
+                    true
+                }.getOrDefault(false)
+                if (!scheduledFinalRelease) {
+                    for (track in remainingTracks) {
+                        runCatching { track.release() }
+                    }
+                    runCatching { handler.release() }
+                }
+            } else {
+                // AssHandler 仅被 UI 读取过且未加载任何 libass 原生句柄时直接轻量释放，不额外拉起清理线程
+                runCatching { handler.release() }
+            }
+        } else {
+            createdLibassTracks.clear()
+            if (libassCleanupExecutorLazy.isInitialized()) {
+                runCatching { libassCleanupExecutorLazy.value.shutdown() }
+            }
+        }
+
         scope.cancel()
         logger.log(TAG, "SpatialPlaybackEngine released")
     }
@@ -2071,6 +2317,10 @@ class SpatialPlaybackEngine(
         resetVideoAspectState: Boolean = false,
         statusOverride: String? = null
     ) {
+        val components = ensurePlayerInitialized() ?: return
+        val player = components.exoPlayer
+        val handler = components.assHandler
+
         stopBufferingMonitor()
         audioRouteKickJob?.cancel()
         audioRouteKickJob = null
@@ -2157,15 +2407,15 @@ class SpatialPlaybackEngine(
             if (pathLower.endsWith(".m3u8") || containerLower == "hls" || containerLower == "m3u8") {
                 mediaItemBuilder.setMimeType(MimeTypes.APPLICATION_M3U8)
             }
-            DefaultMediaSourceFactory(dataSourceFactory, extractorsFactory)
-                .setSubtitleParserFactory(subtitleParserFactory)
+            DefaultMediaSourceFactory(dataSourceFactory, components.extractorsFactory)
+                .setSubtitleParserFactory(components.subtitleParserFactory)
                 .createMediaSource(mediaItemBuilder.build())
         } else {
             val videoMediaItem = MediaItem.Builder()
                 .setMediaId(spec.itemId)
                 .setUri(playableStreamUrl)
                 .build()
-            ProgressiveMediaSource.Factory(dataSourceFactory, extractorsFactory)
+            ProgressiveMediaSource.Factory(dataSourceFactory, components.extractorsFactory)
                 .setContinueLoadingCheckIntervalBytes(PROGRESSIVE_LOAD_CHECK_INTERVAL_BYTES)
                 .createMediaSource(videoMediaItem)
         }
@@ -2204,29 +2454,30 @@ class SpatialPlaybackEngine(
 
         // 新起播/切线前对有效 Surface 精确重绑一次，防止 Qualcomm MediaCodec 黑屏或卡缓冲
         currentSurface?.takeIf { it.isValid }?.let { validSurface ->
-            exoPlayer.setVideoSurface(validSurface)
+            player.setVideoSurface(validSurface)
             surfaceNeedsRebind = false
         }
 
-        val prevAssRender = assHandler.render
-        val prevAssTracks = snapshotLibassSessionTracks()
+        val prevAssRender = handler.render
+        val prevAssTracks = snapshotLibassSessionTracks(handler)
         val hadLibassActivity = hasUsedLibassInSession ||
             prevAssRender != null ||
             prevAssTracks.isNotEmpty() ||
-            assHandler.hasTracks()
+            handler.hasTracks()
 
-        exoPlayer.setMediaSource(mediaSource)
+        player.setMediaSource(mediaSource)
         releasePreviousLibassResources(
+            handler = handler,
             prevRender = prevAssRender,
             prevTracks = prevAssTracks,
             hadLibassActivity = hadLibassActivity,
             expectedGeneration = generation
         )
         if (spec.startPositionMs > 0L) {
-            exoPlayer.seekTo(spec.startPositionMs)
+            player.seekTo(spec.startPositionMs)
         }
-        exoPlayer.prepare()
-        exoPlayer.playWhenReady = true
+        player.prepare()
+        player.playWhenReady = true
         startBufferingMonitor(generation)
 
         logger.log(
@@ -2250,7 +2501,8 @@ class SpatialPlaybackEngine(
                 delay(SPEED_SAMPLE_INTERVAL_MS)
                 if (isReleased || generation != playbackGeneration.get()) break
 
-                val playerState = exoPlayer.playbackState
+                val player = playerComponents?.exoPlayer ?: break
+                val playerState = player.playbackState
                 if (playerState == Player.STATE_READY || playerState == Player.STATE_ENDED) {
                     break
                 }
@@ -2262,7 +2514,7 @@ class SpatialPlaybackEngine(
                 lastSampleElapsedMs = now
 
                 // 若用户主动暂停在缓冲态，不计入 20 秒零吞吐超时
-                if (!exoPlayer.playWhenReady) {
+                if (!player.playWhenReady) {
                     bufferingStartElapsedMs = now
                     consecutiveZeroSpeedMs = 0L
                     continue
@@ -2324,7 +2576,7 @@ class SpatialPlaybackEngine(
                     }
 
                     // 全部候选线路均 0 吞吐，停止无休止转圈并给出明确中文提示
-                    exoPlayer.stop()
+                    player.stop()
                     stopPositionTicker()
                     val httpPart = if (httpCode > 0) "HTTP 状态码 $httpCode" else "无 HTTP 响应"
                     val baseTimeoutMsg = "流媒体连接超时（0 KB/s，$httpPart），请检查服务器或自定义 UA"
@@ -2514,10 +2766,10 @@ class SpatialPlaybackEngine(
     }
 
     private fun currentSafePositionMs(): Long =
-        exoPlayer.currentPosition.coerceAtLeast(0L)
+        playerComponents?.exoPlayer?.currentPosition?.coerceAtLeast(0L) ?: 0L
 
     private fun currentSafeDurationMs(): Long {
-        val duration = exoPlayer.duration
+        val duration = playerComponents?.exoPlayer?.duration ?: C.TIME_UNSET
         return if (duration == C.TIME_UNSET || duration < 0L) 0L else duration
     }
 
@@ -3030,5 +3282,327 @@ internal class AdaptiveCinemaLoadControl(
         const val STREAK_WINDOW_MS = 25_000L
         const val MID_ESCALATED_REBUFFER_MS = 6_000L
         const val MAX_ESCALATED_REBUFFER_MS = 9_000L
+    }
+}
+
+internal interface SystemVolumeBackend {
+    fun getStreamMaxVolume(): Int
+    fun getStreamVolume(): Int
+    fun setStreamVolume(step: Int)
+}
+
+private class AndroidSystemVolumeBackend(
+    private val audioManager: AudioManager
+) : SystemVolumeBackend {
+    override fun getStreamMaxVolume(): Int = runCatching {
+        audioManager.getStreamMaxVolume(AudioManager.STREAM_MUSIC)
+    }.getOrDefault(0)
+
+    override fun getStreamVolume(): Int = runCatching {
+        audioManager.getStreamVolume(AudioManager.STREAM_MUSIC)
+    }.getOrDefault(0)
+
+    override fun setStreamVolume(step: Int) {
+        runCatching {
+            audioManager.setStreamVolume(AudioManager.STREAM_MUSIC, step, 0)
+        }
+    }
+}
+
+/**
+ * 异步 AudioManager Binder IPC 协调器（单线程守护执行器 `MediaLib-AudioIpc` + 步进缓存 + 高频合帧覆盖）：
+ * - `maxSystemVolumeSteps` 仅在后台首次获取有效正值后缓存，消除每次 1% 调音量的重复 Binder IPC；
+ * - 连续高频调音量通过 `AtomicInteger` 合帧覆盖为最新目标硬件步进，后台任务只应用最新值，
+ *   且当 `targetStep == lastAppliedSystemStep` 时完全跳过 Binder IPC；
+ * - 释放时先将最终恢复系统音量任务入队再优雅 `shutdown()`，绝不丢单、绝不阻塞主线程。
+ */
+internal class AudioVolumeIpcCoordinator(
+    private val backend: SystemVolumeBackend?,
+    private val executorFactory: () -> ExecutorService = {
+        Executors.newSingleThreadExecutor { runnable ->
+            Thread(runnable, "MediaLib-AudioIpc").apply {
+                isDaemon = true
+            }
+        }
+    }
+) {
+    private data class PendingPercentRequest(
+        val percent: Int,
+        val onResolvedGain: ((Float) -> Unit)?
+    )
+
+    private val executorLazy: Lazy<ExecutorService> = lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        executorFactory()
+    }
+    private val cachedMaxSteps = AtomicInteger(UNSET)
+    private val lastAppliedSystemStep = AtomicInteger(UNSET)
+    private val pendingTargetStep = AtomicInteger(NO_PENDING)
+    private val pendingPercentRequest = AtomicReference<PendingPercentRequest?>(null)
+    private val forceNextStepApply = AtomicBoolean(false)
+    private val drainScheduled = AtomicBoolean(false)
+    private val inFlightReads = AtomicInteger(0)
+    private val isShuttingDown = AtomicBoolean(false)
+
+    private val drainRunnable = Runnable {
+        try {
+            while (!isShuttingDown.get()) {
+                val targetStep = pendingTargetStep.getAndSet(NO_PENDING)
+                if (targetStep != NO_PENDING) {
+                    val force = forceNextStepApply.getAndSet(false)
+                    applyStepOnWorker(targetStep, force)
+                    continue
+                }
+                val percentReq = pendingPercentRequest.getAndSet(null)
+                if (percentReq != null) {
+                    val maxSteps = resolveMaxStepsOnWorker()
+                    val mapping = PlaybackVolumeMapper.mapPercentToSteps(percentReq.percent, maxSteps)
+                    if (maxSteps > 0) {
+                        applyStepOnWorker(mapping.systemStep, force = false)
+                    }
+                    if (!isShuttingDown.get()) {
+                        percentReq.onResolvedGain?.invoke(mapping.playerGain)
+                    }
+                    continue
+                }
+                break
+            }
+        } finally {
+            drainScheduled.set(false)
+            if (!isShuttingDown.get() && hasPendingWrite()) {
+                scheduleDrainIfNeeded()
+            }
+        }
+    }
+
+    fun cachedMaxStepsOrZero(): Int = cachedMaxSteps.get().coerceAtLeast(0)
+
+    fun lastAppliedStepOrUnset(): Int = lastAppliedSystemStep.get()
+
+    fun isExecutorCreated(): Boolean = executorLazy.isInitialized()
+
+    fun warmupAsync() {
+        if (backend == null || isShuttingDown.get() || cachedMaxSteps.get() > 0) return
+        inFlightReads.incrementAndGet()
+        val submitted = submitTask {
+            try {
+                if (!isShuttingDown.get()) {
+                    val maxSteps = resolveMaxStepsOnWorker()
+                    if (maxSteps > 0 && lastAppliedSystemStep.get() == UNSET) {
+                        val current = backend.getStreamVolume().coerceIn(0, maxSteps)
+                        lastAppliedSystemStep.compareAndSet(UNSET, current)
+                    }
+                }
+            } finally {
+                inFlightReads.decrementAndGet()
+            }
+        }
+        if (!submitted) {
+            inFlightReads.decrementAndGet()
+        }
+    }
+
+    fun readSystemVolumeAsync(
+        onResult: (maxSteps: Int, currentStep: Int, volumePercent: Int) -> Unit
+    ) {
+        if (backend == null || isShuttingDown.get()) return
+        inFlightReads.incrementAndGet()
+        val submitted = submitTask {
+            try {
+                if (isShuttingDown.get()) return@submitTask
+                val maxSteps = resolveMaxStepsOnWorker()
+                if (maxSteps <= 0) {
+                    onResult(0, 0, SpatialPlaybackEngine.DEFAULT_INITIAL_VOLUME_PERCENT)
+                    return@submitTask
+                }
+                val currentStep = backend.getStreamVolume().coerceIn(0, maxSteps)
+                lastAppliedSystemStep.set(currentStep)
+                val pct = PlaybackVolumeMapper.percentFromSystemStep(currentStep, maxSteps)
+                onResult(maxSteps, currentStep, pct)
+            } finally {
+                inFlightReads.decrementAndGet()
+            }
+        }
+        if (!submitted) {
+            inFlightReads.decrementAndGet()
+        }
+    }
+
+    fun syncSessionVolumeAsync(
+        shouldStillApply: () -> Boolean,
+        onSynced: (mapping: PlaybackVolumeMapping) -> Unit
+    ) {
+        if (backend == null || isShuttingDown.get()) return
+        inFlightReads.incrementAndGet()
+        val submitted = submitTask {
+            try {
+                if (isShuttingDown.get() || !shouldStillApply()) return@submitTask
+                val maxSteps = resolveMaxStepsOnWorker()
+                if (maxSteps <= 0) return@submitTask
+                val currentStep = backend.getStreamVolume().coerceIn(0, maxSteps)
+                lastAppliedSystemStep.set(currentStep)
+                if (isShuttingDown.get() || !shouldStillApply()) return@submitTask
+                val systemPct = PlaybackVolumeMapper.percentFromSystemStep(currentStep, maxSteps)
+                val mapping = PlaybackVolumeMapper.mapPercentToSteps(systemPct, maxSteps)
+                if (mapping.systemStep != currentStep) {
+                    backend.setStreamVolume(mapping.systemStep)
+                    lastAppliedSystemStep.set(mapping.systemStep)
+                }
+                if (!isShuttingDown.get() && shouldStillApply()) {
+                    onSynced(mapping)
+                }
+            } finally {
+                inFlightReads.decrementAndGet()
+            }
+        }
+        if (!submitted) {
+            inFlightReads.decrementAndGet()
+        }
+    }
+
+    fun enqueueTargetStep(targetStep: Int, forceApply: Boolean = false) {
+        if (backend == null || isShuttingDown.get()) return
+        val safeStep = targetStep.coerceAtLeast(0)
+        if (!forceApply &&
+            !drainScheduled.get() &&
+            inFlightReads.get() == 0 &&
+            !hasPendingWrite() &&
+            lastAppliedSystemStep.get() == safeStep
+        ) {
+            return
+        }
+        pendingPercentRequest.set(null)
+        if (forceApply) {
+            forceNextStepApply.set(true)
+        }
+        pendingTargetStep.set(safeStep)
+        scheduleDrainIfNeeded()
+    }
+
+    fun enqueueTargetPercent(
+        volumePercent: Int,
+        onResolvedGain: ((Float) -> Unit)? = null
+    ) {
+        if (backend == null || isShuttingDown.get()) return
+        val clamped = volumePercent.coerceIn(0, 100)
+        pendingTargetStep.set(NO_PENDING)
+        forceNextStepApply.set(false)
+        pendingPercentRequest.set(PendingPercentRequest(clamped, onResolvedGain))
+        scheduleDrainIfNeeded()
+    }
+
+    fun enqueueRestoreVolume(
+        finalPercent: Int,
+        shouldStillApply: () -> Boolean
+    ) {
+        if (backend == null || isShuttingDown.get()) return
+        val clamped = finalPercent.coerceIn(0, 100)
+        val cachedMax = cachedMaxSteps.get()
+        if (cachedMax > 0) {
+            val roundedStep = PlaybackVolumeMapper.systemStepForRestore(clamped, cachedMax)
+            enqueueTargetStep(roundedStep, forceApply = false)
+            return
+        }
+        clearPendingWrites()
+        submitTask {
+            if (isShuttingDown.get() || !shouldStillApply()) return@submitTask
+            val maxSteps = resolveMaxStepsOnWorker()
+            if (maxSteps > 0) {
+                val roundedStep = PlaybackVolumeMapper.systemStepForRestore(clamped, maxSteps)
+                applyStepOnWorker(roundedStep, force = false)
+            }
+        }
+    }
+
+    fun restoreVolumeAndShutdownAsync(finalPercent: Int) {
+        if (!isShuttingDown.compareAndSet(false, true)) return
+        clearPendingWrites()
+        if (backend == null) {
+            if (executorLazy.isInitialized()) {
+                runCatching { executorLazy.value.shutdown() }
+            }
+            return
+        }
+        val clamped = finalPercent.coerceIn(0, 100)
+        val executor = executorLazy.value
+        runCatching {
+            executor.execute {
+                val maxSteps = resolveMaxStepsOnWorker()
+                if (maxSteps > 0) {
+                    val roundedStep = PlaybackVolumeMapper.systemStepForRestore(clamped, maxSteps)
+                    applyStepOnWorker(roundedStep, force = false)
+                }
+            }
+        }
+        runCatching { executor.shutdown() }
+    }
+
+    fun shutdownWithoutRestore() {
+        if (!isShuttingDown.compareAndSet(false, true)) return
+        clearPendingWrites()
+        if (executorLazy.isInitialized()) {
+            runCatching { executorLazy.value.shutdown() }
+        }
+    }
+
+    private fun clearPendingWrites() {
+        pendingTargetStep.set(NO_PENDING)
+        pendingPercentRequest.set(null)
+        forceNextStepApply.set(false)
+    }
+
+    private fun hasPendingWrite(): Boolean =
+        pendingTargetStep.get() != NO_PENDING || pendingPercentRequest.get() != null
+
+    private fun scheduleDrainIfNeeded() {
+        if (isShuttingDown.get()) return
+        if (drainScheduled.compareAndSet(false, true)) {
+            val submitted = submitTask(drainRunnable)
+            if (!submitted) {
+                drainScheduled.set(false)
+            }
+        }
+    }
+
+    private fun submitTask(task: Runnable): Boolean {
+        if (isShuttingDown.get()) return false
+        return runCatching {
+            executorLazy.value.execute(task)
+            true
+        }.getOrDefault(false)
+    }
+
+    private fun resolveMaxStepsOnWorker(): Int {
+        val current = cachedMaxSteps.get()
+        if (current > 0) return current
+        val queried = backend?.getStreamMaxVolume()?.coerceAtLeast(0) ?: 0
+        if (queried > 0) {
+            cachedMaxSteps.set(queried)
+        }
+        return queried
+    }
+
+    private fun applyStepOnWorker(targetStep: Int, force: Boolean) {
+        val b = backend ?: return
+        val maxSteps = resolveMaxStepsOnWorker()
+        if (maxSteps <= 0) return
+        val clampedStep = targetStep.coerceIn(0, maxSteps)
+        val prev = lastAppliedSystemStep.get()
+        val effectivePrev = if (prev == UNSET) {
+            val current = b.getStreamVolume().coerceIn(0, maxSteps)
+            lastAppliedSystemStep.set(current)
+            current
+        } else {
+            prev
+        }
+        if (!force && clampedStep == effectivePrev) {
+            return
+        }
+        b.setStreamVolume(clampedStep)
+        lastAppliedSystemStep.set(clampedStep)
+    }
+
+    internal companion object {
+        const val UNSET = -1
+        private const val NO_PENDING = -1
     }
 }

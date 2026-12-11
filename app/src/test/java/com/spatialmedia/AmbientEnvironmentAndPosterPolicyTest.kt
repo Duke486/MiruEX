@@ -10,6 +10,7 @@ import com.spatialmedia.spatial.AmbientGlowPalette
 import com.spatialmedia.spatial.AmbientGlowTextureSynthesizer
 import com.spatialmedia.spatial.AmbientRgb
 import com.spatialmedia.spatial.DimmedPassthroughLutPolicy
+import com.spatialmedia.spatial.SpatialEnvironment3DManager
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
 import org.junit.Assert.assertArrayEquals
@@ -113,6 +114,49 @@ class AmbientEnvironmentAndPosterPolicyTest {
         val maxBlue = DimmedPassthroughLutPolicy.mapChannel(15, 0.30f)
         assertTrue("Expected cinema dimming (~27%): maxRed=$maxRed", maxRed in 60..75)
         assertTrue("Expected subtle cool tint: maxBlue=$maxBlue > maxRed=$maxRed", maxBlue > maxRed)
+
+        // 校验预计算 16 项通道查表构建的 Lut(16) 与逐项 mapChannel 公式 4096 个槽位逐字节 100% 一致
+        val builtLut = DimmedPassthroughLutPolicy.buildLut()
+        val defaultLut = DimmedPassthroughLutPolicy.getDefaultLut()
+        assertEquals(DimmedPassthroughLutPolicy.LUT_DIMENSION, builtLut.dimension)
+        val tableField = builtLut.javaClass.getDeclaredField("table").apply { isAccessible = true }
+        val table = tableField.get(builtLut) as IntArray
+        val defaultTable = tableField.get(defaultLut) as IntArray
+        assertArrayEquals(table, defaultTable)
+        assertEquals(16 * 16 * 16, table.size)
+        for (b in 0 until 16) {
+            val expectedB = DimmedPassthroughLutPolicy.mapChannel(b, 0.30f)
+            for (g in 0 until 16) {
+                val expectedG = DimmedPassthroughLutPolicy.mapChannel(g, 0.27f)
+                for (r in 0 until 16) {
+                    val expectedR = DimmedPassthroughLutPolicy.mapChannel(r, 0.27f)
+                    val packed = table[b * 256 + g * 16 + r]
+                    val actualR = packed and 0xFF
+                    val actualG = (packed ushr 8) and 0xFF
+                    val actualB = (packed ushr 16) and 0xFF
+                    assertEquals("Mismatch R at ($r,$g,$b)", expectedR, actualR)
+                    assertEquals("Mismatch G at ($r,$g,$b)", expectedG, actualG)
+                    assertEquals("Mismatch B at ($r,$g,$b)", expectedB, actualB)
+                }
+            }
+        }
+    }
+
+    @Test
+    fun spatialEnvironment3DManager_warmupBackgroundIsIdempotentAndThreadSafe() {
+        val errors = java.util.concurrent.ConcurrentLinkedQueue<Throwable>()
+        val threads = List(4) {
+            Thread {
+                runCatching {
+                    SpatialEnvironment3DManager.warmupBackground()
+                    SpatialEnvironment3DManager.warmupBackground()
+                }.onFailure { errors.add(it) }
+            }
+        }
+        threads.forEach { it.start() }
+        threads.forEach { it.join(5_000L) }
+        assertTrue("Expected zero errors during concurrent warmupBackground: $errors", errors.isEmpty())
+        assertEquals(16, DimmedPassthroughLutPolicy.getDefaultLut().dimension)
     }
 
     @Test

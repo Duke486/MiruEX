@@ -15,15 +15,15 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 
 /**
- * Apple visionOS / Apple TV+ 空间玻璃视觉体系：
+ * 空间玻璃视觉体系：
  * - 沉静通透的烟熏黑曜石磨砂层级（`0xD8151923` / `0xCC1E2433` / Hover `0xE42B3346`），
  *   搭配柔和顶光镜面发丝边（`0x5EFFFFFF → 0x1EFFFFFF → 0x0CFFFFFF`）；
  * - 杜绝廉价霓虹、青蓝线框与噪杂边框，让影片海报与剧照成为唯一视觉主角；
  * - 圆润胶囊与悬浮饰件几何（`999.dp` 胶囊、`24.dp–32.dp` 浮层、`18.dp` 海报卡片）；
- * - 保留全部旧常量名并重映射至纯正 visionOS 空间玻璃色板，确保跨面板零断链。
+ * - 保留全部旧常量名并重映射至统一空间玻璃色板，确保跨面板零断链。
  */
 object SpatialPalette {
-    // --- visionOS 沉静烟熏黑曜石磨砂层级 ---
+    // --- 沉静烟熏黑曜石磨砂层级 ---
     val ObsidianGlass = Color(0xD8151923)
     val ObsidianGlassElevated = Color(0xCC1E2433)
     val ElevatedGlass = Color(0xCC1E2433)
@@ -42,7 +42,7 @@ object SpatialPalette {
     val GlassBorderActive = Color(0xEBFFFFFF)
     val DividerHairline = Color(0x1FFFFFFF)
 
-    // --- visionOS 空间磨砂主画布（配合 ALPHA_BLEND + 真高斯模糊底光） ---
+    // --- 空间磨砂主画布（配合 ALPHA_BLEND + 真高斯模糊底光） ---
     val CanvasGlassBrush: Brush = Brush.verticalGradient(
         colors = listOf(
             Color(0xD81B212E),
@@ -76,7 +76,7 @@ object SpatialPalette {
         )
     )
 
-    // visionOS 经典顶光镜面折光发丝边
+    // 经典顶光镜面折光发丝边
     val GlassRimBrush: Brush = Brush.verticalGradient(
         colors = listOf(
             Color(0x5EFFFFFF),
@@ -101,7 +101,7 @@ object SpatialPalette {
         )
     )
 
-    // --- Apple TV+ / visionOS 高对比洁净控件 ---
+    // --- 高对比洁净控件 ---
     val PrimaryButtonBg = Color(0xFFFFFFFF)
     val PrimaryButtonHoverBg = Color(0xFFFFFFFF)
     val PrimaryButtonPressedBg = Color(0xFFE2E5EE)
@@ -138,7 +138,7 @@ object SpatialPalette {
     val DangerRose = Color(0xFFF87171)
     val StarGold = Color(0xFFFACC15)
 
-    // --- 4XVR 微进度胶囊语义高亮色 ---
+    // --- 微进度胶囊语义高亮色 ---
     val MicroScrubForward = Color(0xFFE6F4FF)
     val MicroScrubBackward = Color(0xFFFFE5C2)
 
@@ -146,7 +146,7 @@ object SpatialPalette {
     val ProgressActive = Color(0xFFFFFFFF)
     val ProgressTrack = Color(0x38FFFFFF)
 
-    // --- visionOS 标准几何圆角 ---
+    // --- 标准几何圆角 ---
     val PillShape = RoundedCornerShape(999.dp)
     val CardShape = RoundedCornerShape(18.dp)
     val SheetShape = RoundedCornerShape(28.dp)
@@ -179,7 +179,7 @@ private val SpatialDarkColorScheme = darkColorScheme(
 )
 
 /**
- * 针对 Meta Quest 3（700 dp/m @ 1.85m 沉浸大视口）精调的 Apple TV+ 编辑感清晰字体阶梯。
+ * 针对 Meta Quest 3（700 dp/m @ 1.85m 沉浸大视口）精调的清晰字体阶梯。
  */
 private val SpatialTypography = Typography(
     displaySmall = TextStyle(

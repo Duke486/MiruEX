@@ -196,7 +196,7 @@ internal fun EmptyServerOnboardingView(
                 }
 
                 Text(
-                    text = "欢迎使用空间影院",
+                    text = "欢迎使用 MiruEX",
                     style = MaterialTheme.typography.displaySmall,
                     color = SpatialPalette.TextPrimary,
                     textAlign = TextAlign.Center
@@ -389,7 +389,7 @@ internal fun EmptyServerOnboardingView(
                                 color = SpatialPalette.TextPrimary
                             )
                             Text(
-                                text = "支持 302 STRM 直连与 Infuse 风格刮削",
+                                text = "支持 302 STRM 直连与标准媒体库刮削",
                                 fontSize = 12.5.sp,
                                 color = SpatialPalette.TextMuted
                             )
@@ -429,7 +429,7 @@ internal fun EmptyServerOnboardingView(
                         modifier = Modifier.size(15.dp)
                     )
                     Text(
-                        text = "所有服务器地址、账密与 TMDB/AI 密钥均通过本机 Android Keystore 加密存储，零云端上传。",
+                        text = "所有服务器地址、账密与 TMDB/AI 密钥均通过本机 Android Keystore 加密存储，开发者不收集任何数据。",
                         fontSize = 13.sp,
                         color = SpatialPalette.TextMuted
                     )
@@ -440,7 +440,7 @@ internal fun EmptyServerOnboardingView(
 }
 
 /**
- * Apple visionOS 4 位隐私密码解锁弹窗（导出供 PosterWallPanel 最顶层叠加）：
+ * 空间磨砂玻璃 4 位隐私密码解锁弹窗（导出供 PosterWallPanel 最顶层叠加）：
  * - 输入满 4 位数字自动提交校验；
  * - 3×4 VR 友好大尺寸圆形按键（`58.dp`），悬停镜面高亮；
  * - 密码错误时展示柔和珊瑚红提示并自动重置圆点等待重输。
@@ -776,7 +776,7 @@ private fun PinCircleKey(
 }
 
 /**
- * Apple visionOS 空间玻璃设置弹窗（`30.dp` 圆角 + 5 大清晰页签：媒体源与隐私 / 刮削与扫描 / 操控防漂移 / 字幕偏好 / 诊断日志）。
+ * 空间玻璃设置弹窗（`30.dp` 圆角 + 清晰分组页签：媒体源与隐私 / 刮削与扫描 / 语音搜索 / 界面与操控 / 字幕偏好 / 诊断日志）。
  * 100% 完整保留 NativeSettingsField（AndroidView EditText）在 Meta Quest 3 唤起虚拟键盘不失焦实现。
  */
 @Composable
@@ -1595,7 +1595,7 @@ private fun SourcesSettingsTab(
                 NativeSettingsField(
                     value = customUserAgent,
                     onValueChange = onUserAgentChange,
-                    label = "自定义 User-Agent（302 校验）",
+                    label = "自定义 User-Agent（按服务器需要选填）",
                     placeholder = ServerConfig.DEFAULT_USER_AGENT,
                     inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS,
                     imeOptions = EditorInfo.IME_ACTION_DONE,
@@ -1804,7 +1804,7 @@ private fun SourcesSettingsTab(
 }
 
 /**
- * Apple 分组磨砂玻璃卡：来源隐私锁（4 位密码）+ 内联 VR 圆形数字键盘设置流程。
+ * 分组磨砂玻璃卡：来源隐私锁（4 位密码）+ 内联 VR 圆形数字键盘设置流程。
  */
 @Composable
 private fun PrivacyLockSettingsCard(
@@ -2580,7 +2580,7 @@ private fun VoiceSearchSettingsTab(
                         )
                     }
                     Text(
-                        text = "• 凭据仅存于 Quest 3 本机 Android Keystore AES-256-GCM 加密存储，绝不写入日志或源码。\n• 首次点击搜索栏麦克风时会请求系统录音权限，授权后支持边说边出中文结果，说完停顿 0.8 秒自动收敛搜索并剔除末尾句号。",
+                        text = "• 凭据仅存于 Quest 本机 Android Keystore AES-256-GCM 加密存储，开发者不收集任何数据。\n• 首次点击搜索栏麦克风时会请求系统录音权限；授权并发起语音搜索时，实时录音流将直连您配置的火山引擎语音接口完成中文转写，说完停顿 0.8 秒自动收敛搜索并剔除末尾句号。",
                         style = MaterialTheme.typography.bodySmall,
                         color = SpatialPalette.TextSecondary
                     )
@@ -3794,8 +3794,14 @@ private fun ScraperSettingsTab(
                     }
 
                     Text(
-                        text = "影片详情页同时支持「换源匹配」，可手动输入 TMDB ID 精准修正冷门或同名影片。",
+                        text = "影片详情页同时支持「换源匹配」，可手动输入 TMDB ID 精准修正冷门或同名影片。启用在线刮削时，仅会将解析后的片名或相对路径直连发送至您配置的 TMDB / 自定义 AI 接口。",
                         style = MaterialTheme.typography.bodySmall,
+                        color = SpatialPalette.TextMuted
+                    )
+
+                    Text(
+                        text = "TMDB 归属声明：This product uses the TMDB API but is not endorsed or certified by TMDB.（本产品使用 TMDB API，但未获得 TMDB 的认可或认证。）",
+                        style = MaterialTheme.typography.labelSmall,
                         color = SpatialPalette.TextMuted
                     )
                 }
@@ -4127,6 +4133,32 @@ private fun DiagnosticsLogTab(
                 fontFamily = FontFamily.Monospace,
                 color = if (logPreview != null) SpatialPalette.TextSecondary else SpatialPalette.TextMuted
             )
+        }
+
+        Surface(
+            modifier = Modifier.fillMaxWidth(),
+            shape = RoundedCornerShape(18.dp),
+            color = SpatialPalette.ObsidianSurfaceSubtle,
+            border = BorderStroke(0.85.dp, SpatialPalette.GlassBorderSubtle)
+        ) {
+            Column(
+                modifier = Modifier.padding(horizontal = 16.dp, vertical = 12.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = "关于 MiruEX · 隐私、TMDB 归属与开源许可声明",
+                    style = MaterialTheme.typography.labelLarge,
+                    color = SpatialPalette.TextPrimary
+                )
+                Text(
+                    text = "MiruEX 仅为本地与自建媒体服务器播放器客户端，不提供任何影视内容或数据源；开发者不收集任何遥测或用户数据，所有凭据仅加密保存在本机。\n" +
+                        "TMDB：This product uses the TMDB API but is not endorsed or certified by TMDB.\n" +
+                        "开源与第三方组件：基于 Meta Spatial SDK、AndroidX Media3、Jellyfin Media3 FFmpeg Decoder、libass-android、Jetpack Compose、OkHttp 与 Coil 构建，详见 APK 内 THIRD_PARTY_NOTICES.txt 与仓库 LICENSE / LICENSE-EXCEPTION.md。",
+                    style = MaterialTheme.typography.bodySmall,
+                    color = SpatialPalette.TextMuted,
+                    lineHeight = 18.sp
+                )
+            }
         }
     }
 }

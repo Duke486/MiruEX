@@ -1,5 +1,6 @@
 package com.spatialmedia.data.webdav
 
+import com.spatialmedia.data.scraper.AiMetadataFallbackClient
 import com.spatialmedia.data.scraper.HybridScraperEngine
 import com.spatialmedia.data.scraper.ScrapeItemResult
 import com.spatialmedia.data.scraper.ScrapePhase
@@ -578,8 +579,8 @@ class WebDavRepositoryTest {
     }
 
     @Test
-    fun `Infuse strict favorite-library mode mounts only starred dirs, aggregates them, preserves per-dir browsing, and skips unstarred dirs`() = runTest {
-        fakeDirs["/"] = "\"root-infuse\"" to listOf(
+    fun `strict favorite-library mode mounts only starred dirs, aggregates them, preserves per-dir browsing, and skips unstarred dirs`() = runTest {
+        fakeDirs["/"] = "\"root-starred\"" to listOf(
             FakeEntry("电影", isDirectory = true, etag = "\"d-movies\""),
             FakeEntry("VR精选", isDirectory = true, etag = "\"d-vr\""),
             FakeEntry("私密备份", isDirectory = true, etag = "\"d-backup\"")
@@ -1566,6 +1567,371 @@ class WebDavRepositoryTest {
         } finally {
             tmdbServer.shutdown()
         }
+    }
+
+    @Test
+    fun `incremental scrape persists AI evaluation so unmatched items never repeat AI calls across rescans and restarts`() = runTest {
+        fakeDirs["/"] = "\"root-ai\"" to listOf(
+            FakeEntry("私人视频", isDirectory = true, etag = "\"lib-priv-v1\"")
+        )
+        fakeDirs["/私人视频"] = "\"lib-priv-v1\"" to listOf(
+            FakeEntry("私人旅行录像_XYZ9988.mkv", isDirectory = false, size = 4_000_000L, etag = "\"p1\"")
+        )
+
+        val tmdbCalls = AtomicInteger(0)
+        val aiCalls = AtomicInteger(0)
+        var aiShouldFailWith500 = true
+        val tmdbServer = MockWebServer()
+        val aiServer = MockWebServer()
+
+        tmdbServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                tmdbCalls.incrementAndGet()
+                return MockResponse().setResponseCode(200).setBody("""{"page":1,"total_results":0,"results":[]}""")
+            }
+        }
+        aiServer.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                aiCalls.incrementAndGet()
+                return if (aiShouldFailWith500) {
+                    MockResponse().setResponseCode(500).setBody("""{"error":"upstream"}""")
+                } else {
+                    MockResponse().setResponseCode(200).setBody(
+                        """{"choices":[{"message":{"role":"assistant","content":"[]"}}],"usage":{"total_tokens":42}}"""
+                    )
+                }
+            }
+        }
+        tmdbServer.start()
+        aiServer.start()
+
+        try {
+            val cache = FileWebDavCatalogCache(tempFolder.newFolder("ai-dedup-cache"))
+            val favConfig = serverConfig().copy(favoriteDirs = listOf("/私人视频"))
+            val tmdbClient = TmdbApiClient(
+                okHttpClient = okHttpClient,
+                apiKey = "test-tmdb-key",
+                baseUrl = tmdbServer.url("/3").toString().trimEnd('/'),
+                logger = logger
+            )
+            val aiClient = AiMetadataFallbackClient(
+                okHttpClient = okHttpClient,
+                baseUrl = aiServer.url("/v1").toString().trimEnd('/'),
+                model = "gpt-4o-mini",
+                apiKey = "sk-test-ai-key",
+                logger = logger
+            )
+            val engineWithAi = HybridScraperEngine(tmdbClient = tmdbClient, aiClient = aiClient, logger = logger)
+            val repo1 = WebDavRepository(
+                initialServer = favConfig,
+                okHttpClient = okHttpClient,
+                logger = logger,
+                catalogCache = cache,
+                strictFavoriteLibraries = true
+            )
+
+            // 1. 首次刮削遇到 AI 500 故障：不应误标 aiAttempted=true，允许后续补判
+            repo1.scrapeLibraryWithEngine("/私人视频", engineWithAi, forceRescrape = false).getOrThrow()
+            assertEquals(1, aiCalls.get())
+            val tmdbAfterFirstRun = tmdbCalls.get()
+            assertTrue(tmdbAfterFirstRun >= 1)
+
+            // 2. AI 恢复正常后增量刮削：跳过已评估的 L2 TMDB 直接补判一次 L3 AI，并永久落盘 aiAttempted=true
+            aiShouldFailWith500 = false
+            repo1.scrapeLibraryWithEngine("/私人视频", engineWithAi, forceRescrape = false).getOrThrow()
+            assertEquals("AI 恢复后应补判 1 次", 2, aiCalls.get())
+            assertEquals("已确认 L2 TMDB 未命中的旧片补判 AI 时不应重查 TMDB", tmdbAfterFirstRun, tmdbCalls.get())
+
+            // 3. 同会话再次增量扫库 + 增量刮削：0 次 AI、0 次 TMDB！
+            repo1.indexLibraryProgressive(
+                libraryId = "/私人视频",
+                forceRefresh = false,
+                resetSessionScanState = true,
+                verifyAllDirectories = true
+            ).getOrThrow()
+            val repeatBatch = repo1.scrapeLibraryWithEngine("/私人视频", engineWithAi, forceRescrape = false).getOrThrow()
+            assertEquals("已由 AI 评估过的片绝不能再次刮削", 0, repeatBatch.results.size)
+            assertEquals(2, aiCalls.get())
+            assertEquals(tmdbAfterFirstRun, tmdbCalls.get())
+
+            // 4. 冷重启新仓库实例后再次增量刮削：仍 0 次 AI、0 次 TMDB！
+            val repo2 = WebDavRepository(
+                initialServer = favConfig,
+                okHttpClient = okHttpClient,
+                logger = logger,
+                catalogCache = cache,
+                strictFavoriteLibraries = true
+            )
+            val afterRestartBatch = repo2.scrapeLibraryWithEngine("/私人视频", engineWithAi, forceRescrape = false).getOrThrow()
+            assertEquals(0, afterRestartBatch.results.size)
+            assertEquals(2, aiCalls.get())
+            assertEquals(tmdbAfterFirstRun, tmdbCalls.get())
+
+            // 5. 远端新增 1 部新片后增量扫描 + 增量刮削：仅新片调用 AI，旧片绝不重复判断
+            fakeDirs["/私人视频"] = "\"lib-priv-v2\"" to listOf(
+                FakeEntry("私人旅行录像_XYZ9988.mkv", isDirectory = false, size = 4_000_000L, etag = "\"p1\""),
+                FakeEntry("未知新片_ABC7766.mkv", isDirectory = false, size = 5_000_000L, etag = "\"p2\"")
+            )
+            repo2.indexLibraryProgressive(
+                libraryId = "/私人视频",
+                forceRefresh = false,
+                resetSessionScanState = true,
+                verifyAllDirectories = true
+            ).getOrThrow()
+            val newItemBatch = repo2.scrapeLibraryWithEngine("/私人视频", engineWithAi, forceRescrape = false).getOrThrow()
+            assertEquals("仅新增的 1 部影片进入刮削队列", 1, newItemBatch.results.size)
+            assertEquals(3, aiCalls.get())
+
+            // 6. 显式 forceRescrape=true 时允许强制重刮全部 2 部
+            val forcedBatch = repo2.scrapeLibraryWithEngine("/私人视频", engineWithAi, forceRescrape = true).getOrThrow()
+            assertEquals(2, forcedBatch.results.size)
+            assertEquals(4, aiCalls.get())
+        } finally {
+            tmdbServer.shutdown()
+            aiServer.shutdown()
+        }
+    }
+
+    @Test
+    fun `incremental scan reflects deep remote additions, deletions, NFO edits, and TV season or episode changes even when ancestor ETag is unchanged`() = runTest {
+        // 模拟真实 POSIX / NAS / AList / CD2：修改深层目录内容时，父目录 /电影 和 /电影/动作片 的 ETag 与 Last-Modified 不变！
+        fakeDirs["/"] = "\"root-sync\"" to listOf(
+            FakeEntry("电影", isDirectory = true, etag = "\"dir-movies-static\""),
+            FakeEntry("剧集", isDirectory = true, etag = "\"dir-tv-static\"")
+        )
+        fakeDirs["/电影"] = "\"dir-movies-static\"" to listOf(
+            FakeEntry("动作片", isDirectory = true, etag = "\"dir-action-static\"")
+        )
+        fakeDirs["/电影/动作片"] = "\"dir-action-static\"" to listOf(
+            FakeEntry("旧电影 (2022)", isDirectory = true, etag = "\"m-old\""),
+            FakeEntry("保留电影 (2023)", isDirectory = true, etag = "\"m-keep\"")
+        )
+        fakeDirs["/电影/动作片/旧电影 (2022)"] = "\"m-old\"" to listOf(
+            FakeEntry("OldMovie.2022.mkv", isDirectory = false, size = 3_000_000L, etag = "\"old-mkv\"")
+        )
+        fakeDirs["/电影/动作片/保留电影 (2023)"] = "\"m-keep\"" to listOf(
+            FakeEntry("KeepMovie.2023.mkv", isDirectory = false, size = 4_000_000L, etag = "\"keep-mkv\""),
+            FakeEntry("movie.nfo", isDirectory = false, size = 120L, etag = "\"keep-nfo-v1\"")
+        )
+        fakeFiles["/电影/动作片/保留电影 (2023)/movie.nfo"] = "<movie><title>旧版片名</title><year>2023</year></movie>"
+
+        fakeDirs["/剧集"] = "\"dir-tv-static\"" to listOf(
+            FakeEntry("三体 (2023)", isDirectory = true, etag = "\"show-static\"")
+        )
+        fakeDirs["/剧集/三体 (2023)"] = "\"show-static\"" to listOf(
+            FakeEntry("tvshow.nfo", isDirectory = false, size = 100L, etag = "\"show-nfo-v1\""),
+            FakeEntry("Season 01", isDirectory = true, etag = "\"s1-static\""),
+            FakeEntry("Season 02", isDirectory = true, etag = "\"s2-static\"")
+        )
+        fakeFiles["/剧集/三体 (2023)/tvshow.nfo"] = "<tvshow><title>三体</title><year>2023</year></tvshow>"
+        fakeDirs["/剧集/三体 (2023)/Season 01"] = "\"s1-static\"" to listOf(
+            FakeEntry("ThreeBody.S01E01.mkv", isDirectory = false, size = 1_000L, etag = "\"e1\""),
+            FakeEntry("ThreeBody.S01E02.mkv", isDirectory = false, size = 1_000L, etag = "\"e2\"")
+        )
+        fakeDirs["/剧集/三体 (2023)/Season 02"] = "\"s2-static\"" to listOf(
+            FakeEntry("ThreeBody.S02E01.mkv", isDirectory = false, size = 1_000L, etag = "\"s2e1\"")
+        )
+
+        val cache = FileWebDavCatalogCache(tempFolder.newFolder("deep-sync-cache"))
+        val favConfig = serverConfig().copy(favoriteDirs = listOf("/电影", "/剧集"))
+        val repo = WebDavRepository(
+            initialServer = favConfig,
+            okHttpClient = okHttpClient,
+            logger = logger,
+            catalogCache = cache,
+            strictFavoriteLibraries = true,
+            progressEmitThrottleMs = 0L
+        )
+
+        // 1. 初次全量扫描，并给即将删除的旧电影写入播放进度
+        val initialAll = repo.indexLibraryProgressive(WebDavRepository.AGGREGATED_LIBRARY_ID).getOrThrow()
+        assertEquals(3, initialAll.size)
+        val oldMovie = initialAll.first { it.title == "旧电影" }
+        val oldSpec = repo.resolvePlayback(oldMovie).getOrThrow()
+        repo.reportPlaybackStopped(oldSpec, positionMs = 60_000L).getOrThrow()
+        assertEquals(1, repo.getContinueWatching().getOrThrow().size)
+        assertEquals(1, getCounts["/剧集/三体 (2023)/tvshow.nfo"]?.get())
+
+        val seriesInitial = initialAll.first { it.type == MediaType.SERIES }
+        val initialSeasons = repo.getSeasons(seriesInitial.id).getOrThrow()
+        assertEquals(2, initialSeasons.size)
+        val initialSeason1 = initialSeasons.first { it.seasonNumber == 1 }
+        val initialSeason2 = initialSeasons.first { it.seasonNumber == 2 }
+        val deletedEp2 = repo.getEpisodes(seriesInitial.id, initialSeason1.id).getOrThrow()
+            .first { it.episodeNumber == 2 }
+        val deletedSeason2Ep1 = repo.getEpisodes(seriesInitial.id, initialSeason2.id).getOrThrow()
+            .first { it.episodeNumber == 1 }
+        // 给即将被远端删除的第 2 集也写入播放进度，验证删集后不会在继续观看/随机播放/详情中幽灵残留
+        val ep2Spec = repo.resolvePlayback(deletedEp2.toMediaItem(null, "三体")).getOrThrow()
+        repo.reportPlaybackStopped(ep2Spec, positionMs = 45_000L).getOrThrow()
+        assertEquals(2, repo.getContinueWatching().getOrThrow().size)
+
+        // 2. 远端发生增删改，同时故意保持 /电影、/电影/动作片、/剧集、/剧集/三体 (2023) 的 ETag 与 Last-Modified 不变！
+        fakeDirs["/电影/动作片"] = "\"dir-action-static\"" to listOf(
+            FakeEntry("保留电影 (2023)", isDirectory = true, etag = "\"m-keep\""),
+            FakeEntry("新电影 (2026)", isDirectory = true, etag = "\"m-new\"")
+        )
+        fakeDirs.remove("/电影/动作片/旧电影 (2022)")
+        fakeDirs["/电影/动作片/新电影 (2026)"] = "\"m-new\"" to listOf(
+            FakeEntry("NewMovie.2026.mkv", isDirectory = false, size = 5_000_000L, etag = "\"new-mkv\"")
+        )
+        fakeDirs["/电影/动作片/保留电影 (2023)"] = "\"m-keep\"" to listOf(
+            FakeEntry("KeepMovie.2023.mkv", isDirectory = false, size = 4_000_000L, etag = "\"keep-mkv\""),
+            FakeEntry("movie.nfo", isDirectory = false, size = 140L, etag = "\"keep-nfo-v2\"")
+        )
+        fakeFiles["/电影/动作片/保留电影 (2023)/movie.nfo"] = "<movie><title>新版修订片名</title><year>2023</year></movie>"
+
+        // 剧集删掉 Season 02，并在 Season 01 删除 E02、新增 E03
+        fakeDirs["/剧集/三体 (2023)"] = "\"show-static\"" to listOf(
+            FakeEntry("tvshow.nfo", isDirectory = false, size = 100L, etag = "\"show-nfo-v1\""),
+            FakeEntry("Season 01", isDirectory = true, etag = "\"s1-static\"")
+        )
+        fakeDirs.remove("/剧集/三体 (2023)/Season 02")
+        fakeDirs["/剧集/三体 (2023)/Season 01"] = "\"s1-static\"" to listOf(
+            FakeEntry("ThreeBody.S01E01.mkv", isDirectory = false, size = 1_000L, etag = "\"e1\""),
+            FakeEntry("ThreeBody.S01E03.mkv", isDirectory = false, size = 1_000L, etag = "\"e3\"")
+        )
+
+        // 3. 同会话内触发用户主动增量扫描（resetSessionScanState=true, verifyAllDirectories=true）
+        val updatedAll = repo.indexLibraryProgressive(
+            libraryId = WebDavRepository.AGGREGATED_LIBRARY_ID,
+            forceRefresh = false,
+            resetSessionScanState = true,
+            verifyAllDirectories = true
+        ).getOrThrow()
+
+        val titles = updatedAll.map { it.title }.toSet()
+        assertEquals(setOf("新版修订片名", "新电影", "三体"), titles)
+        assertFalse("远端已删除影片不得继续留在库中", "旧电影" in titles)
+        assertTrue("远端已删除影片应自动从继续观看移除", repo.getContinueWatching().getOrThrow().isEmpty())
+
+        // 未变更的 tvshow.nfo 不应重复下载，修改过的 movie.nfo 应重新下载
+        assertEquals("未变更 NFO 应复用缓存 0 次重下", 1, getCounts["/剧集/三体 (2023)/tvshow.nfo"]?.get())
+        assertEquals("修改过的 NFO 应重新下载解析", 2, getCounts["/电影/动作片/保留电影 (2023)/movie.nfo"]?.get())
+
+        // 剧集分季与单集增删精确同步：已删分季、已删单集必须从 episodesBySeriesAndSeason / episodesById / 继续观看 / 随机播放中彻底消失
+        val seasonsAfter = repo.getSeasons(seriesInitial.id).getOrThrow()
+        assertEquals("已删除的 Season 02 必须清除", 1, seasonsAfter.size)
+        assertEquals(1, seasonsAfter.single().seasonNumber)
+        val epsAfter = repo.getEpisodes(seriesInitial.id, seasonsAfter.single().id).getOrThrow()
+        assertEquals(listOf(1, 3), epsAfter.map { it.episodeNumber })
+        assertTrue(
+            "已删除的 Season 02 单集列表必须彻底清除",
+            repo.getEpisodes(seriesInitial.id, initialSeason2.id).getOrThrow().isEmpty()
+        )
+        assertTrue(
+            "已删除的 S01E02 必须从 episodesById 彻底清除",
+            repo.getItemDetail(deletedEp2.id).isFailure
+        )
+        assertTrue(
+            "已删除的 S02E01 必须从 episodesById 彻底清除",
+            repo.getItemDetail(deletedSeason2Ep1.id).isFailure
+        )
+        val shuffleAfter = repo.getShuffleItems(WebDavRepository.AGGREGATED_LIBRARY_ID, limit = 50).getOrThrow()
+        assertFalse("随机播放候选中绝不能残留已删除的 S01E02", shuffleAfter.any { it.id == deletedEp2.id })
+        assertFalse("随机播放候选中绝不能残留已删除的 S02E01", shuffleAfter.any { it.id == deletedSeason2Ep1.id })
+
+        // 冷重启新仓库实例读取持久化磁盘快照：已删除分季与单集同样绝不复活
+        val repoReloaded = WebDavRepository(
+            initialServer = favConfig,
+            okHttpClient = okHttpClient,
+            logger = logger,
+            catalogCache = cache,
+            strictFavoriteLibraries = true
+        )
+        val reloadedSeasons = repoReloaded.getSeasons(seriesInitial.id).getOrThrow()
+        assertEquals(1, reloadedSeasons.size)
+        val reloadedEps = repoReloaded.getEpisodes(seriesInitial.id, reloadedSeasons.single().id).getOrThrow()
+        assertEquals(listOf(1, 3), reloadedEps.map { it.episodeNumber })
+        assertTrue(repoReloaded.getContinueWatching().getOrThrow().isEmpty())
+    }
+
+    @Test
+    fun `sha256 hex table helper matches MessageDigest format byte-for-byte`() {
+        val samples = listOf(
+            "",
+            "/",
+            "/电影/流浪地球2 (2023)/流浪地球2.2023.2160p.mkv",
+            "srv-webdav-nas-0123456789-中文路径"
+        )
+        for (sample in samples) {
+            val expectedFull = java.security.MessageDigest.getInstance("SHA-256")
+                .digest(sample.toByteArray(Charsets.UTF_8))
+                .joinToString("") { "%02x".format(it) }
+            assertEquals(expectedFull, WebDavPathUtils.sha256Hex(sample))
+            assertEquals("item_${expectedFull.take(16)}", WebDavPathUtils.stableId("item", sample))
+        }
+        val entries = listOf(
+            WebDavResource(path = "/b.mkv", isDirectory = false, contentLength = 200L, etag = "\"e2\""),
+            WebDavResource(path = "/a.mkv", isDirectory = false, contentLength = 100L, etag = "\"e1\"")
+        )
+        val canonical = "/a.mkv|false|100|\"e1\"|\n/b.mkv|false|200|\"e2\"|"
+        val expectedFp = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(canonical.toByteArray(Charsets.UTF_8))
+            .joinToString("") { "%02x".format(it) }
+            .take(32)
+        assertEquals(expectedFp, WebDavPathUtils.computeDirectoryFingerprint(entries))
+    }
+
+    @Test
+    fun `reportPlaybackProgress skips redundant disk writes for tiny deltas and repeated pauses while persisting meaningful changes`() = runTest {
+        registerVirtualLibraryFixture()
+        val backingCache = FileWebDavCatalogCache(tempFolder.newFolder("progress-dedup-cache"))
+        val progressSaveCalls = AtomicInteger(0)
+        val spyCache = object : WebDavCatalogCache {
+            override suspend fun load(serverId: String): WebDavCatalogSnapshot? = backingCache.load(serverId)
+            override suspend fun save(snapshot: WebDavCatalogSnapshot) = backingCache.save(snapshot)
+            override suspend fun clear(serverId: String) = backingCache.clear(serverId)
+            override suspend fun loadProgress(serverId: String): Map<String, WebDavPlaybackProgress>? =
+                backingCache.loadProgress(serverId)
+            override suspend fun saveProgress(serverId: String, progress: Map<String, WebDavPlaybackProgress>) {
+                progressSaveCalls.incrementAndGet()
+                backingCache.saveProgress(serverId, progress)
+            }
+        }
+        val fakeClock = AtomicLong(1_700_000_900_000L)
+        val repo = WebDavRepository(
+            initialServer = serverConfig().copy(favoriteDirs = listOf("/电影")),
+            okHttpClient = okHttpClient,
+            logger = logger,
+            catalogCache = spyCache,
+            formatDetector = VideoProjectionDetector::detect,
+            clock = { fakeClock.incrementAndGet() }
+        )
+        val ldq = repo.getItems("/电影").getOrThrow().items.first { it.title == "流浪地球2" }
+        val spec = repo.resolvePlayback(ldq).getOrThrow()
+
+        // 1. 开始播放：写盘 #1 (10s)
+        repo.reportPlaybackStart(spec, positionMs = 10_000L).getOrThrow()
+        assertEquals(1, progressSaveCalls.get())
+
+        // 2. 位置未变或微小漂移 (< 5s)：跳过冗余写盘
+        repo.reportPlaybackProgress(spec, positionMs = 10_000L, isPaused = false).getOrThrow()
+        repo.reportPlaybackProgress(spec, positionMs = 12_500L, isPaused = false).getOrThrow()
+        assertEquals(1, progressSaveCalls.get())
+
+        // 3. 累计推进达到 >= 5s (16s vs 10s)：触发写盘 #2
+        repo.reportPlaybackProgress(spec, positionMs = 16_000L, isPaused = false).getOrThrow()
+        assertEquals(2, progressSaveCalls.get())
+
+        // 4. 首次切入暂停且位置有变动 (18s vs 16s)：立即落盘 #3；之后持续暂停重复心跳全部跳过
+        repo.reportPlaybackProgress(spec, positionMs = 18_000L, isPaused = true).getOrThrow()
+        assertEquals(3, progressSaveCalls.get())
+        repo.reportPlaybackProgress(spec, positionMs = 18_000L, isPaused = true).getOrThrow()
+        repo.reportPlaybackProgress(spec, positionMs = 18_000L, isPaused = true).getOrThrow()
+        assertEquals(3, progressSaveCalls.get())
+
+        // 5. 暂停中大幅 seek (>= 5s)：触发写盘 #4
+        repo.reportPlaybackProgress(spec, positionMs = 180_000L, isPaused = true).getOrThrow()
+        assertEquals(4, progressSaveCalls.get())
+
+        // 6. 跨越 92% 完成线：即使位移极小也必须立刻落盘 #5
+        val justBeforeEnd = (ldq.durationMs * 0.92).toLong() - 1_000L
+        repo.reportPlaybackProgress(spec, positionMs = justBeforeEnd, isPaused = false).getOrThrow()
+        assertEquals(5, progressSaveCalls.get())
+        val justAfterEnd = (ldq.durationMs * 0.92).toLong() + 500L
+        repo.reportPlaybackProgress(spec, positionMs = justAfterEnd, isPaused = false).getOrThrow()
+        assertEquals(6, progressSaveCalls.get())
     }
 
     private fun buildMultistatusXml(

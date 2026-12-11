@@ -219,7 +219,7 @@ private val EmbyFolderFallbackBgBrush = Brush.verticalGradient(
 )
 
 /**
- * 中央 Apple visionOS / Apple TV+ 沉浸微曲面主画廊面板（1484dp × 1050dp @ 700 dp/m）：
+ * 中央沉浸微曲面主画廊面板（1484dp × 1050dp @ 700 dp/m）：
  * - 极简编辑感顶栏（大胆页面标题 + 磨砂搜索胶囊 + 精简动作胶囊，彻底告别堆叠式工具按钮墙）；
  * - 全幅电影级 Hero 聚光灯（`28.dp` 圆角 + 柔和暗角渐变 + 纯白主播放胶囊 + 玻璃详情胶囊）；
  * - 通透媒体书架与 8 列紧凑 `18.dp` 悬浮海报墙（常驻挂载保留 `LazyGridState` 零回顶）；
@@ -337,6 +337,7 @@ fun PosterWallPanel(
     onResetBrowserDisplay: () -> Unit = {},
     onRetryConnection: () -> Unit = {},
     getSavedScrollAnchor: (String) -> ScrollAnchor? = { null },
+    voiceAudioLevelProvider: () -> Float = { state.voiceSearch.audioLevel },
     modifier: Modifier = Modifier
 ) {
     val activeServer = state.activeServer
@@ -458,6 +459,7 @@ fun PosterWallPanel(
                                 onToggleVoiceSearch = onToggleVoiceSearch,
                                 onFinishVoiceSearch = onFinishVoiceSearch,
                                 onCancelVoiceSearch = onCancelVoiceSearch,
+                                voiceAudioLevelProvider = voiceAudioLevelProvider,
                                 onRefreshLibrary = onRefreshLibrary,
                                 onLoadMore = onLoadMore,
                                 onSaveScrollPosition = onSaveScrollPosition,
@@ -662,7 +664,7 @@ fun PosterWallPanel(
 }
 
 /**
- * Apple visionOS 隐私锁门禁页：所有已配置媒体源均处于锁定状态且本次会话未解锁时展示。
+ * 隐私锁门禁页：所有已配置媒体源均处于锁定状态且本次会话未解锁时展示。
  */
 @Composable
 private fun PrivacyLockGateView(
@@ -759,7 +761,7 @@ private fun PrivacyLockGateView(
 }
 
 /**
- * Apple visionOS 显式服务器连接状态卡：
+ * 显式服务器连接状态卡：
  * - 切服或启动连接媒体源时明确呈现「正在连接」与「无法连接」状态，绝不静默失败或留在旧服假象里；
  * - 连接失败时展示明确中文原因，并提供纯白「重新连接」主按钮与玻璃「检查配置」次按钮。
  */
@@ -1054,6 +1056,7 @@ private fun CatalogBrowserView(
     onToggleVoiceSearch: () -> Unit,
     onFinishVoiceSearch: () -> Unit,
     onCancelVoiceSearch: () -> Unit,
+    voiceAudioLevelProvider: () -> Float,
     onRefreshLibrary: () -> Unit,
     onLoadMore: () -> Unit,
     onSaveScrollPosition: (routeKey: String, index: Int, offset: Int) -> Unit,
@@ -1082,7 +1085,7 @@ private fun CatalogBrowserView(
 ) {
     val activeLibrary = state.libraries.firstOrNull { it.id == state.selectedLibraryId }
     val isSearching = state.searchQuery.isNotBlank()
-    val isInfuseHome = state.destination is AppDestination.Home && !isSearching
+    val isHomeShelvesView = state.destination is AppDestination.Home && !isSearching
     val isMoviesView = state.destination is AppDestination.Movies && !isSearching
     val isShowsView = state.destination is AppDestination.Shows && !isSearching
     val isInLibraryView = state.destination is AppDestination.Library
@@ -1098,7 +1101,7 @@ private fun CatalogBrowserView(
 
     val topBarTitle = when {
         isSearching -> "搜索结果"
-        isInfuseHome -> "首页"
+        isHomeShelvesView -> "首页"
         isMoviesView -> "电影"
         isShowsView -> "剧集"
         else -> activeLibrary?.name ?: "我的影库"
@@ -1151,7 +1154,7 @@ private fun CatalogBrowserView(
         else -> displayedItems.size
     }
     val countBadgeText = when {
-        isInfuseHome && state.libraries.isNotEmpty() -> {
+        isHomeShelvesView && state.libraries.isNotEmpty() -> {
             val realLibCount = state.libraries.count { !it.collectionType.equals("all", ignoreCase = true) }
             if (realLibCount > 0) "$realLibCount 个媒体库" else "$displayTotalCount 部"
         }
@@ -1228,19 +1231,22 @@ private fun CatalogBrowserView(
 
     // 防止 Emby / WebDAV 首页上方栏目（Hero / 继续观看 / 随机推荐）随加载流式插入时，
     // Compose LazyVerticalGrid 因追踪原有首项 key 自动将页面滚到中部或底部而非停在顶部！
-    LaunchedEffect(gridStateKey, gridState) {
+    // 一旦用户主动滚动或恢复历史滚动锚点（userHasScrolled = true），立即退出协程不再逐像素收集。
+    LaunchedEffect(gridStateKey, gridState, userHasScrolled) {
+        if (userHasScrolled) return@LaunchedEffect
         snapshotFlow {
-            Triple(
-                gridState.isScrollInProgress,
-                gridState.firstVisibleItemIndex,
-                gridState.firstVisibleItemScrollOffset
-            )
+            if (gridState.isScrollInProgress) {
+                -1L
+            } else {
+                (gridState.firstVisibleItemIndex.toLong() shl 32) or
+                    (gridState.firstVisibleItemScrollOffset.toLong() and 0xFFFFFFFFL)
+            }
         }
             .distinctUntilChanged()
-            .collect { (scrolling, firstIndex, firstOffset) ->
-                if (scrolling) {
+            .collect { packed ->
+                if (packed == -1L) {
                     userHasScrolled = true
-                } else if (!userHasScrolled && (firstIndex > 0 || firstOffset > 0)) {
+                } else if (packed != 0L && !userHasScrolled) {
                     gridState.scrollToItem(0, 0)
                 }
             }
@@ -1251,7 +1257,7 @@ private fun CatalogBrowserView(
     val latestHasContent by rememberUpdatedState(state.items.isNotEmpty() || hasAnyHomeContent)
     val latestUserHasScrolled by rememberUpdatedState(userHasScrolled)
     val latestOnSaveScroll by rememberUpdatedState(onSaveScrollPosition)
-    val latestHasMore by rememberUpdatedState(state.hasMoreItems && !isInfuseHome)
+    val latestHasMore by rememberUpdatedState(state.hasMoreItems && !isHomeShelvesView)
     val latestIsLoadingMore by rememberUpdatedState(state.isLoadingMore)
     val latestIsLoading by rememberUpdatedState(state.isLoading)
     val latestOnLoadMore by rememberUpdatedState(onLoadMore)
@@ -1300,10 +1306,12 @@ private fun CatalogBrowserView(
             val info = gridState.layoutInfo
             val total = info.totalItemsCount
             val lastVisible = info.visibleItemsInfo.lastOrNull()?.index ?: -1
-            lastVisible to total
+            (lastVisible.toLong() shl 32) or (total.toLong() and 0xFFFFFFFFL)
         }
             .distinctUntilChanged()
-            .collect { (lastVisible, total) ->
+            .collect { packed ->
+                val lastVisible = (packed shr 32).toInt()
+                val total = packed.toInt()
                 if (latestIsForeground &&
                     total > 0 &&
                     lastVisible >= total - latestPrefetchThreshold &&
@@ -1317,7 +1325,7 @@ private fun CatalogBrowserView(
     }
 
     val heroCandidates = remember(
-        isInfuseHome,
+        isHomeShelvesView,
         isWebDavSource,
         state.continueWatching,
         state.homeLatestMovies,
@@ -1328,13 +1336,13 @@ private fun CatalogBrowserView(
     ) {
         buildList {
             val seen = HashSet<String>()
-            if (isInfuseHome) {
+            if (isHomeShelvesView) {
                 state.continueWatching.firstOrNull()?.let { cw ->
                     if (seen.add(cw.id)) add(cw)
                 }
             }
             val combinedPool = buildList {
-                if (isInfuseHome) {
+                if (isHomeShelvesView) {
                     if (isWebDavSource) {
                         addAll(state.homeLatestMovies)
                         addAll(state.homeLatestShows)
@@ -1382,15 +1390,15 @@ private fun CatalogBrowserView(
     val nonEmptyLatestShelves = remember(state.latestShelves) {
         state.latestShelves.filter { it.items.isNotEmpty() }
     }
-    val webDavStarredDirs = remember(isWebDavSource, isInfuseHome, state.libraries) {
-        if (isWebDavSource && isInfuseHome) {
+    val webDavStarredDirs = remember(isWebDavSource, isHomeShelvesView, state.libraries) {
+        if (isWebDavSource && isHomeShelvesView) {
             state.libraries.filterNot { it.collectionType.equals("all", ignoreCase = true) }
         } else {
             emptyList()
         }
     }
-    val webDavPinnedShortcuts = remember(isWebDavSource, isInfuseHome, state.activeServer?.pinnedDirs) {
-        if (isWebDavSource && isInfuseHome) {
+    val webDavPinnedShortcuts = remember(isWebDavSource, isHomeShelvesView, state.activeServer?.pinnedDirs) {
+        if (isWebDavSource && isHomeShelvesView) {
             WebDavPinnedShortcutPolicy.normalizePinnedDirs(state.activeServer?.pinnedDirs.orEmpty())
         } else {
             emptyList()
@@ -1402,10 +1410,10 @@ private fun CatalogBrowserView(
     val isCatalogLoading = state.isLoading ||
         state.isTestingServer ||
         state.serverConnectionStatus == ServerConnectionStatus.CONNECTING ||
-        (isInfuseHome && state.isHomeShelvesLoading) ||
+        (isHomeShelvesView && state.isHomeShelvesLoading) ||
         effectiveTaskBanner?.isActive == true
     val isVoiceConfigured = state.volcAsrAccessToken.isNotBlank()
-    val showSortControl = !isInfuseHome
+    val showSortControl = !isHomeShelvesView
     val showHeroSpotlight = !isSearching &&
         !isEmbyFoldersView &&
         !isEmbyEpisodesView &&
@@ -1421,13 +1429,13 @@ private fun CatalogBrowserView(
             .padding(horizontal = 36.dp, vertical = 22.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp)
     ) {
-        // 极简 Apple TV+ 编辑感顶栏：大胆标题 + 磨砂搜索胶囊 + 豆包流式语音麦克风 + 排序/正倒序胶囊
+        // 极简编辑感顶栏：大胆标题 + 磨砂搜索胶囊 + 豆包流式语音麦克风 + 排序/正倒序胶囊
         CatalogEditorialTopBar(
             libraryName = topBarTitle,
             countBadgeText = countBadgeText,
             reserveFixedBackSpace = showFixedFolderBack,
             isWebDavSource = isWebDavSource,
-            showShuffleButton = !isSearching && (isTypedOrLibraryView || (isInfuseHome && state.libraries.isNotEmpty())),
+            showShuffleButton = !isSearching && (isTypedOrLibraryView || (isHomeShelvesView && state.libraries.isNotEmpty())),
             showSortControl = showSortControl,
             sortTrayExpanded = sortTrayExpanded,
             isBusy = (state.isLoading && state.items.isNotEmpty()) || effectiveTaskBanner?.isActive == true,
@@ -1456,6 +1464,7 @@ private fun CatalogBrowserView(
         ) {
             VoiceSearchLiveBanner(
                 voiceSearch = state.voiceSearch,
+                voiceAudioLevelProvider = voiceAudioLevelProvider,
                 isVoiceConfigured = isVoiceConfigured,
                 onFinish = onFinishVoiceSearch,
                 onCancel = onCancelVoiceSearch,
@@ -1665,7 +1674,11 @@ private fun CatalogBrowserView(
             ) {
                 // 1. 全幅电影级 Hero 聚光灯（`28.dp` 圆角）
                 if (showHeroSpotlight) {
-                    item(span = { GridItemSpan(POSTER_GRID_COLUMNS) }, key = "hero_featured_banner") {
+                    item(
+                        span = { GridItemSpan(POSTER_GRID_COLUMNS) },
+                        key = "hero_featured_banner",
+                        contentType = "hero_banner"
+                    ) {
                         HeroFeaturedBanner(
                             candidates = heroCandidates,
                             continueWatchingIds = remember(state.continueWatching) {
@@ -1678,8 +1691,12 @@ private fun CatalogBrowserView(
                 }
 
                 // 2. 「继续观看」横向 16:9 悬浮卡片流
-                if (isInfuseHome && state.continueWatching.isNotEmpty()) {
-                    item(span = { GridItemSpan(POSTER_GRID_COLUMNS) }, key = "continue_watching_section") {
+                if (isHomeShelvesView && state.continueWatching.isNotEmpty()) {
+                    item(
+                        span = { GridItemSpan(POSTER_GRID_COLUMNS) },
+                        key = "continue_watching_section",
+                        contentType = "continue_watching_strip"
+                    ) {
                         ContinueWatchingStrip(
                             items = state.continueWatching,
                             onPlayItem = onPlayItem,
@@ -1691,10 +1708,14 @@ private fun CatalogBrowserView(
                 // 3. 首页书架：
                 //    - WebDAV：随机推荐 + 最新电影 + 最新剧集 + 收藏目录；
                 //    - Emby：随机推荐 + 我的媒体库 + 按媒体库分栏的最新内容（不重复展示全局「最新电影 / 最新剧集」）。
-                if (isInfuseHome) {
+                if (isHomeShelvesView) {
                     if (state.homeRandomPicks.isNotEmpty()) {
-                        item(span = { GridItemSpan(POSTER_GRID_COLUMNS) }, key = "infuse_home_random_picks") {
-                            InfuseHomePosterShelfStrip(
+                        item(
+                            span = { GridItemSpan(POSTER_GRID_COLUMNS) },
+                            key = "home_random_picks",
+                            contentType = "poster_shelf_strip"
+                        ) {
+                            HomePosterShelfStrip(
                                 title = "随机推荐",
                                 items = state.homeRandomPicks,
                                 posterAspect = effectivePosterAspect,
@@ -1707,8 +1728,12 @@ private fun CatalogBrowserView(
                     }
 
                     if (isWebDavSource && state.homeLatestMovies.isNotEmpty()) {
-                        item(span = { GridItemSpan(POSTER_GRID_COLUMNS) }, key = "infuse_home_latest_movies") {
-                            InfuseHomePosterShelfStrip(
+                        item(
+                            span = { GridItemSpan(POSTER_GRID_COLUMNS) },
+                            key = "home_latest_movies",
+                            contentType = "poster_shelf_strip"
+                        ) {
+                            HomePosterShelfStrip(
                                 title = "最新电影",
                                 items = state.homeLatestMovies,
                                 posterAspect = effectivePosterAspect,
@@ -1720,8 +1745,12 @@ private fun CatalogBrowserView(
                     }
 
                     if (isWebDavSource && state.homeLatestShows.isNotEmpty()) {
-                        item(span = { GridItemSpan(POSTER_GRID_COLUMNS) }, key = "infuse_home_latest_shows") {
-                            InfuseHomePosterShelfStrip(
+                        item(
+                            span = { GridItemSpan(POSTER_GRID_COLUMNS) },
+                            key = "home_latest_shows",
+                            contentType = "poster_shelf_strip"
+                        ) {
+                            HomePosterShelfStrip(
                                 title = "最新剧集",
                                 items = state.homeLatestShows,
                                 posterAspect = effectivePosterAspect,
@@ -1734,7 +1763,11 @@ private fun CatalogBrowserView(
 
                     if (isWebDavSource) {
                         if (webDavStarredDirs.isNotEmpty() || webDavPinnedShortcuts.isNotEmpty()) {
-                            item(span = { GridItemSpan(POSTER_GRID_COLUMNS) }, key = "webdav_infuse_favorites_strip") {
+                            item(
+                                span = { GridItemSpan(POSTER_GRID_COLUMNS) },
+                                key = "webdav_home_favorites_strip",
+                                contentType = "webdav_favorites_strip"
+                            ) {
                                 WebDavFavoritesAndShortcutsStrip(
                                     starredLibraries = webDavStarredDirs,
                                     pinnedDirs = webDavPinnedShortcuts,
@@ -1745,7 +1778,11 @@ private fun CatalogBrowserView(
                         }
 
                         if (!hasAnyHomeContent && state.items.isNotEmpty()) {
-                            item(span = { GridItemSpan(POSTER_GRID_COLUMNS) }, key = "webdav_home_fallback_heading") {
+                            item(
+                                span = { GridItemSpan(POSTER_GRID_COLUMNS) },
+                                key = "webdav_home_fallback_heading",
+                                contentType = "section_header"
+                            ) {
                                 SectionHeadingRow(
                                     title = "全部影片",
                                     countText = "$displayTotalCount 部"
@@ -1754,7 +1791,8 @@ private fun CatalogBrowserView(
                             items(
                                 items = state.items,
                                 key = { it.id },
-                                span = { GridItemSpan(posterCardSpan) }
+                                span = { GridItemSpan(posterCardSpan) },
+                                contentType = { "poster_card" }
                             ) { item ->
                                 CinemaPosterCard(
                                     item = item,
@@ -1763,7 +1801,11 @@ private fun CatalogBrowserView(
                                 )
                             }
                         } else if (!hasAnyHomeContent && state.items.isEmpty() && isCatalogLoading) {
-                            item(span = { GridItemSpan(POSTER_GRID_COLUMNS) }, key = "loading_webdav_home") {
+                            item(
+                                span = { GridItemSpan(POSTER_GRID_COLUMNS) },
+                                key = "loading_webdav_home",
+                                contentType = "loading_notice"
+                            ) {
                                 CatalogLoadingNoticeCard(
                                     title = if (effectiveTaskBanner?.isActive == true) {
                                         "正在扫描并载入影库..."
@@ -1774,7 +1816,11 @@ private fun CatalogBrowserView(
                                 )
                             }
                         } else if (!hasAnyHomeContent && !isCatalogLoading && state.items.isEmpty()) {
-                            item(span = { GridItemSpan(POSTER_GRID_COLUMNS) }, key = "empty_webdav_home") {
+                            item(
+                                span = { GridItemSpan(POSTER_GRID_COLUMNS) },
+                                key = "empty_webdav_home",
+                                contentType = "empty_state"
+                            ) {
                                 EmptyCatalogNoticeCard(
                                     isWebDavSource = true,
                                     hasLibraries = state.libraries.isNotEmpty(),
@@ -1788,7 +1834,11 @@ private fun CatalogBrowserView(
                         }
                     } else {
                         if (state.libraries.isNotEmpty()) {
-                            item(span = { GridItemSpan(POSTER_GRID_COLUMNS) }, key = "emby_my_libraries_strip") {
+                            item(
+                                span = { GridItemSpan(POSTER_GRID_COLUMNS) },
+                                key = "emby_my_libraries_strip",
+                                contentType = "emby_libraries_strip"
+                            ) {
                                 EmbyMyLibrariesStrip(
                                     libraries = state.libraries,
                                     onSelectLibrary = onSelectLibrary
@@ -1800,7 +1850,8 @@ private fun CatalogBrowserView(
                             nonEmptyLatestShelves.forEach { shelf ->
                                 item(
                                     span = { GridItemSpan(POSTER_GRID_COLUMNS) },
-                                    key = "emby_latest_shelf_${shelf.library.id}"
+                                    key = "emby_latest_shelf_${shelf.library.id}",
+                                    contentType = "emby_latest_shelf_strip"
                                 ) {
                                     EmbyLatestShelfStrip(
                                         shelf = shelf,
@@ -1811,14 +1862,22 @@ private fun CatalogBrowserView(
                                 }
                             }
                         } else if (isCatalogLoading && state.libraries.isNotEmpty()) {
-                            item(span = { GridItemSpan(POSTER_GRID_COLUMNS) }, key = "loading_emby_home_shelves") {
+                            item(
+                                span = { GridItemSpan(POSTER_GRID_COLUMNS) },
+                                key = "loading_emby_home_shelves",
+                                contentType = "loading_notice"
+                            ) {
                                 CatalogLoadingNoticeCard(
                                     title = "正在载入各媒体库最新内容...",
                                     subtitle = "载入完成后会自动记忆首页状态，下次打开直接呈现"
                                 )
                             }
                         } else if (!hasAnyHomeContent && state.items.isNotEmpty()) {
-                            item(span = { GridItemSpan(POSTER_GRID_COLUMNS) }, key = "home_fallback_heading") {
+                            item(
+                                span = { GridItemSpan(POSTER_GRID_COLUMNS) },
+                                key = "home_fallback_heading",
+                                contentType = "section_header"
+                            ) {
                                 SectionHeadingRow(
                                     title = activeLibrary?.name ?: "精选片库",
                                     countText = "$displayTotalCount 部"
@@ -1827,7 +1886,8 @@ private fun CatalogBrowserView(
                             items(
                                 items = state.items,
                                 key = { it.id },
-                                span = { GridItemSpan(posterCardSpan) }
+                                span = { GridItemSpan(posterCardSpan) },
+                                contentType = { "poster_card" }
                             ) { item ->
                                 CinemaPosterCard(
                                     item = item,
@@ -1836,7 +1896,11 @@ private fun CatalogBrowserView(
                                 )
                             }
                         } else if (!hasAnyHomeContent && !isCatalogLoading && state.libraries.isEmpty()) {
-                            item(span = { GridItemSpan(POSTER_GRID_COLUMNS) }, key = "empty_emby_home") {
+                            item(
+                                span = { GridItemSpan(POSTER_GRID_COLUMNS) },
+                                key = "empty_emby_home",
+                                contentType = "empty_state"
+                            ) {
                                 EmptyCatalogNoticeCard(
                                     isWebDavSource = false,
                                     hasLibraries = false,
@@ -1850,10 +1914,14 @@ private fun CatalogBrowserView(
                         }
                     }
                 } else {
-                    // 统一 Infuse 页面内分类（全部 / 电影 / 剧集 / 3D VR / 未观看 / 已观看）与动态类型筛选胶囊
+                    // 统一页面内分类（全部 / 电影 / 剧集 / 3D VR / 未观看 / 已观看）与动态类型筛选胶囊
                     if (canShowFilterBar) {
-                        item(span = { GridItemSpan(POSTER_GRID_COLUMNS) }, key = "catalog_infuse_filter_bar") {
-                            WebDavInfuseFilterBar(
+                        item(
+                            span = { GridItemSpan(POSTER_GRID_COLUMNS) },
+                            key = "catalog_filter_bar",
+                            contentType = "filter_bar"
+                        ) {
+                            WebDavCatalogFilterBar(
                                 allowedCategories = allowedCategories,
                                 selectedCategory = state.webDavCategoryFilter,
                                 categoryCounts = catalogCategoryCounts,
@@ -1870,7 +1938,11 @@ private fun CatalogBrowserView(
                         !isEmbyEpisodesView &&
                         displayedItems.isNotEmpty()
                     ) {
-                        item(span = { GridItemSpan(POSTER_GRID_COLUMNS) }, key = "library_heading") {
+                        item(
+                            span = { GridItemSpan(POSTER_GRID_COLUMNS) },
+                            key = "library_heading",
+                            contentType = "section_header"
+                        ) {
                             val sectionLabel = when {
                                 !state.webDavGenreFilter.isNullOrBlank() ->
                                     "$topBarTitle · ${state.webDavGenreFilter}"
@@ -1888,7 +1960,11 @@ private fun CatalogBrowserView(
                     }
 
                     if (displayedItems.isEmpty() && !isCatalogLoading) {
-                        item(span = { GridItemSpan(POSTER_GRID_COLUMNS) }, key = "empty_catalog_state") {
+                        item(
+                            span = { GridItemSpan(POSTER_GRID_COLUMNS) },
+                            key = "empty_catalog_state",
+                            contentType = if (isCatalogFiltered) "filtered_empty_state" else "empty_state"
+                        ) {
                             if (isCatalogFiltered) {
                                 Surface(
                                     modifier = Modifier.fillMaxWidth(),
@@ -1935,7 +2011,8 @@ private fun CatalogBrowserView(
                         items(
                             items = embyEpisodeRows,
                             span = { GridItemSpan(POSTER_GRID_COLUMNS) },
-                            key = { row -> "emby_ep_row_${row.first().id}" }
+                            key = { row -> "emby_ep_row_${row.first().id}" },
+                            contentType = { "emby_episode_row" }
                         ) { rowItems ->
                             Row(
                                 modifier = Modifier.fillMaxWidth(),
@@ -1957,7 +2034,10 @@ private fun CatalogBrowserView(
                         items(
                             items = displayedItems,
                             key = { "folder_item_${it.id}" },
-                            span = { GridItemSpan(posterCardSpan) }
+                            span = { GridItemSpan(posterCardSpan) },
+                            contentType = {
+                                if (it.isFolder || it.type == MediaType.FOLDER) "emby_folder_card" else "poster_card"
+                            }
                         ) { item ->
                             if (item.isFolder || item.type == MediaType.FOLDER) {
                                 EmbyFolderGridCard(
@@ -1985,7 +2065,8 @@ private fun CatalogBrowserView(
                         items(
                             items = displayedItems,
                             key = { it.id },
-                            span = { GridItemSpan(posterCardSpan) }
+                            span = { GridItemSpan(posterCardSpan) },
+                            contentType = { "poster_card" }
                         ) { item ->
                             CinemaPosterCard(
                                 item = item,
@@ -2002,7 +2083,11 @@ private fun CatalogBrowserView(
                     }
 
                     if (state.isLoadingMore) {
-                        item(span = { GridItemSpan(POSTER_GRID_COLUMNS) }, key = "loading_more_footer") {
+                        item(
+                            span = { GridItemSpan(POSTER_GRID_COLUMNS) },
+                            key = "loading_more_footer",
+                            contentType = "loading_more_footer"
+                        ) {
                             Row(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -2028,7 +2113,7 @@ private fun CatalogBrowserView(
             }
 
             val hasVisibleContent = state.items.isNotEmpty() ||
-                (isInfuseHome && (hasAnyHomeContent || state.libraries.isNotEmpty()))
+                (isHomeShelvesView && (hasAnyHomeContent || state.libraries.isNotEmpty()))
             if (isCatalogLoading && !hasVisibleContent) {
                 Box(
                     modifier = Modifier.fillMaxSize(),
@@ -2124,7 +2209,7 @@ private fun SectionHeadingRow(
 }
 
 /**
- * 极简 Apple TV+ / Infuse 8 编辑感顶栏：
+ * 极简编辑感顶栏：
  * - 左：粗体页面主标题 + 克制数量副文；
  * - 右：磨砂圆胶囊搜索框 + 紧凑排序胶囊 + 随机胶囊 +（WebDAV 整合为「文件浏览」+ 单一智能「更新片库/进度」胶囊）。
  */
@@ -2356,6 +2441,7 @@ private fun VoiceSearchMicButton(
 @Composable
 private fun VoiceSearchLiveBanner(
     voiceSearch: VoiceSearchUiState,
+    voiceAudioLevelProvider: () -> Float,
     isVoiceConfigured: Boolean,
     onFinish: () -> Unit,
     onCancel: () -> Unit,
@@ -2419,21 +2505,20 @@ private fun VoiceSearchLiveBanner(
                     onClick = onCancel
                 )
             } else {
-                // 5 柱实时语音能量跳动条（固定高度 + graphicsLayer 缩放，零布局重排）
+                // 5 柱实时语音能量跳动条（在 graphicsLayer 绘制期读取 voiceAudioLevelProvider，零重组、零布局重排）
                 Row(
                     modifier = Modifier.height(22.dp),
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(3.dp)
                 ) {
-                    val baseLevel = voiceSearch.audioLevel.coerceIn(0f, 1f)
                     for (w in VOICE_SEARCH_BAR_WEIGHTS) {
-                        val barScale = ((5f + 17f * baseLevel * w) / 22f).coerceIn(5f / 22f, 1f)
                         Box(
                             modifier = Modifier
                                 .width(3.5.dp)
                                 .height(22.dp)
                                 .graphicsLayer {
-                                    scaleY = barScale
+                                    val baseLevel = voiceAudioLevelProvider().coerceIn(0f, 1f)
+                                    scaleY = ((5f + 17f * baseLevel * w) / 22f).coerceIn(5f / 22f, 1f)
                                     transformOrigin = TransformOrigin(0.5f, 1f)
                                 }
                                 .clip(CircleShape)
@@ -2717,7 +2802,7 @@ private fun EmbyCrumbPill(
 }
 
 /**
- * Apple TV+ 全幅电影感 Hero 聚光灯（`RoundedCornerShape(28.dp)`，宽银幕剧照 + 丝滑暗角渐变 + 纯白主播放胶囊）。
+ * 全幅电影感 Hero 聚光灯（`RoundedCornerShape(28.dp)`，宽银幕剧照 + 丝滑暗角渐变 + 纯白主播放胶囊）。
  */
 @Composable
 private fun HeroFeaturedBanner(
@@ -2944,7 +3029,11 @@ private fun ContinueWatchingStrip(
             horizontalArrangement = Arrangement.spacedBy(18.dp),
             contentPadding = PaddingValues(top = 8.dp, bottom = 10.dp, start = 4.dp, end = 12.dp)
         ) {
-            items(items, key = { "cw_${it.id}" }) { item ->
+            items(
+                items = items,
+                key = { "cw_${it.id}" },
+                contentType = { "continue_watching_card" }
+            ) { item ->
                 ContinueWatchingCard(
                     item = item,
                     onPlay = { onPlayItem(item) },
@@ -2979,7 +3068,8 @@ private fun ContinueWatchingCard(
                 targetScale = 1.032f,
                 pressedScale = 0.975f,
                 liftDp = 5.dp,
-                onClick = onOpenDetail
+                onClick = onOpenDetail,
+                drawHoverSheen = true
             )
             .background(SpatialPalette.ElevatedGlass)
     ) {
@@ -3000,14 +3090,6 @@ private fun ContinueWatchingCard(
                 .fillMaxSize()
                 .background(ContinueWatchingScrimBrush)
         )
-
-        if (hovered) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(SpatialPalette.CardHoverSheenBrush)
-            )
-        }
 
         if (primaryBadge != null) {
             Box(
@@ -3113,7 +3195,11 @@ private fun EmbyMyLibrariesStrip(
             horizontalArrangement = Arrangement.spacedBy(18.dp),
             contentPadding = PaddingValues(top = 8.dp, bottom = 10.dp, start = 4.dp, end = 12.dp)
         ) {
-            items(libraries, key = { "home_lib_${it.id}" }) { library ->
+            items(
+                items = libraries,
+                key = { "home_lib_${it.id}" },
+                contentType = { "emby_library_card" }
+            ) { library ->
                 EmbyLibraryEntryCard(
                     library = library,
                     onClick = { onSelectLibrary(library.id) }
@@ -3153,7 +3239,8 @@ private fun EmbyLibraryEntryCard(
                 targetScale = 1.032f,
                 pressedScale = 0.975f,
                 liftDp = 5.dp,
-                onClick = onClick
+                onClick = onClick,
+                drawHoverSheen = true
             )
             .background(SpatialPalette.ElevatedGlass)
     ) {
@@ -3188,14 +3275,6 @@ private fun EmbyLibraryEntryCard(
                     .align(Alignment.TopEnd)
                     .padding(18.dp)
                     .size(62.dp)
-            )
-        }
-
-        if (hovered) {
-            Box(
-                modifier = Modifier
-                    .fillMaxSize()
-                    .background(SpatialPalette.CardHoverSheenBrush)
             )
         }
 
@@ -3275,7 +3354,11 @@ private fun EmbyLatestShelfStrip(
             horizontalArrangement = Arrangement.spacedBy(15.dp),
             contentPadding = PaddingValues(top = 8.dp, bottom = 10.dp, start = 4.dp, end = 12.dp)
         ) {
-            items(shelf.items, key = { "shelf_${shelf.library.id}_${it.id}" }) { item ->
+            items(
+                items = shelf.items,
+                key = { "shelf_${shelf.library.id}_${it.id}" },
+                contentType = { "poster_card" }
+            ) { item ->
                 CinemaPosterCard(
                     item = item,
                     posterAspect = posterAspect,
@@ -3288,7 +3371,7 @@ private fun EmbyLatestShelfStrip(
 }
 
 @Composable
-private fun InfuseHomePosterShelfStrip(
+private fun HomePosterShelfStrip(
     title: String,
     items: List<MediaItem>,
     posterAspect: PosterCardAspect = PosterCardAspect.PORTRAIT,
@@ -3324,7 +3407,11 @@ private fun InfuseHomePosterShelfStrip(
             horizontalArrangement = Arrangement.spacedBy(15.dp),
             contentPadding = PaddingValues(top = 8.dp, bottom = 10.dp, start = 4.dp, end = 12.dp)
         ) {
-            items(items, key = { "infuse_shelf_${title}_${it.id}" }) { item ->
+            items(
+                items = items,
+                key = { "home_shelf_${title}_${it.id}" },
+                contentType = { "poster_card" }
+            ) { item ->
                 CinemaPosterCard(
                     item = item,
                     posterAspect = posterAspect,
@@ -3364,13 +3451,21 @@ private fun WebDavFavoritesAndShortcutsStrip(
             horizontalArrangement = Arrangement.spacedBy(15.dp),
             contentPadding = PaddingValues(top = 8.dp, bottom = 8.dp, start = 4.dp, end = 12.dp)
         ) {
-            items(starredLibraries, key = { "dav_home_fav_${it.id}" }) { lib ->
+            items(
+                items = starredLibraries,
+                key = { "dav_home_fav_${it.id}" },
+                contentType = { "emby_library_card" }
+            ) { lib ->
                 EmbyLibraryEntryCard(
                     library = lib,
                     onClick = { onSelectLibrary(lib.id) }
                 )
             }
-            items(pinnedDirs, key = { "dav_home_pin_$it" }) { pinPath ->
+            items(
+                items = pinnedDirs,
+                key = { "dav_home_pin_$it" },
+                contentType = { "webdav_pinned_shortcut_card" }
+            ) { pinPath ->
                 WebDavPinnedShortcutHomeCard(
                     label = pinnedLabels[pinPath] ?: pinPath.substringAfterLast('/').ifBlank { pinPath },
                     path = pinPath,
@@ -3468,10 +3563,10 @@ private fun WebDavPinnedShortcutHomeCard(
 }
 
 /**
- * 呼吸感 Infuse 8 分类与类型胶囊筛选栏（已彻底移除重复的开发者按钮墙）。
+ * 呼吸感分类与类型胶囊筛选栏（已彻底移除重复的开发者按钮墙）。
  */
 @Composable
-private fun WebDavInfuseFilterBar(
+private fun WebDavCatalogFilterBar(
     allowedCategories: List<WebDavLibraryCategory> = WebDavLibraryCategory.entries,
     selectedCategory: WebDavLibraryCategory,
     categoryCounts: Map<WebDavLibraryCategory, Int>,
@@ -3491,7 +3586,7 @@ private fun WebDavInfuseFilterBar(
             allowedCategories.forEach { cat ->
                 val count = categoryCounts[cat] ?: 0
                 if (cat == WebDavLibraryCategory.ALL || count > 0 || selectedCategory == cat) {
-                    InfuseFilterChip(
+                    CatalogFilterChip(
                         label = "${webDavCategoryLabel(cat)} · $count",
                         selected = selectedCategory == cat,
                         onClick = { onSelectCategory(cat) }
@@ -3508,14 +3603,14 @@ private fun WebDavInfuseFilterBar(
                 horizontalArrangement = Arrangement.spacedBy(7.dp),
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                InfuseFilterChip(
+                CatalogFilterChip(
                     label = "全部类型",
                     selected = selectedGenre.isNullOrBlank(),
                     compact = true,
                     onClick = { onSelectGenre(null) }
                 )
                 topGenres.forEach { genre ->
-                    InfuseFilterChip(
+                    CatalogFilterChip(
                         label = genre,
                         selected = selectedGenre.equals(genre, ignoreCase = true),
                         compact = true,
@@ -3528,7 +3623,7 @@ private fun WebDavInfuseFilterBar(
 }
 
 @Composable
-private fun InfuseFilterChip(
+private fun CatalogFilterChip(
     label: String,
     selected: Boolean,
     compact: Boolean = false,
@@ -3642,7 +3737,6 @@ private fun EmbySingleEpisodeCard(
 ) {
     val hoverState = rememberSpatialHoverState()
     val hovered = hoverState.isHovered
-    val pressed = hoverState.isPressed
     val cardShape = SpatialPalette.CardShape
     val epCode = remember(item.seasonNumber, item.episodeNumber) {
         when {
@@ -3669,8 +3763,7 @@ private fun EmbySingleEpisodeCard(
                 .fillMaxWidth()
                 .aspectRatio(16f / 9f)
                 .spatialHoverLift(
-                    hovered = hovered,
-                    pressed = pressed,
+                    hoverState = hoverState,
                     liftDp = 5.dp,
                     hoverScale = 1.032f,
                     pressedScale = 0.975f,
@@ -3678,10 +3771,12 @@ private fun EmbySingleEpisodeCard(
                 )
                 .clip(cardShape)
                 .background(SpatialPalette.ElevatedGlass)
-                .border(
-                    width = if (hovered) 1.4.dp else 0.9.dp,
-                    brush = if (hovered) SpatialPalette.FocusRimBrush else SpatialPalette.GlassRimBrush,
-                    shape = cardShape
+                .spatialHoverBorderAndSheen(
+                    hoverState = hoverState,
+                    shape = cardShape,
+                    drawSheen = true,
+                    normalBorderWidth = 0.9.dp,
+                    focusedBorderWidth = 1.4.dp
                 )
         ) {
             val imageUrl = item.primaryImageUrl ?: item.backdropImageUrl
@@ -3712,14 +3807,6 @@ private fun EmbySingleEpisodeCard(
                     .fillMaxSize()
                     .background(EmbySingleEpisodeScrimBrush)
             )
-
-            if (hovered) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(SpatialPalette.CardHoverSheenBrush)
-                )
-            }
 
             Surface(
                 modifier = Modifier
@@ -3844,8 +3931,6 @@ private fun EmbyFolderGridCard(
     modifier: Modifier = Modifier
 ) {
     val hoverState = rememberSpatialHoverState()
-    val hovered = hoverState.isHovered
-    val pressed = hoverState.isPressed
     val cardShape = SpatialPalette.CardShape
 
     Column(
@@ -3864,8 +3949,7 @@ private fun EmbyFolderGridCard(
                 .fillMaxWidth()
                 .aspectRatio(posterAspect.aspectRatio)
                 .spatialHoverLift(
-                    hovered = hovered,
-                    pressed = pressed,
+                    hoverState = hoverState,
                     liftDp = 5.dp,
                     hoverScale = 1.032f,
                     pressedScale = 0.975f,
@@ -3873,10 +3957,12 @@ private fun EmbyFolderGridCard(
                 )
                 .clip(cardShape)
                 .background(SpatialPalette.ElevatedGlass)
-                .border(
-                    width = if (hovered) 1.4.dp else 0.9.dp,
-                    brush = if (hovered) SpatialPalette.FocusRimBrush else SpatialPalette.GlassRimBrush,
-                    shape = cardShape
+                .spatialHoverBorderAndSheen(
+                    hoverState = hoverState,
+                    shape = cardShape,
+                    drawSheen = true,
+                    normalBorderWidth = 0.9.dp,
+                    focusedBorderWidth = 1.4.dp
                 )
         ) {
             val posterImageModel = rememberBoundedImageRequest(
@@ -3906,18 +3992,10 @@ private fun EmbyFolderGridCard(
                     Icon(
                         imageVector = Icons.Rounded.Folder,
                         contentDescription = null,
-                        tint = if (hovered) Color.White else SpatialPalette.TextSecondary,
+                        tint = if (hoverState.isHovered) Color.White else SpatialPalette.TextSecondary,
                         modifier = Modifier.size(54.dp)
                     )
                 }
-            }
-
-            if (hovered) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(SpatialPalette.CardHoverSheenBrush)
-                )
             }
 
             Surface(
@@ -3958,7 +4036,7 @@ private fun EmbyFolderGridCard(
                 fontSize = 14.sp,
                 lineHeight = 18.5.sp,
                 fontWeight = FontWeight.SemiBold,
-                color = if (hovered) Color.White else SpatialPalette.TextPrimary,
+                color = SpatialPalette.TextPrimary,
                 maxLines = 3,
                 overflow = TextOverflow.Ellipsis
             )
@@ -3973,7 +4051,9 @@ private fun EmbyFolderGridCard(
 }
 
 /**
- * 电影级自适应悬浮海报卡（支持纵向 2:3 / 横版 16:9 / 方形 1:1，长标题最多 3 行换行省略）。
+ * 电影级自适应悬浮海报卡（支持纵向 2:3 / 横版 16:9 / 方形 1:1，长标题最多 3 行换行省略）：
+ * - 悬停上浮、柔光高光（`CardHoverSheenBrush`）与镜面焦点描边全部下沉到 `Modifier.Node` / Draw 阶段，
+ *   VR 射线快速扫过 8 列海报墙时零重组、零 Composition 树节点增删。
  */
 @Composable
 private fun CinemaPosterCard(
@@ -3984,10 +4064,17 @@ private fun CinemaPosterCard(
     modifier: Modifier = Modifier
 ) {
     val hoverState = rememberSpatialHoverState()
-    val hovered = hoverState.isHovered
-    val pressed = hoverState.isPressed
     val primaryBadge = remember(item.filePath, item.title, item.originalTitle) {
         detectPrimaryCardBadge(item)
+    }
+    val metaText = remember(item.year, item.type) {
+        buildString {
+            if (item.year != null) {
+                append(item.year)
+                append(" · ")
+            }
+            append(formatMediaTypeChinese(item.type))
+        }
     }
     val posterShape = SpatialPalette.CardShape
 
@@ -4007,8 +4094,7 @@ private fun CinemaPosterCard(
                 .fillMaxWidth()
                 .aspectRatio(posterAspect.aspectRatio)
                 .spatialHoverLift(
-                    hovered = hovered,
-                    pressed = pressed,
+                    hoverState = hoverState,
                     liftDp = 5.dp,
                     hoverScale = 1.032f,
                     pressedScale = 0.975f,
@@ -4016,10 +4102,12 @@ private fun CinemaPosterCard(
                 )
                 .clip(posterShape)
                 .background(SpatialPalette.ElevatedGlass)
-                .border(
-                    width = if (hovered) 1.4.dp else 0.9.dp,
-                    brush = if (hovered) SpatialPalette.FocusRimBrush else SpatialPalette.GlassRimBrush,
-                    shape = posterShape
+                .spatialHoverBorderAndSheen(
+                    hoverState = hoverState,
+                    shape = posterShape,
+                    drawSheen = true,
+                    normalBorderWidth = 0.9.dp,
+                    focusedBorderWidth = 1.4.dp
                 )
         ) {
             val posterImageModel = rememberBoundedImageRequest(
@@ -4052,18 +4140,13 @@ private fun CinemaPosterCard(
                 }
             }
 
-            if (hovered) {
-                Box(
-                    modifier = Modifier
-                        .fillMaxSize()
-                        .background(SpatialPalette.CardHoverSheenBrush)
-                )
-            }
-
-            if (directPlayOverlay && hovered) {
+            if (directPlayOverlay) {
                 Box(
                     modifier = Modifier
                         .align(Alignment.Center)
+                        .graphicsLayer {
+                            alpha = if (hoverState.isHovered) 1f else 0f
+                        }
                         .size(44.dp)
                         .clip(CircleShape)
                         .background(SpatialPalette.PrimaryButtonBg)
@@ -4157,17 +4240,10 @@ private fun CinemaPosterCard(
                 fontSize = 13.5.sp,
                 lineHeight = 18.sp,
                 fontWeight = FontWeight.SemiBold,
-                color = if (hovered) Color.White else SpatialPalette.TextPrimary,
+                color = SpatialPalette.TextPrimary,
                 maxLines = 3,
                 overflow = TextOverflow.Ellipsis
             )
-            val metaText = buildString {
-                if (item.year != null) {
-                    append(item.year)
-                    append(" · ")
-                }
-                append(formatMediaTypeChinese(item.type))
-            }
             Text(
                 text = metaText,
                 style = tabularNumberStyle(MaterialTheme.typography.labelSmall),
@@ -4601,7 +4677,8 @@ private fun ScrapeActivityDetailOverlay(
                         ) {
                             itemsIndexed(
                                 items = log,
-                                key = { idx, entry -> "${idx}_${entry.itemId}_${entry.timestampMs}" }
+                                key = { idx, entry -> "${idx}_${entry.itemId}_${entry.timestampMs}" },
+                                contentType = { _, _ -> "scrape_log_row" }
                             ) { _, entry ->
                                 ScrapeActivityLogRow(entry = entry)
                             }

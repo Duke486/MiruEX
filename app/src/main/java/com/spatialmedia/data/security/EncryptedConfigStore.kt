@@ -1,6 +1,7 @@
 package com.spatialmedia.data.security
 
 import android.content.Context
+import android.content.SharedPreferences
 import android.security.keystore.KeyGenParameterSpec
 import android.security.keystore.KeyProperties
 import com.spatialmedia.domain.AppConfigStore
@@ -20,6 +21,12 @@ import javax.crypto.spec.GCMParameterSpec
 interface KeyValueStorage {
     fun getString(key: String): String?
     fun putString(key: String, value: String)
+
+    /**
+     * 返回底层存储条目的原始快照标记（对于加密实现为密文，明文实现默认返回 null），
+     * 用于在不触发 Keystore 解密的前提下校验外部是否篡改了持久化内容。
+     */
+    fun peekRawValue(key: String): String? = null
 }
 
 /**
@@ -162,13 +169,18 @@ class EncryptedPrefsStorage(
     private val cipher: AndroidKeystoreCipher = AndroidKeystoreCipher()
 ) : KeyValueStorage {
 
-    private val prefs = context.applicationContext.getSharedPreferences(
-        prefsName,
-        Context.MODE_PRIVATE
-    )
+    private val appContext: Context = context.applicationContext
+    private val prefs: SharedPreferences by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        appContext.getSharedPreferences(
+            prefsName,
+            Context.MODE_PRIVATE
+        )
+    }
     private val decryptFailedKeys = ConcurrentHashMap.newKeySet<String>()
 
     fun hasDecryptFailure(key: String): Boolean = decryptFailedKeys.contains(key)
+
+    override fun peekRawValue(key: String): String? = prefs.getString(key, null)
 
     override fun getString(key: String): String? {
         val encrypted = prefs.getString(key, null)
@@ -230,6 +242,12 @@ class EncryptedConfigStore(
     private var lastKnownGoodConfig: AppSecretsConfig? = null
 
     @Volatile
+    private var lastKnownGoodRawSnapshot: String? = null
+
+    @Volatile
+    private var lastKnownGoodPlaintext: String? = null
+
+    @Volatile
     private var decryptFailureActive: Boolean = false
 
     val isDecryptFailureActive: Boolean
@@ -248,8 +266,17 @@ class EncryptedConfigStore(
                 return
             }
             val encoded = json.encodeToString(config)
+            val rawBeforeSave = storage.peekRawValue(CONFIG_STORAGE_KEY)
             storage.putString(CONFIG_STORAGE_KEY, encoded)
+            val rawAfterSave = storage.peekRawValue(CONFIG_STORAGE_KEY)
             lastKnownGoodConfig = config
+            lastKnownGoodPlaintext = encoded
+            // 仅当密文快照确实发生更新（或明文未变）时记录密文指纹，防止底层加密异常静默失败后将旧密文误绑定到新配置
+            lastKnownGoodRawSnapshot = if (rawAfterSave != null && rawAfterSave != rawBeforeSave) {
+                rawAfterSave
+            } else {
+                null
+            }
             decryptFailureActive = false
         }
     }
@@ -312,23 +339,40 @@ class EncryptedConfigStore(
     }
 
     private fun loadConfigInternalLocked(): LoadResult {
+        val cachedConfig = lastKnownGoodConfig
+        val cachedRawSnapshot = lastKnownGoodRawSnapshot
+        if (cachedConfig != null && cachedRawSnapshot != null && !decryptFailureActive) {
+            val currentRawSnapshot = storage.peekRawValue(CONFIG_STORAGE_KEY)
+            if (currentRawSnapshot != null && currentRawSnapshot == cachedRawSnapshot) {
+                return LoadResult.Ok(cachedConfig)
+            }
+        }
         val raw = try {
             storage.getString(CONFIG_STORAGE_KEY)
         } catch (_: StorageDecryptException) {
             decryptFailureActive = true
+            lastKnownGoodRawSnapshot = null
             return LoadResult.DecryptFailed
         }
         if (raw == null) {
             decryptFailureActive = false
+            lastKnownGoodRawSnapshot = null
+            lastKnownGoodPlaintext = null
             return LoadResult.Ok(AppSecretsConfig())
         }
-        val decoded = runCatching {
-            json.decodeFromString<AppSecretsConfig>(raw)
-        }.getOrElse {
-            AppSecretsConfig()
+        val decoded = if (cachedConfig != null && raw == lastKnownGoodPlaintext) {
+            cachedConfig
+        } else {
+            runCatching {
+                json.decodeFromString<AppSecretsConfig>(raw)
+            }.getOrElse {
+                AppSecretsConfig()
+            }
         }
         decryptFailureActive = false
         lastKnownGoodConfig = decoded
+        lastKnownGoodPlaintext = raw
+        lastKnownGoodRawSnapshot = storage.peekRawValue(CONFIG_STORAGE_KEY)
         return LoadResult.Ok(decoded)
     }
 

@@ -12,6 +12,12 @@ import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.nio.charset.Charset
 import java.nio.charset.StandardCharsets
+import java.util.concurrent.CopyOnWriteArrayList
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.Executors
+import java.util.concurrent.TimeUnit
+import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicReference
 
 class AssAndVolumeTest {
 
@@ -484,5 +490,198 @@ class AssAndVolumeTest {
         assertEquals(3, slices[2].cues.size)
         assertEquals(3, slices[1_250].cues.size)
         assertEquals(1, slices[2_501].cues.size)
+    }
+
+    // -------------------------------------------------------------------------
+    // 3. 异步 AudioManager Binder IPC 协调器（步进缓存 + 同档跳过 + 高频合帧 + 释放恢复不丢单）
+    // -------------------------------------------------------------------------
+
+    @Test
+    fun `AudioVolumeIpcCoordinator caches maxSteps once and skips Binder IPC when target step is unchanged`() {
+        val maxVolumeCalls = AtomicInteger(0)
+        val getVolumeCalls = AtomicInteger(0)
+        val appliedSteps = CopyOnWriteArrayList<Int>()
+        val currentStep = AtomicInteger(10)
+
+        val backend = object : SystemVolumeBackend {
+            override fun getStreamMaxVolume(): Int {
+                maxVolumeCalls.incrementAndGet()
+                return 15
+            }
+
+            override fun getStreamVolume(): Int {
+                getVolumeCalls.incrementAndGet()
+                return currentStep.get()
+            }
+
+            override fun setStreamVolume(step: Int) {
+                appliedSteps.add(step)
+                currentStep.set(step)
+            }
+        }
+
+        val executor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "MediaLib-AudioIpc-Test").apply { isDaemon = true }
+        }
+        val coordinator = AudioVolumeIpcCoordinator(backend = backend, executorFactory = { executor })
+
+        // 1. 后台初始化读取：缓存 maxSteps=15 与 lastAppliedSystemStep=10
+        val initLatch = CountDownLatch(1)
+        val initialPct = AtomicInteger(-1)
+        coordinator.readSystemVolumeAsync { maxSteps, step, pct ->
+            assertEquals(15, maxSteps)
+            assertEquals(10, step)
+            initialPct.set(pct)
+            initLatch.countDown()
+        }
+        assertTrue(initLatch.await(3, TimeUnit.SECONDS))
+        assertEquals(67, initialPct.get())
+        assertEquals(15, coordinator.cachedMaxStepsOrZero())
+        assertEquals(10, coordinator.lastAppliedStepOrUnset())
+        assertEquals(1, maxVolumeCalls.get())
+        assertEquals(1, getVolumeCalls.get())
+
+        // 2. 在 61%..66% 之间做 1% 微调：全部映射到 systemStep=10，应 0 次触发 setStreamVolume / getStreamMaxVolume
+        for (pct in 61..66) {
+            val mapping = PlaybackVolumeMapper.mapPercentToSteps(pct, coordinator.cachedMaxStepsOrZero())
+            assertEquals(10, mapping.systemStep)
+            coordinator.enqueueTargetStep(mapping.systemStep)
+        }
+        val flushLatch = CountDownLatch(1)
+        executor.execute { flushLatch.countDown() }
+        assertTrue(flushLatch.await(3, TimeUnit.SECONDS))
+        assertTrue("Expected zero Binder setStreamVolume calls for same step", appliedSteps.isEmpty())
+        assertEquals(1, maxVolumeCalls.get())
+        assertEquals(1, getVolumeCalls.get())
+
+        // 3. 跨越档位到 67% -> systemStep=11，应仅执行 1 次 setStreamVolume(11)
+        val crossed = PlaybackVolumeMapper.mapPercentToSteps(67, coordinator.cachedMaxStepsOrZero())
+        assertEquals(11, crossed.systemStep)
+        coordinator.enqueueTargetStep(crossed.systemStep)
+
+        val flushLatch2 = CountDownLatch(1)
+        executor.execute { flushLatch2.countDown() }
+        assertTrue(flushLatch2.await(3, TimeUnit.SECONDS))
+        assertEquals(listOf(11), appliedSteps.toList())
+        assertEquals(11, coordinator.lastAppliedStepOrUnset())
+        assertEquals(1, maxVolumeCalls.get())
+        assertEquals(1, getVolumeCalls.get())
+
+        coordinator.shutdownWithoutRestore()
+        assertTrue(executor.awaitTermination(3, TimeUnit.SECONDS))
+    }
+
+    @Test
+    fun `AudioVolumeIpcCoordinator coalesces burst volume updates to latest step on background thread`() {
+        val firstWriteEntered = CountDownLatch(1)
+        val allowFirstWriteFinish = CountDownLatch(1)
+        val appliedSteps = CopyOnWriteArrayList<Int>()
+        val workerThreadName = AtomicReference<String>("")
+
+        val backend = object : SystemVolumeBackend {
+            override fun getStreamMaxVolume(): Int = 15
+            override fun getStreamVolume(): Int = 5
+            override fun setStreamVolume(step: Int) {
+                workerThreadName.set(Thread.currentThread().name)
+                appliedSteps.add(step)
+                if (appliedSteps.size == 1) {
+                    firstWriteEntered.countDown()
+                    allowFirstWriteFinish.await(3, TimeUnit.SECONDS)
+                }
+            }
+        }
+
+        val executor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "MediaLib-AudioIpc").apply { isDaemon = true }
+        }
+        val coordinator = AudioVolumeIpcCoordinator(backend = backend, executorFactory = { executor })
+
+        // 发起首次写入阻塞住后台线程，模拟慢 Binder IPC
+        coordinator.enqueueTargetStep(6)
+        assertTrue(firstWriteEntered.await(3, TimeUnit.SECONDS))
+
+        // 后台阻塞期间连续高频调音量 7 -> 8 -> 9 -> 10 -> 11 -> 12
+        for (step in 7..12) {
+            coordinator.enqueueTargetStep(step)
+        }
+        allowFirstWriteFinish.countDown()
+
+        val doneLatch = CountDownLatch(1)
+        executor.execute { doneLatch.countDown() }
+        assertTrue(doneLatch.await(3, TimeUnit.SECONDS))
+
+        // 必须仅执行首次的 6 与最终合帧后的 12，中间 7..11 全部跳过
+        assertEquals(listOf(6, 12), appliedSteps.toList())
+        assertEquals(12, coordinator.lastAppliedStepOrUnset())
+        assertEquals("MediaLib-AudioIpc", workerThreadName.get())
+
+        coordinator.shutdownWithoutRestore()
+        assertTrue(executor.awaitTermination(3, TimeUnit.SECONDS))
+    }
+
+    @Test
+    fun `AudioVolumeIpcCoordinator restoreVolumeAndShutdownAsync preserves final restore without blocking caller`() {
+        val appliedSteps = CopyOnWriteArrayList<Int>()
+        val currentStep = AtomicInteger(11)
+
+        val backend = object : SystemVolumeBackend {
+            override fun getStreamMaxVolume(): Int = 15
+            override fun getStreamVolume(): Int = currentStep.get()
+            override fun setStreamVolume(step: Int) {
+                appliedSteps.add(step)
+                currentStep.set(step)
+            }
+        }
+
+        val executor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "MediaLib-AudioIpc-Shutdown").apply { isDaemon = true }
+        }
+        val coordinator = AudioVolumeIpcCoordinator(backend = backend, executorFactory = { executor })
+
+        // 模拟 release() 恢复 60%（15 档四舍五入 = 9），随后立即 shutdown，最终任务绝不丢失
+        coordinator.restoreVolumeAndShutdownAsync(finalPercent = 60)
+        assertTrue(executor.isShutdown)
+        assertTrue(executor.awaitTermination(3, TimeUnit.SECONDS))
+        assertEquals(listOf(9), appliedSteps.toList())
+        assertEquals(9, coordinator.lastAppliedStepOrUnset())
+    }
+
+    @Test
+    fun `AudioVolumeIpcCoordinator handles cold-start percent fallback and shutdownWithoutRestore without spawning executor`() {
+        val appliedSteps = CopyOnWriteArrayList<Int>()
+        val backend = object : SystemVolumeBackend {
+            override fun getStreamMaxVolume(): Int = 15
+            override fun getStreamVolume(): Int = 10
+            override fun setStreamVolume(step: Int) {
+                appliedSteps.add(step)
+            }
+        }
+
+        // 1. 未使用过直接 shutdownWithoutRestore，不应创建任何后台线程
+        val unusedCoordinator = AudioVolumeIpcCoordinator(backend = backend)
+        assertFalse(unusedCoordinator.isExecutorCreated())
+        unusedCoordinator.shutdownWithoutRestore()
+        assertFalse(unusedCoordinator.isExecutorCreated())
+        assertTrue(appliedSteps.isEmpty())
+
+        // 2. 冷启动 maxSteps 尚未缓存时直接调用 enqueueTargetPercent，自动解析 maxSteps 并回调精确软增益
+        val executor = Executors.newSingleThreadExecutor { r ->
+            Thread(r, "MediaLib-AudioIpc-Cold").apply { isDaemon = true }
+        }
+        val coldCoordinator = AudioVolumeIpcCoordinator(backend = backend, executorFactory = { executor })
+        val gainLatch = CountDownLatch(1)
+        val resolvedGain = AtomicReference<Float>(-1f)
+        coldCoordinator.enqueueTargetPercent(50) { gain ->
+            resolvedGain.set(gain)
+            gainLatch.countDown()
+        }
+        assertTrue(gainLatch.await(3, TimeUnit.SECONDS))
+        val expected = PlaybackVolumeMapper.mapPercentToSteps(50, 15)
+        assertEquals(15, coldCoordinator.cachedMaxStepsOrZero())
+        assertEquals(listOf(expected.systemStep), appliedSteps.toList())
+        assertEquals(expected.playerGain, resolvedGain.get(), 1e-4f)
+
+        coldCoordinator.shutdownWithoutRestore()
+        assertTrue(executor.awaitTermination(3, TimeUnit.SECONDS))
     }
 }

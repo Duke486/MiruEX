@@ -62,6 +62,18 @@ class LanConfigServerTest {
         server.stop()
     }
 
+    private fun fetchSessionCsrfToken(port: Int = boundPort): String {
+        val pageReq = Request.Builder().url("http://127.0.0.1:$port/").get().build()
+        return client.newCall(pageReq).execute().use { resp ->
+            assertEquals(200, resp.code)
+            val html = resp.body?.string().orEmpty()
+            val tokenMatch = Regex("""name="csrfToken"\s+type="hidden"\s+value="([0-9a-f]+)"""")
+                .find(html)
+            assertNotNull("HTML config page must embed session CSRF token", tokenMatch)
+            tokenMatch!!.groupValues[1]
+        }
+    }
+
     @Test
     fun `get root serves HTML5 config UI and health endpoint returns 200`() {
         val healthReq = Request.Builder()
@@ -81,7 +93,7 @@ class LanConfigServerTest {
             assertEquals(200, resp.code)
             assertTrue(resp.header("Content-Type").orEmpty().contains("text/html"))
             val html = resp.body?.string().orEmpty()
-            assertTrue(html.contains("SpatialCinemaVR"))
+            assertTrue(html.contains("MiruEX"))
             assertTrue(html.contains("baseUrl"))
             assertTrue(html.contains("customUserAgent"))
             assertTrue(html.contains("tmdbApiKey"))
@@ -105,8 +117,10 @@ class LanConfigServerTest {
             }
         """.trimIndent()
 
+        val csrfToken = fetchSessionCsrfToken()
         val request = Request.Builder()
             .url("http://127.0.0.1:$boundPort/api/config")
+            .header("X-MiruEX-Token", csrfToken)
             .post(jsonBody.toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
 
@@ -138,7 +152,9 @@ class LanConfigServerTest {
 
     @Test
     fun `post form urlencoded config updates AppConfigStore`() {
+        val csrfToken = fetchSessionCsrfToken()
         val formBody = FormBody.Builder()
+            .add("csrfToken", csrfToken)
             .add("serverName", "Form Emby")
             .add("baseUrl", "http://192.168.1.99:8096")
             .add("username", "form_user")
@@ -179,8 +195,10 @@ class LanConfigServerTest {
             }
         """.trimIndent()
 
+        val csrfToken = fetchSessionCsrfToken()
         val request = Request.Builder()
             .url("http://127.0.0.1:$boundPort/api/config")
+            .header("X-MiruEX-Token", csrfToken)
             .post(jsonBody.toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
 
@@ -225,8 +243,10 @@ class LanConfigServerTest {
             }
         """.trimIndent()
 
+        val csrfToken = fetchSessionCsrfToken()
         val request = Request.Builder()
             .url("http://127.0.0.1:$boundPort/api/config")
+            .header("X-MiruEX-Token", csrfToken)
             .post(resubmittedJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
 
@@ -418,8 +438,10 @@ class LanConfigServerTest {
               "baseUrl": "http://192.168.1.60:8096/"
             }
         """.trimIndent()
+        val csrfToken = fetchSessionCsrfToken()
         val renameReq = Request.Builder()
             .url("http://127.0.0.1:$boundPort/api/config")
+            .header("X-MiruEX-Token", csrfToken)
             .post(renameOnlyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
         client.newCall(renameReq).execute().use { resp ->
@@ -441,6 +463,7 @@ class LanConfigServerTest {
         """.trimIndent()
         val changePwdReq = Request.Builder()
             .url("http://127.0.0.1:$boundPort/api/config")
+            .header("X-MiruEX-Token", csrfToken)
             .post(changePwdJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
         client.newCall(changePwdReq).execute().use { resp ->
@@ -457,9 +480,11 @@ class LanConfigServerTest {
     fun `submitting keys without baseUrl or customUserAgent preserves existing defaultUserAgent`() {
         store.updateConfig { it.copy(defaultUserAgent = "CustomSpatialUA/4.2") }
 
+        val csrfToken = fetchSessionCsrfToken()
         val keysOnlyJson = """{"tmdbApiKey":"tmdb-only-key"}"""
         val req = Request.Builder()
             .url("http://127.0.0.1:$boundPort/api/config")
+            .header("X-MiruEX-Token", csrfToken)
             .post(keysOnlyJson.toRequestBody("application/json; charset=utf-8".toMediaType()))
             .build()
         client.newCall(req).execute().use { resp ->
@@ -504,6 +529,57 @@ class LanConfigServerTest {
         val healthReq = Request.Builder().url("http://127.0.0.1:$boundPort/api/health").get().build()
         client.newCall(healthReq).execute().use { resp ->
             assertEquals(200, resp.code)
+        }
+    }
+
+    @Test
+    fun `non-browser POST without csrfToken is rejected with 403 and locked source cannot be overwritten while locked`() {
+        val jsonMedia = "application/json; charset=utf-8".toMediaType()
+        // 1. 不携带任何浏览器头且缺失 CSRF Token 时必须被拒绝
+        val bareReq = Request.Builder()
+            .url("http://127.0.0.1:$boundPort/api/config")
+            .post("""{"tmdbApiKey":"unauthorized-key"}""".toRequestBody(jsonMedia))
+            .build()
+        client.newCall(bareReq).execute().use { resp ->
+            assertEquals(403, resp.code)
+        }
+        assertEquals("", store.loadConfig().tmdbApiKey)
+
+        // 2. 当隐私锁未解锁时，局域网导入不得覆盖已上锁服务器配置
+        val lockedServer = ServerConfig(
+            id = "emby-locked-guard",
+            name = "已锁私密库",
+            type = SourceType.EMBY,
+            baseUrl = "http://192.168.1.70:8096",
+            username = "owner",
+            password = "original-password",
+            isLocked = true
+        )
+        store.upsertServer(lockedServer)
+
+        val guardedServer = LanConfigServer(
+            configStore = store,
+            port = 0,
+            logger = logger,
+            isPrivacyUnlockedProvider = { false }
+        )
+        val guardedPort = guardedServer.start()
+        try {
+            val guardedToken = fetchSessionCsrfToken(guardedPort)
+            val overwriteReq = Request.Builder()
+                .url("http://127.0.0.1:$guardedPort/api/config")
+                .header("X-MiruEX-Token", guardedToken)
+                .post(
+                    """{"sourceType":"EMBY","baseUrl":"http://192.168.1.70:8096","password":"tampered"}"""
+                        .toRequestBody(jsonMedia)
+                )
+                .build()
+            client.newCall(overwriteReq).execute().use { resp ->
+                assertEquals(403, resp.code)
+            }
+            assertEquals("original-password", store.loadConfig().servers.first { it.id == "emby-locked-guard" }.password)
+        } finally {
+            guardedServer.stop()
         }
     }
 }

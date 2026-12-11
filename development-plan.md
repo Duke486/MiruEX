@@ -7,7 +7,7 @@
 
 ## 1. 项目边界：做什么 & 刻意不做什么
 
-明确范围是个人 + AI 项目不烂尾的关键。
+明确范围是个人与 AI 协作项目稳定落地的关键。
 
 ### 1.1 核心目标（In-Scope）
 1. **空间交互体验**：支持 **MR 透视（Passthrough）** 与 **VR 沉浸环境（含影片背景图暗化氛围）** 一键切换；库列表、海报墙、详情页以**三维微微环绕（曲面/弧形多面板）**方式呈现。
@@ -19,13 +19,13 @@
    - **VR180**（Equirectangular 180° 左右/上下立体）
    - **VR360**（Equirectangular 360° 单目/上下/左右）
    - 支持文件名自动识别 + 播放内手动一键切换 + 视角居中重置。
-5. **Infuse 风格 WebDAV + TMDB / AI 混合刮削**：
+5. **标准目录规范 WebDAV + TMDB / AI 混合刮削**：
    - 支持标准 WebDAV 目录扫描与直接流式播放（含 302 支持）；
-   - 遵守 Infuse 风格命名与目录结构（优先读取本地 `.nfo` / `poster` / `fanart`）；
+   - 兼容主流媒体库命名与目录结构（优先读取本地 `.nfo` / `poster` / `fanart`）；
    - 结合 **规则正则 + TMDB API + AI Key 兜底纠偏** 生成完整海报墙并持久化到本地数据库。
 
-### 1.2 刻意不做（Non-Goals，避免深坑）
-- ❌ 不做蓝光原盘 **MVC 3D ISO / BD-J 蓝光菜单**（底层复杂度极高，属于 4XVR 级别商业壁垒）。
+### 1.2 刻意不做（Non-Goals，控制范围）
+- ❌ 不做蓝光原盘 **MVC 3D ISO / BD-J 蓝光菜单**（底层复杂度极高，超出首期目标范围）。
 - ❌ 不做多人联机观影房、社交头像系统。
 - ❌ 不依赖 Google Play 服务（GMS），纯离线本地配置运行。
 - ❌ **V1 阶段**先不做复杂特效 ASS 字幕的 libass 逐帧光栅渲染（先用 Media3 原生字幕支持 SRT/VTT/内封常规字幕；若 V1 用下来确实刚需复杂特效字幕，再在二期接入 `libmpv` 双内核）。
@@ -34,13 +34,13 @@
 
 ## 2. 隐私与账号安全机制（Zero-Leak 协作协议）
 
-针对“真实 Emby/WebDAV 不能泄露、存在封号风险”的约束，项目从第一天起内置以下安全设计：
+针对“真实 Emby/WebDAV 服务器地址与个人凭据不能泄露”的隐私安全约束，项目从第一天起内置以下安全设计：
 
 1. **开发全过程使用本地 Mock 沙盒**：
    - 我们先用约 150 行 Python（FastAPI/Starlette）写一个本地 **Mock Server**，同时模拟：
      - **Mock Emby 服务**：返回标准结构的 Views、电影/剧集 JSON、本地占位封面/背景图、简介、分集，以及标准 `PlaybackInfo`。
      - **Mock 302 STRM 链路**：模拟“请求 `/stream` → 返回 302 → 跳转二级地址 → 校验 `User-Agent` 是否严格匹配 → 返回支持 `206 Partial Content` 的公开测试视频（如 CC0 版权片 / 公开 VR180 样本）”，并支持开关“模拟 403 直链过期”。
-     - **Mock WebDAV 服务**：按 Infuse 规范建立测试目录，混入正常命名与故意难识别的假文件名（仅空文件或几十 KB 占位片），用于验证正则 + TMDB + AI 刮削链路。
+     - **Mock WebDAV 服务**：按标准媒体库规范建立测试目录，混入正常命名与故意难识别的假文件名（仅空文件或几十 KB 占位片），用于验证正则 + TMDB + AI 刮削链路。
    - **结论**：我只需要看你运行本地 Mock 的结果即可完成 95% 开发与回归测试，**永远不需要你的真实服务器信息**。
 2. **本地敏感凭据加密存储**：
    - Emby URL/Token、WebDAV 账密、TMDB API Key、AI API Key 全部通过 Android Keystore + `EncryptedSharedPreferences` 保存在 Quest 3 本地，**绝不写进源码、配置文件或 git 仓库**；支持本地局域网扫码/临时网页导入配置（避免在 VR 里用虚拟键盘痛苦输长 Key）。
@@ -86,7 +86,7 @@ flowchart TD
     subgraph Data["Data & Protocol Layer"]
         Emby["Emby Client（REST API + PlaybackInfo + 进度回传）"]
         WebDAV["WebDAV Client（PROPFIND 限速扫描 + 鉴权）"]
-        Scraper["混合刮削管线：本地NFO -> Infuse正则 -> AI兜底 -> TMDB"]
+        Scraper["混合刮削管线：本地NFO -> 规则正则 -> AI兜底 -> TMDB"]
         DB["Room 本地缓存库 & 图片磁盘缓存"]
     end
 
@@ -136,10 +136,10 @@ Emby 与 WebDAV 刮削产出的结果都映射为同一套 `MediaItem` / `Series
 2. **302 STRM 核心播放策略**：
    - 请求 `PlaybackInfo` 后优先读取 `MediaSources[0]`：
      - 情况 A：服务端直接透出远程直链（`Path` 为 `http(s)://...`）或提供 `DirectStreamUrl`；
-     - 情况 B：服务端配合 302 反代（如 `embyExternalUrl` / `go-emby2openlist` / 公益服），客户端请求 `/Videos/{id}/stream?static=true&MediaSourceId=...&api_key=...`，由反代返回 `302 Found` 指向网盘 CDN。
+     - 情况 B：服务端配合 302 反代（如自建反向代理与媒体网关），客户端请求 `/Videos/{id}/stream?static=true&MediaSourceId=...&api_key=...`，由反代返回 `302 Found` 指向外部对象存储或 CDN。
    - **`CustomOkHttpDataSource` 关键配置**：
      - `followRedirects(true)` + `followSslRedirects(true)`；
-     - **自定义 User-Agent 透传拦截器**：支持全局或单服务器配置 UA，确保重定向前后携带一致 UA（满足 115 等网盘校验规则）；
+     - **自定义 User-Agent 透传拦截器**：支持全局或单服务器配置 UA，确保重定向前后携带一致的客户端标识（满足各类自建网关或存储服务的请求头规范）；
      - **敏感头清理**：跨域 302 跳转时自动剥离 Emby 的 `X-Emby-Token` / `Authorization` 头，避免触发云存储 CDN 拒绝；
      - **直链过期自愈**：监听 Media3 `HttpDataSource.InvalidResponseCodeException`（403 / 410），记录当前播放时间戳 → 重新请求 `PlaybackInfo` 获取新直链 → 自动 `seekTo(lastPosition)` 无感续播。
 
@@ -156,13 +156,13 @@ Emby 与 WebDAV 刮削产出的结果都映射为同一套 `MediaItem` / `Series
 
 - **字幕策略**：播放界面的控制条与字幕各自独立渲染为前置透明空间 Panel（位于用户前方约 `1.8m～2.2m`），避免在 VR180/360 球面内贴死导致眼球对焦疲劳；支持读取 Emby 下发的外挂字幕、视频内封软字幕，以及 WebDAV 同目录同名字幕（`.srt` / `.vtt` / `.ass`）。
 
-### 4.4 WebDAV（Infuse 风格）+ TMDB / AI 混合刮削流水线
+### 4.4 WebDAV（标准媒体库规范）+ TMDB / AI 混合刮削流水线
 
-严格遵守低成本、高准确、防网盘限流原则：
+严格遵守低成本、高准确、控制并发请求频率的原则：
 
 1. **目录扫描层（WebDAV `PROPFIND`）**：
    - 低并发队列（默认并发数 `2`），记录每个目录的 `etag` / `lastModified` / 文件列表哈希，实现**增量扫描**（已刮削目录秒跳过）；
-   - 识别 Infuse 常见结构：
+   - 识别主流媒体库常见目录结构：
      - 电影：`Movie Name (2023).mkv` 或 `Movie Name (2023)/Movie Name (2023).mkv`
      - 剧集：`Show Name/Season 01/Show.Name.S01E01.mkv` 或 `Show Name/S01E01.mkv`
      - 本地伴随文件：同级 `.nfo`（Kodi/Emby XML 格式）、`poster.jpg` / `folder.jpg`、`fanart.jpg` / `backdrop.jpg`、同名字幕文件。
@@ -236,7 +236,7 @@ Emby 与 WebDAV 刮削产出的结果都映射为同一套 `MediaItem` / `Series
 - **验收标准（DoD）**：
   - 你的真实 Emby 服务器（仅你私下真机验证）能正常登录、完整展示封面/背景图/简介/分集、流畅播放 302 STRM（含 2D 与 VR 视频）并回传进度。
 
-### Phase 4：WebDAV 接入与 Infuse 风格基础浏览（预计 2～3 天）
+### Phase 4：WebDAV 接入与标准媒体库基础浏览（预计 2～3 天）
 - **目标**：先打通 WebDAV 协议、限速扫描、本地 NFO/图片读取与直接流式播放。
 - **任务清单**：
   1. 实现 `WebDavRepository`（支持 HTTP/HTTPS、Basic/Digest 认证、`PROPFIND` 解析、中文与特殊字符 URL 编解码、并发限速队列）。
@@ -246,9 +246,9 @@ Emby 与 WebDAV 刮削产出的结果都映射为同一套 `MediaItem` / `Series
   - 可浏览 WebDAV 目录、直接播放目录内 2D/VR 视频和本地同名字幕；已有 NFO 的目录可直接出海报墙。
 
 ### Phase 5：TMDB + AI Key 混合智能刮削引擎（预计 3～4 天）
-- **目标**：让无 NFO 的 WebDAV 目录拥有媲美 Infuse 的自动海报墙体验，且成本可控。
+- **目标**：让无 NFO 的 WebDAV 目录拥有完善、低成本的自动海报墙体验。
 - **任务清单**：
-  1. 编写 Infuse 风格文件名/目录解析器（先在电脑端用 50+ 复杂中英文/剧集/番剧文件名跑全量单元测试）。
+  1. 编写标准媒体库文件名/目录解析器（先在电脑端用 50+ 复杂中英文/剧集/番剧文件名跑全量单元测试）。
   2. 接入 **TMDB API v3**（电影/剧集搜索、详情、季/集元数据、多语言优先中文 fallback 英文、海报与背景图下载缓存）。
   3. 接入 **AI Key 辅助识别模块**（仅对正则低置信度或 TMDB 未命中项按批请求、结构化 JSON 解析、失败降级回原文件名展示、记录估算 Token 消耗并可配置每日上限）。
   4. 提供后台增量刮削进度条、手动重新刮削与手动指定 TMDB ID 纠偏功能。
@@ -281,7 +281,7 @@ quest-spatial-media/
 │   │   ├── data/
 │   │   │   ├── emby/               # Emby REST API、PlaybackInfo、进度同步
 │   │   │   ├── webdav/             # WebDAV PROPFIND、限速扫描、本地 NFO/字幕匹配
-│   │   │   ├── scraper/            # Infuse 正则解析 + TMDB Client + AI 兜底解析
+│   │   │   ├── scraper/            # 规则正则解析 + TMDB Client + AI 兜底解析
 │   │   │   ├── db/                 # Room 数据库与 DAO
 │   │   │   └── security/           # 加密配置存储、局域网扫码导入、日志脱敏器
 │   │   └── player/                 # Media3 封装、CustomOkHttpDataSource(302/UA)、VR 投影切换
@@ -297,7 +297,7 @@ quest-spatial-media/
 | 风险项 | 概率 | 影响 | 预案 |
 | :--- | :---: | :---: | :--- |
 | **Media3 与 Jellyfin FFmpeg 扩展版本不兼容** | 中 | 高 | Phase 0 开工时先锁死经过验证的稳定版本组合（先跑通一次带 AC3/DTS 的真机测试再固化依赖） |
-| **部分网盘 302 链路带特殊风控（UA / Referer / 短效直链）** | 高 | 高 | 数据源配置页暴露单服自定义 `User-Agent` 与额外 Header；捕获 403/410 自动重取直链并续播 |
+| **部分 302 跳转链路带自定义头/短效直链要求** | 高 | 高 | 数据源配置页暴露单服自定义 `User-Agent` 与额外 Header；捕获 403/410 自动重取直链并续播 |
 | **Quest 3 内存限制（大图海报墙 OOM）** | 中 | 中 | Emby/TMDB 图片强制按展示宽度请求缩略图（如 `w342` 封面、`w1280` 背景），Coil 严控内存缓存上限（如 15%～20%） |
 | **WebDAV 网盘触发 `PROPFIND` 限流（429）** | 中 | 中 | 扫描器默认限制 2 并发 + 指数退避重试 + 目录级哈希增量缓存 |
 | **VR180/360 观看时字幕导致视觉疲劳** | 中 | 中 | 字幕不绑定视频纹理，独立为前置透明 Panel，支持用户自定义距眼深度与垂直高度 |

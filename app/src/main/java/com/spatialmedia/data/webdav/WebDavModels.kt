@@ -359,10 +359,7 @@ class FileWebDavCatalogCache(
     }
 
     private fun serverFileHash(serverId: String): String =
-        MessageDigest.getInstance("SHA-256")
-            .digest(serverId.toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02x".format(it) }
-            .take(24)
+        WebDavPathUtils.sha256HexPrefix(serverId, 24)
 
     private fun cacheFileFor(serverId: String): File =
         File(cacheDirectory, "webdav_catalog_${serverFileHash(serverId)}.json")
@@ -398,6 +395,41 @@ internal object WebDavPathUtils {
         }
     }
 
+    private val SHA256_DIGEST: ThreadLocal<MessageDigest> =
+        ThreadLocal.withInitial { MessageDigest.getInstance("SHA-256") }
+
+    private val HEX_CHARS: CharArray = charArrayOf(
+        '0', '1', '2', '3', '4', '5', '6', '7',
+        '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'
+    )
+
+    internal fun sha256Hex(input: String): String {
+        val digest = SHA256_DIGEST.get()!!.apply { reset() }
+            .digest(input.toByteArray(Charsets.UTF_8))
+        return bytesToHex(digest, digest.size * 2)
+    }
+
+    internal fun sha256HexPrefix(input: String, hexLength: Int): String {
+        val digest = SHA256_DIGEST.get()!!.apply { reset() }
+            .digest(input.toByteArray(Charsets.UTF_8))
+        return bytesToHex(digest, hexLength)
+    }
+
+    private fun bytesToHex(bytes: ByteArray, maxChars: Int): String {
+        val charCount = minOf(maxChars, bytes.size * 2)
+        val chars = CharArray(charCount)
+        var out = 0
+        var idx = 0
+        while (out < charCount) {
+            val v = bytes[idx++].toInt() and 0xFF
+            chars[out++] = HEX_CHARS[v ushr 4]
+            if (out < charCount) {
+                chars[out++] = HEX_CHARS[v and 0x0F]
+            }
+        }
+        return String(chars)
+    }
+
     /**
      * Computes a deterministic fingerprint over sorted child entries so incremental scans
      * can detect additions, deletions, renames, or file/folder metadata updates.
@@ -408,9 +440,7 @@ internal object WebDavPathUtils {
             .joinToString("\n") { entry ->
                 "${entry.path}|${entry.isDirectory}|${entry.contentLength}|${entry.etag.orEmpty()}|${entry.lastModified.orEmpty()}"
             }
-        val hash = MessageDigest.getInstance("SHA-256")
-            .digest(canonical.toByteArray(Charsets.UTF_8))
-        return hash.joinToString("") { "%02x".format(it) }.take(32)
+        return sha256HexPrefix(canonical, 32)
     }
 
     /**
@@ -418,10 +448,7 @@ internal object WebDavPathUtils {
      * survive app restarts without server-assigned IDs.
      */
     fun stableId(prefix: String, normalizedPath: String): String {
-        val hash = MessageDigest.getInstance("SHA-256")
-            .digest(normalizedPath.toByteArray(Charsets.UTF_8))
-            .joinToString("") { "%02x".format(it) }
-            .take(16)
+        val hash = sha256HexPrefix(normalizedPath, 16)
         return "${prefix}_$hash"
     }
 }

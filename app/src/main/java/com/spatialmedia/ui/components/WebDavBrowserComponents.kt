@@ -85,8 +85,23 @@ import java.util.Locale
 
 private val PinnedShortcutAccent = Color(0xFF93C5FD)
 
+private val WebDavEntryCardShape = RoundedCornerShape(15.dp)
+private val WebDavThumbShape = RoundedCornerShape(12.dp)
+private val WebDavMiniBadgeShape = RoundedCornerShape(6.dp)
+private val WebDavTogglePillShape = RoundedCornerShape(11.dp)
+
+private val WebDavGridPosterScrimBrush = Brush.verticalGradient(
+    0.0f to Color(0x400B0C0E),
+    0.55f to Color.Transparent,
+    1.0f to Color(0xB80B0C0E)
+)
+
+private val WebDavGridFallbackBgBrush = Brush.linearGradient(
+    colors = listOf(Color(0xD82A303D), Color(0xE81B202B))
+)
+
 /**
- * Infuse 8 风格 WebDAV 文件目录浏览器（适配 Vision Pro 全景视口）：
+ * 标准媒体库 WebDAV 文件目录浏览器（适配宽屏全景视口）：
  * - 顶栏极简克制：上一级 + 当前服务器标题 + 已入库/固定捷径计数 + 刷新；
  * - 快捷直达胶囊栏：根目录 + 已入库目录（★）+ 固定捷径（图钉，不入库、不刮削）；
  * - 支持面包屑快速回跳、星标挂载为媒体库（入库并刮削）与图钉固定为快捷入口（仅直达浏览、不入库）；
@@ -123,6 +138,9 @@ internal fun WebDavDirectoryBrowserView(
     }
     val pinnedOnlyForQuickJump = remember(pinnedDirsOrdered, favoriteSet) {
         pinnedDirsOrdered.filterNot { it in favoriteSet }
+    }
+    val nonRootFavoriteDirs = remember(favoriteDirsOrdered) {
+        favoriteDirsOrdered.filterNot { it == "/" }
     }
     val currentPath = WebDavPathUtils.normalizePath(state.webDavCurrentDir)
     val pathSegments = remember(currentPath) {
@@ -223,7 +241,7 @@ internal fun WebDavDirectoryBrowserView(
                 }
             }
 
-            // Infuse 风格 列表 / 海报网格 一键切换
+            // 列表 / 海报网格 一键切换
             Surface(
                 shape = RoundedCornerShape(13.dp),
                 color = SpatialPalette.SegmentedTrackBg,
@@ -287,7 +305,7 @@ internal fun WebDavDirectoryBrowserView(
                 active = currentPath == "/",
                 onClick = { onNavigateDir("/", false) }
             )
-            favoriteDirsOrdered.filterNot { it == "/" }.forEach { favPath ->
+            nonRootFavoriteDirs.forEach { favPath ->
                 val displayName = favPath.trimEnd('/').substringAfterLast('/').ifBlank { "根目录" }
                 QuickJumpShortcutCapsule(
                     label = displayName,
@@ -592,7 +610,11 @@ internal fun WebDavDirectoryBrowserView(
                         verticalArrangement = Arrangement.spacedBy(18.dp),
                         contentPadding = PaddingValues(top = 6.dp, bottom = 24.dp)
                     ) {
-                        gridItems(state.webDavDirEntries, key = { "grid_${it.path}" }) { entry ->
+                        gridItems(
+                            items = state.webDavDirEntries,
+                            key = { "grid_${it.path}" },
+                            contentType = { if (it.isDirectory) "webdav_grid_dir" else "webdav_grid_file" }
+                        ) { entry ->
                             val normalized = WebDavPathUtils.normalizePath(entry.path)
                             val preview = state.webDavEntryPreviews[normalized]
                             if (entry.isDirectory) {
@@ -627,7 +649,11 @@ internal fun WebDavDirectoryBrowserView(
                         verticalArrangement = Arrangement.spacedBy(10.dp),
                         contentPadding = PaddingValues(bottom = 20.dp)
                     ) {
-                        items(state.webDavDirEntries, key = { it.path }) { entry ->
+                        items(
+                            items = state.webDavDirEntries,
+                            key = { it.path },
+                            contentType = { if (it.isDirectory) "webdav_list_dir" else "webdav_list_file" }
+                        ) { entry ->
                             val normalized = WebDavPathUtils.normalizePath(entry.path)
                             val preview = state.webDavEntryPreviews[normalized]
                             if (entry.isDirectory) {
@@ -699,7 +725,7 @@ private fun WebDavFolderRow(
     onToggleStar: () -> Unit
 ) {
     val rowHover = rememberSpatialHoverState()
-    val shape = RoundedCornerShape(15.dp)
+    val shape = WebDavEntryCardShape
     val bgColor = when {
         rowHover.isPressed -> SpatialPalette.PressedGlass
         rowHover.isHovered -> SpatialPalette.HoverGlass
@@ -741,7 +767,7 @@ private fun WebDavFolderRow(
         Box(
             modifier = Modifier
                 .size(46.dp)
-                .clip(RoundedCornerShape(12.dp))
+                .clip(WebDavThumbShape)
                 .background(
                     when {
                         isStarred -> SpatialPalette.StarGold.copy(alpha = 0.14f)
@@ -790,7 +816,7 @@ private fun WebDavFolderRow(
                 )
                 if (isStarred) {
                     Surface(
-                        shape = RoundedCornerShape(6.dp),
+                        shape = WebDavMiniBadgeShape,
                         color = SpatialPalette.StarGold.copy(alpha = 0.15f)
                     ) {
                         Text(
@@ -804,7 +830,7 @@ private fun WebDavFolderRow(
                 }
                 if (isPinned) {
                     Surface(
-                        shape = RoundedCornerShape(6.dp),
+                        shape = WebDavMiniBadgeShape,
                         color = PinnedShortcutAccent.copy(alpha = 0.16f)
                     ) {
                         Text(
@@ -862,7 +888,7 @@ private fun WebDavVideoFileRow(
     val isVr = detected.projection == VideoProjection.VR180 ||
         detected.projection == VideoProjection.VR360 ||
         detected.stereoLayout != StereoLayout.MONO
-    val shape = RoundedCornerShape(15.dp)
+    val shape = WebDavEntryCardShape
     val bgColor = when {
         rowHover.isPressed -> SpatialPalette.PressedGlass
         rowHover.isHovered -> SpatialPalette.HoverGlass
@@ -899,7 +925,7 @@ private fun WebDavVideoFileRow(
         Box(
             modifier = Modifier
                 .size(46.dp)
-                .clip(RoundedCornerShape(12.dp))
+                .clip(WebDavThumbShape)
                 .background(SpatialPalette.SecondaryButtonBg),
             contentAlignment = Alignment.Center
         ) {
@@ -945,23 +971,25 @@ private fun WebDavVideoFileRow(
                     )
                 }
             }
-            val isStrm = WebDavLocalAssetMatcher.isStrmFile(resource)
-            val metaParts = buildList {
-                if (isStrm) {
-                    add("STRM 直链")
-                } else if (resource.contentLength > 0L) {
-                    add(formatFileSizeLabel(resource.contentLength))
-                }
-                if (preview != null && preview.progressFraction > 0.01f && !preview.played) {
-                    add("已看 ${(preview.progressFraction * 100).toInt()}%")
-                }
-                if (!preview?.displayTitle.isNullOrBlank() && preview!!.displayTitle != resource.name) {
-                    add(resource.name)
-                }
+            val metaText = remember(resource.path, resource.contentLength, resource.name, preview) {
+                val isStrm = WebDavLocalAssetMatcher.isStrmFile(resource)
+                buildList {
+                    if (isStrm) {
+                        add("STRM 直链")
+                    } else if (resource.contentLength > 0L) {
+                        add(formatFileSizeLabel(resource.contentLength))
+                    }
+                    if (preview != null && preview.progressFraction > 0.01f && !preview.played) {
+                        add("已看 ${(preview.progressFraction * 100).toInt()}%")
+                    }
+                    if (!preview?.displayTitle.isNullOrBlank() && preview!!.displayTitle != resource.name) {
+                        add(resource.name)
+                    }
+                }.joinToString(" · ")
             }
-            if (metaParts.isNotEmpty()) {
+            if (metaText.isNotEmpty()) {
                 Text(
-                    text = metaParts.joinToString(" · "),
+                    text = metaText,
                     style = tabularNumberStyle(MaterialTheme.typography.bodySmall),
                     color = SpatialPalette.TextMuted,
                     maxLines = 1,
@@ -996,7 +1024,7 @@ private fun StarFavoriteTogglePill(
     onClick: () -> Unit
 ) {
     val hoverState = rememberSpatialHoverState()
-    val shape = RoundedCornerShape(11.dp)
+    val shape = WebDavTogglePillShape
     val bgColor = when {
         starred && hoverState.isHovered -> SpatialPalette.StarGold.copy(alpha = 0.28f)
         starred -> SpatialPalette.StarGold.copy(alpha = 0.16f)
@@ -1055,7 +1083,7 @@ private fun PinShortcutTogglePill(
     onClick: () -> Unit
 ) {
     val hoverState = rememberSpatialHoverState()
-    val shape = RoundedCornerShape(11.dp)
+    val shape = WebDavTogglePillShape
     val bgColor = when {
         pinned && hoverState.isHovered -> PinnedShortcutAccent.copy(alpha = 0.28f)
         pinned -> PinnedShortcutAccent.copy(alpha = 0.16f)
@@ -1121,7 +1149,7 @@ private fun QuickJumpShortcutCapsule(
     onClick: () -> Unit
 ) {
     val hoverState = rememberSpatialHoverState()
-    val shape = RoundedCornerShape(11.dp)
+    val shape = WebDavTogglePillShape
     val bgColor = when {
         active -> SpatialPalette.PrimaryButtonBg
         hoverState.isPressed -> SpatialPalette.SecondaryButtonPressedBg
@@ -1295,7 +1323,7 @@ private fun BrowseLayoutOptionPill(
 }
 
 /**
- * Infuse 8 风格 WebDAV 文件目录海报网格卡片：
+ * WebDAV 文件目录海报网格卡片：
  * 优先呈现本地/已刮削封面与进度，支持在目录网格上直接一键点亮「固定捷径」与「设为媒体库」。
  */
 @Composable
@@ -1310,9 +1338,9 @@ private fun WebDavGridEntryCard(
 ) {
     val hoverState = rememberSpatialHoverState()
     val hovered = hoverState.isHovered
-    val pressed = hoverState.isPressed
-    val cardShape = RoundedCornerShape(15.dp)
+    val cardShape = WebDavEntryCardShape
     val detected = remember(resource.path) { VideoProjectionDetector.detect(resource.path) }
+    val isStrm = remember(resource.path) { WebDavLocalAssetMatcher.isStrmFile(resource) }
     val isVr = !resource.isDirectory && (
         detected.projection == VideoProjection.VR180 ||
             detected.projection == VideoProjection.VR360 ||
@@ -1336,8 +1364,7 @@ private fun WebDavGridEntryCard(
                 .fillMaxWidth()
                 .aspectRatio(2f / 3f)
                 .spatialHoverLift(
-                    hovered = hovered,
-                    pressed = pressed,
+                    hoverState = hoverState,
                     liftDp = 6.dp,
                     hoverScale = 1.045f,
                     pressedScale = 0.975f,
@@ -1367,23 +1394,13 @@ private fun WebDavGridEntryCard(
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(
-                            Brush.verticalGradient(
-                                0.0f to Color(0x400B0C0E),
-                                0.55f to Color.Transparent,
-                                1.0f to Color(0xB80B0C0E)
-                            )
-                        )
+                        .background(WebDavGridPosterScrimBrush)
                 )
             } else {
                 Box(
                     modifier = Modifier
                         .fillMaxSize()
-                        .background(
-                            Brush.linearGradient(
-                                colors = listOf(Color(0xD82A303D), Color(0xE81B202B))
-                            )
-                        ),
+                        .background(WebDavGridFallbackBgBrush),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(
@@ -1454,11 +1471,10 @@ private fun WebDavGridEntryCard(
                 modifier = Modifier
                     .align(Alignment.BottomStart)
                     .padding(7.dp),
-                shape = RoundedCornerShape(6.dp),
+                shape = WebDavMiniBadgeShape,
                 color = SpatialPalette.BadgeGlassBg,
                 border = BorderStroke(0.65.dp, SpatialPalette.BadgeGlassBorder)
             ) {
-                val isStrm = WebDavLocalAssetMatcher.isStrmFile(resource)
                 Text(
                     text = when {
                         resource.isDirectory && isStarred -> "已入库"

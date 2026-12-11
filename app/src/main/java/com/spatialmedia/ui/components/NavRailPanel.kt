@@ -75,8 +75,10 @@ import com.spatialmedia.ui.state.CinemaUiState
 import com.spatialmedia.ui.state.WebDavPinnedShortcutPolicy
 import com.spatialmedia.ui.theme.SpatialPalette
 
+private val NavPickerCardShape = RoundedCornerShape(22.dp)
+
 /**
- * Apple visionOS 悬浮玻璃主导航饰件（280dp × 1050dp @ 700 dp/m）：
+ * 悬浮玻璃主导航饰件（280dp × 1050dp @ 700 dp/m）：
  * - 圆润 `32.dp` 烟熏空间玻璃与通透垂直呼吸感；
  * - 严格按 `state.destination: AppDestination` 单选胶囊高亮（`0x2EFFFFFF` + 纯白图标文字）；
  * - 媒体源列表支持隐私锁状态指示（已上锁且会话未解锁时展示柔和锁定图标）；
@@ -138,7 +140,7 @@ fun NavRailPanel(
 
     SpatialGlassPanel(
         modifier = modifier.antiDriftScrollGuard(hoveredEntityIds),
-        shape = RoundedCornerShape(32.dp)
+        shape = SpatialPalette.OrnamentShape
     ) {
         Column(
             modifier = Modifier
@@ -203,14 +205,30 @@ fun NavRailPanel(
             val pinnedShortcutLabels = remember(pinnedDirsOrdered) {
                 WebDavPinnedShortcutPolicy.formatShortcutLabels(pinnedDirsOrdered)
             }
-            val activePinnedDir = if (isWebDav) {
-                WebDavPinnedShortcutPolicy.resolveActivePinnedDir(
-                    destination = destination,
-                    currentWebDavDir = state.webDavCurrentDir,
-                    pinnedDirs = pinnedDirsOrdered
-                )
-            } else {
-                null
+            val activePinnedDir = remember(isWebDav, destination, state.webDavCurrentDir, pinnedDirsOrdered) {
+                if (isWebDav) {
+                    WebDavPinnedShortcutPolicy.resolveActivePinnedDir(
+                        destination = destination,
+                        currentWebDavDir = state.webDavCurrentDir,
+                        pinnedDirs = pinnedDirsOrdered
+                    )
+                } else {
+                    null
+                }
+            }
+            val aggregatedWebDavLibrary = remember(isWebDav, state.libraries) {
+                if (isWebDav) {
+                    state.libraries.firstOrNull { it.collectionType.equals("all", ignoreCase = true) }
+                } else {
+                    null
+                }
+            }
+            val starredWebDavDirLibraries = remember(isWebDav, state.libraries, aggregatedWebDavLibrary) {
+                if (isWebDav) {
+                    state.libraries.filterNot { it.id == aggregatedWebDavLibrary?.id }
+                } else {
+                    emptyList()
+                }
             }
 
             key(activeServer?.id ?: "no_server") {
@@ -220,7 +238,7 @@ fun NavRailPanel(
                     contentPadding = PaddingValues(vertical = 4.dp)
                 ) {
                     if (activeServer == null) {
-                        item(key = "nav_empty_hint") {
+                        item(key = "nav_empty_hint", contentType = "nav_empty_hint") {
                             Column(
                                 modifier = Modifier
                                     .fillMaxWidth()
@@ -262,15 +280,8 @@ fun NavRailPanel(
                             }
                         }
                     } else if (isWebDav) {
-                        val aggregatedLibrary = state.libraries.firstOrNull {
-                            it.collectionType.equals("all", ignoreCase = true)
-                        }
-                        val starredDirLibraries = state.libraries.filterNot {
-                            it.id == aggregatedLibrary?.id
-                        }
-
                         if (state.libraries.isNotEmpty()) {
-                            item(key = "nav_webdav_home") {
+                            item(key = "nav_webdav_home", contentType = "nav_item") {
                                 NavRailItem(
                                     icon = Icons.Rounded.Home,
                                     label = "首页",
@@ -278,7 +289,7 @@ fun NavRailPanel(
                                     onClick = onSelectHome
                                 )
                             }
-                            item(key = "nav_webdav_movies") {
+                            item(key = "nav_webdav_movies", contentType = "nav_item") {
                                 NavRailItem(
                                     icon = Icons.Rounded.Movie,
                                     label = "电影",
@@ -286,7 +297,7 @@ fun NavRailPanel(
                                     onClick = onSelectMovies
                                 )
                             }
-                            item(key = "nav_webdav_shows") {
+                            item(key = "nav_webdav_shows", contentType = "nav_item") {
                                 NavRailItem(
                                     icon = Icons.Rounded.LiveTv,
                                     label = "剧集",
@@ -296,25 +307,29 @@ fun NavRailPanel(
                             }
                         }
 
-                        if (aggregatedLibrary != null) {
-                            item(key = "webdav_libs_header") {
+                        if (aggregatedWebDavLibrary != null) {
+                            item(key = "webdav_libs_header", contentType = "nav_section_header") {
                                 NavSectionHeader(title = "媒体库")
                             }
-                            item(key = "webdav_all_${aggregatedLibrary.id}") {
+                            item(key = "webdav_all_${aggregatedWebDavLibrary.id}", contentType = "nav_item") {
                                 NavRailItem(
                                     icon = Icons.Rounded.VideoLibrary,
-                                    label = aggregatedLibrary.name,
-                                    selected = canHighlightNav && destination == AppDestination.Library(aggregatedLibrary.id),
-                                    onClick = { onSelectLibrary(aggregatedLibrary.id) }
+                                    label = aggregatedWebDavLibrary.name,
+                                    selected = canHighlightNav && destination == AppDestination.Library(aggregatedWebDavLibrary.id),
+                                    onClick = { onSelectLibrary(aggregatedWebDavLibrary.id) }
                                 )
                             }
                         }
 
-                        if (starredDirLibraries.isNotEmpty()) {
-                            item(key = "webdav_starred_header") {
+                        if (starredWebDavDirLibraries.isNotEmpty()) {
+                            item(key = "webdav_starred_header", contentType = "nav_section_header") {
                                 NavSectionHeader(title = "已入库目录")
                             }
-                            items(starredDirLibraries, key = { "webdav_dir_${it.id}" }) { library ->
+                            items(
+                                items = starredWebDavDirLibraries,
+                                key = { "webdav_dir_${it.id}" },
+                                contentType = { "nav_item" }
+                            ) { library ->
                                 NavRailItem(
                                     icon = libraryIcon(library),
                                     label = library.name,
@@ -324,13 +339,13 @@ fun NavRailPanel(
                             }
                         }
 
-                        item(key = "webdav_files_header") {
+                        item(key = "webdav_files_header", contentType = "nav_section_header") {
                             NavSectionHeader(
                                 title = "文件",
                                 topPadding = if (state.libraries.isNotEmpty()) 14.dp else 2.dp
                             )
                         }
-                        item(key = "nav_webdav_files") {
+                        item(key = "nav_webdav_files", contentType = "nav_item") {
                             NavRailItem(
                                 icon = Icons.Rounded.FolderOpen,
                                 label = "文件目录",
@@ -342,13 +357,17 @@ fun NavRailPanel(
                         }
 
                         if (pinnedDirsOrdered.isNotEmpty()) {
-                            item(key = "webdav_pinned_header") {
+                            item(key = "webdav_pinned_header", contentType = "nav_section_header") {
                                 NavSectionHeader(
                                     title = "固定捷径",
                                     topPadding = 12.dp
                                 )
                             }
-                            items(pinnedDirsOrdered, key = { "webdav_pin_$it" }) { pinPath ->
+                            items(
+                                items = pinnedDirsOrdered,
+                                key = { "webdav_pin_$it" },
+                                contentType = { "nav_item" }
+                            ) { pinPath ->
                                 NavRailItem(
                                     icon = Icons.Rounded.PushPin,
                                     label = pinnedShortcutLabels[pinPath]
@@ -359,7 +378,7 @@ fun NavRailPanel(
                             }
                         }
                     } else {
-                        item(key = "nav_emby_home") {
+                        item(key = "nav_emby_home", contentType = "nav_item") {
                             NavRailItem(
                                 icon = Icons.Rounded.Home,
                                 label = "首页",
@@ -367,7 +386,7 @@ fun NavRailPanel(
                                 onClick = onSelectHome
                             )
                         }
-                        item(key = "nav_emby_movies") {
+                        item(key = "nav_emby_movies", contentType = "nav_item") {
                             NavRailItem(
                                 icon = Icons.Rounded.Movie,
                                 label = "电影",
@@ -375,7 +394,7 @@ fun NavRailPanel(
                                 onClick = onSelectMovies
                             )
                         }
-                        item(key = "nav_emby_shows") {
+                        item(key = "nav_emby_shows", contentType = "nav_item") {
                             NavRailItem(
                                 icon = Icons.Rounded.LiveTv,
                                 label = "剧集",
@@ -385,10 +404,14 @@ fun NavRailPanel(
                         }
 
                         if (state.libraries.isNotEmpty()) {
-                            item(key = "emby_libs_header") {
+                            item(key = "emby_libs_header", contentType = "nav_section_header") {
                                 NavSectionHeader(title = "媒体库")
                             }
-                            items(state.libraries, key = { "emby_lib_${it.id}" }) { library ->
+                            items(
+                                items = state.libraries,
+                                key = { "emby_lib_${it.id}" },
+                                contentType = { "nav_item" }
+                            ) { library ->
                                 NavRailItem(
                                     icon = libraryIcon(library),
                                     label = library.name,
@@ -413,9 +436,9 @@ fun NavRailPanel(
                     Column(
                         modifier = Modifier
                             .fillMaxWidth()
-                            .clip(RoundedCornerShape(22.dp))
+                            .clip(NavPickerCardShape)
                             .background(SpatialPalette.ElevatedGlass)
-                            .border(0.9.dp, SpatialPalette.GlassRimBrush, RoundedCornerShape(22.dp))
+                            .border(0.9.dp, SpatialPalette.GlassRimBrush, NavPickerCardShape)
                             .padding(6.dp),
                         verticalArrangement = Arrangement.spacedBy(4.dp)
                     ) {
@@ -521,7 +544,7 @@ private fun BrandAndServerHeader(
 
             Column(modifier = Modifier.weight(1f)) {
                 Text(
-                    text = "空间影院",
+                    text = "MiruEX",
                     fontSize = 18.sp,
                     lineHeight = 22.sp,
                     fontWeight = FontWeight.Bold,
@@ -576,7 +599,7 @@ private fun BrandAndServerHeader(
         }
 
         // 悬浮圆润服务器切换胶囊
-        val cardShape = RoundedCornerShape(if (expanded) 22.dp else 999.dp)
+        val cardShape = if (expanded) NavPickerCardShape else SpatialPalette.PillShape
         Column(
             modifier = Modifier
                 .fillMaxWidth()

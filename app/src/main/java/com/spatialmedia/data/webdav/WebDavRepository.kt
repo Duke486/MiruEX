@@ -46,7 +46,7 @@ import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 
 /**
- * Infuse-style WebDAV implementation of [MediaRepository].
+ * Standard WebDAV media library implementation of [MediaRepository].
  *
  * Capabilities:
  * - Root `PROPFIND` authentication and top-level directory-to-library mapping
@@ -87,6 +87,7 @@ class WebDavRepository(
     private val nfoFingerprints = LinkedHashMap<String, String>()
     private val failedNfoPaths = HashMap<String, String>()
     private val playbackProgress = LinkedHashMap<String, WebDavPlaybackProgress>()
+    private val lastReportedPausedByItemId = HashMap<String, Boolean>()
     private val scrapedByItemId = LinkedHashMap<String, ScrapedMetadata>()
     private val scrapedEpisodesByKey = LinkedHashMap<String, ScrapedEpisodeMetadata>()
     private val seasonEpisodesFetchedAtMs = LinkedHashMap<String, Long>()
@@ -180,7 +181,7 @@ class WebDavRepository(
 
     /**
      * 浏览指定 WebDAV 目录的直接子项（目录在前、视频文件在后，过滤隐藏系统文件），
-     * 供 Infuse 风格「文件目录浏览器」展示与点星收藏媒体库。
+     * 供「文件目录浏览器」展示与点星收藏媒体库。
      * 高优先级绕过后台扫库信号量且不阻塞在全盘 JSON 写盘上，实现毫秒级目录浏览响应。
      */
     suspend fun browseDirectory(
@@ -208,7 +209,7 @@ class WebDavRepository(
     }
 
     /**
-     * 更新当前 WebDAV 服务器收藏的媒体库目录列表（Infuse 星标收藏目录）。
+     * 更新当前 WebDAV 服务器收藏的媒体库目录列表（星标收藏目录）。
      */
     suspend fun updateFavoriteDirs(dirs: List<String>) {
         val normalized = dirs
@@ -256,7 +257,7 @@ class WebDavRepository(
 
     /**
      * 0ms 零网络开销读取当前目录子项的本地已缓存封面、刮削片名与观看进度预览，
-     * 供 Infuse 风格「海报网格 / 列表缩略图」在文件目录和固定捷径中直接呈现真实海报。
+     * 供「海报网格 / 列表缩略图」在文件目录和固定捷径中直接呈现真实海报。
      */
     suspend fun getCachedDirectoryPreviews(
         entries: List<WebDavResource>
@@ -372,7 +373,7 @@ class WebDavRepository(
             .map(WebDavPathUtils::normalizePath)
             .distinct()
 
-        // Infuse 模式（strictFavoriteLibraries=true 或已配置收藏目录）：只挂载星标媒体库目录，顶部提供聚合视图
+        // 星标媒体库模式（strictFavoriteLibraries=true 或已配置收藏目录）：只挂载星标媒体库目录，顶部提供聚合视图
         if (strictFavoriteLibraries || favorites.isNotEmpty()) {
             if (favorites.isEmpty()) {
                 return@safeCall emptyList()
@@ -552,7 +553,7 @@ class WebDavRepository(
     }
 
     /**
-     * Infuse 风格扫库新鲜度判断（根治冷启动/切库重复扫网）：
+     * 智能扫库新鲜度判断（根治冷启动/切库重复扫网）：
      * - 检查目标库（对 [AGGREGATED_LIBRARY_ID] 要求所有收藏目录）均已存在本地持久化目录快照；
      * - 当 [maxAgeMs] <= 0L（`MANUAL_ONLY` 模式）时，仅要求本地已有有效扫描快照即可秒开不扫网；
      * - 当 [maxAgeMs] > 0L（`SMART_INCREMENTAL` 模式）时，还要求 `lastFullScanEpochMs > 0`
@@ -702,6 +703,8 @@ class WebDavRepository(
     suspend fun indexLibraryProgressive(
         libraryId: String,
         forceRefresh: Boolean = false,
+        resetSessionScanState: Boolean = false,
+        verifyAllDirectories: Boolean = false,
         onProgress: (WebDavScanProgress) -> Unit = {},
         onItemsBatch: (List<MediaItem>) -> Unit = {}
     ): Result<List<MediaItem>> = safeCall {
@@ -709,7 +712,9 @@ class WebDavRepository(
             libraryId = libraryId,
             forceRefresh = forceRefresh,
             onProgress = onProgress,
-            onItemsBatch = onItemsBatch
+            onItemsBatch = onItemsBatch,
+            resetSessionScanState = resetSessionScanState,
+            verifyAllDirectories = verifyAllDirectories
         )
     }
 
@@ -718,7 +723,8 @@ class WebDavRepository(
         forceRefresh: Boolean,
         onProgress: (WebDavScanProgress) -> Unit,
         onItemsBatch: (List<MediaItem>) -> Unit,
-        resetSessionScanState: Boolean = false
+        resetSessionScanState: Boolean = false,
+        verifyAllDirectories: Boolean = false
     ): List<MediaItem> = scanMutex.withLock {
         val currentServer = webDavClient.server
         ensureSnapshotLoaded(currentServer)
@@ -760,7 +766,8 @@ class WebDavRepository(
             return@withLock emptyList()
         }
 
-        if (forceRefresh || resetSessionScanState) {
+        val mustVerifyDirectories = forceRefresh || verifyAllDirectories
+        if (forceRefresh || resetSessionScanState || verifyAllDirectories) {
             stateMutex.withLock {
                 for (dir in targetDirs) {
                     indexedLibraries.remove(dir)
@@ -768,16 +775,28 @@ class WebDavRepository(
                     if (dir == ROOT_VIDEOS_LIBRARY_ID) {
                         scannedInSession.clear()
                         failedNfoPaths.clear()
+                        if (forceRefresh) {
+                            nfoFingerprints.clear()
+                            nfoByPath.clear()
+                        }
                     } else {
-                        scannedInSession.removeAll { it.startsWith("$dir/") }
-                        failedNfoPaths.keys.removeAll { it.startsWith("$dir/") }
+                        scannedInSession.removeAll { it == dir || it.startsWith("$dir/") }
+                        failedNfoPaths.keys.removeAll { it == dir || it.startsWith("$dir/") }
+                        if (forceRefresh) {
+                            nfoFingerprints.keys.removeAll { it == dir || it.startsWith("$dir/") }
+                            nfoByPath.keys.removeAll { it == dir || it.startsWith("$dir/") }
+                        }
                     }
                 }
             }
         }
 
         val dirsToScan = stateMutex.withLock {
-            if (forceRefresh) targetDirs else targetDirs.filterNot { it in indexedLibraries }
+            if (forceRefresh || resetSessionScanState || verifyAllDirectories) {
+                targetDirs
+            } else {
+                targetDirs.filterNot { it in indexedLibraries }
+            }
         }
 
         if (dirsToScan.isEmpty()) {
@@ -822,14 +841,71 @@ class WebDavRepository(
         val freshEpisodesBySeasonByLib = LinkedHashMap<String, LinkedHashMap<Pair<String, String>, List<Episode>>>()
         val freshEpisodeEntriesByLib = LinkedHashMap<String, LinkedHashMap<String, IndexedEpisodeEntry>>()
         val visitedDirsByLib = ConcurrentHashMap<String, MutableSet<String>>()
-        val hadScanErrorByLib = ConcurrentHashMap.newKeySet<String>()
-        val hitDepthLimitByLib = ConcurrentHashMap.newKeySet<String>()
+        val erroredDirsByLib = ConcurrentHashMap<String, MutableSet<String>>()
+        val depthLimitedDirsByLib = ConcurrentHashMap<String, MutableSet<String>>()
         for (dir in dirsToScan) {
             freshItemsByLib[dir] = LinkedHashMap()
             freshSeasonsByLib[dir] = LinkedHashMap()
             freshEpisodesBySeasonByLib[dir] = LinkedHashMap()
             freshEpisodeEntriesByLib[dir] = LinkedHashMap()
             visitedDirsByLib[dir] = ConcurrentHashMap.newKeySet()
+            erroredDirsByLib[dir] = ConcurrentHashMap.newKeySet()
+            depthLimitedDirsByLib[dir] = ConcurrentHashMap.newKeySet()
+        }
+
+        // 在任何目录开始写入前先拍一份扫描前的剧集/分季/单集基线快照，
+        // 避免扫描进行中的流式写入覆盖旧值，导致扫描结束时的删季/删集 diff 失效。
+        val (previousIdsByLibSnapshot, previousSeasonsSnapshot, previousEpisodesBySeasonSnapshot) = stateMutex.withLock {
+            val prevIdsByLib = LinkedHashMap<String, Set<String>>(dirsToScan.size)
+            val prevSeasons = LinkedHashMap<String, List<Season>>()
+            val prevEpsBySeason = LinkedHashMap<Pair<String, String>, List<Episode>>()
+            for (dir in dirsToScan) {
+                val entries = libraryItems[dir].orEmpty()
+                prevIdsByLib[dir] = entries.map { it.item.id }.toSet()
+                for (entry in entries) {
+                    val itemId = entry.item.id
+                    val oldSeasons = seasonsBySeriesId[itemId] ?: continue
+                    prevSeasons[itemId] = oldSeasons.toList()
+                    for (season in oldSeasons) {
+                        prevEpsBySeason[itemId to season.id] =
+                            episodesBySeriesAndSeason[itemId to season.id].orEmpty().toList()
+                    }
+                }
+            }
+            Triple(prevIdsByLib, prevSeasons, prevEpsBySeason)
+        }
+
+        fun replaceSeriesEpisodesInMemoryLocked(
+            seriesId: String,
+            newSeasons: List<Season>,
+            newEpisodesBySeason: Map<Pair<String, String>, List<Episode>>,
+            newEpisodeEntries: Map<String, IndexedEpisodeEntry>
+        ) {
+            // 先彻底移除该剧集在内存中的全部旧分季与旧单集，再写入本次实扫结果，杜绝任何已删除单集/分季残留
+            val existingSeasons = seasonsBySeriesId.remove(seriesId).orEmpty()
+            for (oldSeason in existingSeasons) {
+                val oldEps = episodesBySeriesAndSeason.remove(seriesId to oldSeason.id).orEmpty()
+                oldEps.forEach { episodesById.remove(it.id) }
+            }
+            // 防御性清理可能残留的孤立 season 键与 episode 条目
+            val danglingSeasonKeys = episodesBySeriesAndSeason.keys.filter { it.first == seriesId }
+            for (key in danglingSeasonKeys) {
+                episodesBySeriesAndSeason.remove(key).orEmpty().forEach { episodesById.remove(it.id) }
+            }
+            episodesById.entries.removeAll { it.value.episode.seriesId == seriesId }
+
+            seasonsBySeriesId[seriesId] = newSeasons
+            for (season in newSeasons) {
+                val key = seriesId to season.id
+                newEpisodesBySeason[key]?.let { eps ->
+                    episodesBySeriesAndSeason[key] = eps
+                }
+            }
+            for ((epId, epEntry) in newEpisodeEntries) {
+                if (epEntry.episode.seriesId == seriesId) {
+                    episodesById[epId] = epEntry
+                }
+            }
         }
 
         suspend fun recordDirectoryScan(
@@ -868,9 +944,14 @@ class WebDavRepository(
                             itemsById[entry.item.id] = entry
                         }
                         libraryItems[targetLib] = mergedLibMap.values.toList()
-                        seasonsBySeriesId.putAll(newSeasons)
-                        episodesBySeriesAndSeason.putAll(newEpisodesBySeason)
-                        episodesById.putAll(newEpisodeEntries)
+                        for ((seriesId, seriesSeasons) in newSeasons) {
+                            replaceSeriesEpisodesInMemoryLocked(
+                                seriesId = seriesId,
+                                newSeasons = seriesSeasons,
+                                newEpisodesBySeason = newEpisodesBySeason,
+                                newEpisodeEntries = newEpisodeEntries
+                            )
+                        }
                     }
 
                     if (dirsSinceCheckpoint >= CHECKPOINT_DIR_INTERVAL ||
@@ -929,7 +1010,7 @@ class WebDavRepository(
             val rootSnapshot = scanDirectory(
                 path = ROOT_VIDEOS_LIBRARY_ID,
                 hint = null,
-                forceRefresh = forceRefresh
+                forceRefresh = mustVerifyDirectories
             )
             visitedDirsByLib[ROOT_VIDEOS_LIBRARY_ID]?.add(ROOT_VIDEOS_LIBRARY_ID)
             val visibleEntries = rootSnapshot.entries.filterNot(WebDavLocalAssetMatcher::isHiddenOrSystemEntry)
@@ -987,13 +1068,13 @@ class WebDavRepository(
                                     scanDirectory(
                                         path = task.path,
                                         hint = task.hint,
-                                        forceRefresh = forceRefresh
+                                        forceRefresh = mustVerifyDirectories
                                     )
                                 } catch (ce: CancellationException) {
                                     throw ce
                                 } catch (t: Throwable) {
                                     if (task.depth == 0) throw t
-                                    hadScanErrorByLib.add(task.libraryId)
+                                    erroredDirsByLib[task.libraryId]?.add(task.path)
                                     logger.log(
                                         TAG,
                                         "跳过无法读取的 WebDAV 子目录 path=${RedactingDiagnosticLogger.hashItemToken(task.path)} (${t::class.java.simpleName})"
@@ -1026,7 +1107,7 @@ class WebDavRepository(
                                         seriesDirPath = task.path,
                                         seriesDirEntries = dirEntries,
                                         libraryId = task.libraryId,
-                                        forceRefresh = forceRefresh,
+                                        forceRefresh = mustVerifyDirectories,
                                         collectedItems = tvItems,
                                         collectedSeasons = tvSeasons,
                                         collectedEpisodesBySeason = tvEpisodesBySeason,
@@ -1047,8 +1128,8 @@ class WebDavRepository(
                                                 newEpisodeEntries = emptyMap()
                                             )
                                         },
-                                        onSeasonDirError = {
-                                            hadScanErrorByLib.add(task.libraryId)
+                                        onSeasonDirError = { failedSeasonPath ->
+                                            erroredDirsByLib[task.libraryId]?.add(failedSeasonPath)
                                         }
                                     )
 
@@ -1104,7 +1185,7 @@ class WebDavRepository(
                                         totalScheduledDirs.addAndGet(newlyScheduled)
                                     }
                                 } else if (task.depth >= maxScanDepth && directDirs.isNotEmpty()) {
-                                    hitDepthLimitByLib.add(task.libraryId)
+                                    depthLimitedDirsByLib[task.libraryId]?.add(task.path)
                                 }
 
                                 recordDirectoryScan(
@@ -1123,13 +1204,42 @@ class WebDavRepository(
             }
         }
 
-        // 3. 扫描完整结束：清理服务端已删除的旧条目与孤儿缓存，标记 indexedLibraries 并在锁外排序与落盘最终快照
+        // 3. 扫描完整结束：以扫描前基线快照为准，原子清理服务端已删除的旧条目、已删除分季/单集、重叠收藏目录幽灵项与孤儿缓存
         val (allFinalEntries, finalSnapshot) = stateMutex.withLock {
             for (dir in dirsToScan) {
                 val freshMap = freshItemsByLib[dir].orEmpty()
                 val freshList = freshMap.values.toList()
                 val freshIds = freshMap.keys
-                val previousIds = libraryItems[dir].orEmpty().map { it.item.id }.toSet()
+                val freshSeasonsMap = freshSeasonsByLib[dir].orEmpty()
+                val freshEpisodesBySeasonMap = freshEpisodesBySeasonByLib[dir].orEmpty()
+                val freshEpisodeEntriesMap = freshEpisodeEntriesByLib[dir].orEmpty()
+                val previousIds = previousIdsByLibSnapshot[dir].orEmpty() +
+                    libraryItems[dir].orEmpty().map { it.item.id }
+                val protectedSubtrees = HashSet<String>().apply {
+                    addAll(erroredDirsByLib[dir].orEmpty())
+                    addAll(depthLimitedDirsByLib[dir].orEmpty())
+                }
+                fun isPathProtected(path: String?): Boolean {
+                    if (path.isNullOrBlank() || protectedSubtrees.isEmpty()) return false
+                    val normalized = WebDavPathUtils.normalizePath(path)
+                    return protectedSubtrees.any { isPathEqualOrUnder(normalized, it) }
+                }
+
+                // 3a. 若用户存在父子重叠收藏目录（如同时收藏 "/" 与 "/剧集"），同步从其他重叠目录的缓存列表中清除已被本次扫描确认删除的条目
+                for ((otherDir, otherEntries) in libraryItems.entries.toList()) {
+                    if (otherDir == dir) continue
+                    val filteredOther = otherEntries.filter { otherEntry ->
+                        val otherPath = otherEntry.item.filePath?.let(WebDavPathUtils::normalizePath)
+                        val coveredByThisScan = otherPath != null &&
+                            isPathEqualOrUnder(otherPath, dir) &&
+                            !isPathProtected(otherPath)
+                        !coveredByThisScan || otherEntry.item.id in freshIds
+                    }
+                    if (filteredOther.size != otherEntries.size) {
+                        libraryItems[otherDir] = filteredOther
+                    }
+                }
+
                 val idsInOtherLibs = libraryItems.entries
                     .asSequence()
                     .filter { it.key != dir }
@@ -1137,33 +1247,79 @@ class WebDavRepository(
                     .map { it.item.id }
                     .toSet()
 
+                // 3b. 清理整部已从服务端删除的电影/剧集条目及其全部分季/单集/刮削缓存
                 for (staleId in previousIds) {
                     if (staleId !in freshIds && staleId !in idsInOtherLibs) {
                         itemsById.remove(staleId)
-                        val oldSeasons = seasonsBySeriesId.remove(staleId).orEmpty()
+                        val oldSeasons = (previousSeasonsSnapshot[staleId].orEmpty() + seasonsBySeriesId.remove(staleId).orEmpty())
+                            .distinctBy { it.id }
                         for (season in oldSeasons) {
                             val oldEps = episodesBySeriesAndSeason.remove(staleId to season.id).orEmpty()
                             oldEps.forEach { episodesById.remove(it.id) }
+                            previousEpisodesBySeasonSnapshot[staleId to season.id].orEmpty()
+                                .forEach { episodesById.remove(it.id) }
                         }
+                        val danglingKeys = episodesBySeriesAndSeason.keys.filter { it.first == staleId }
+                        for (key in danglingKeys) {
+                            episodesBySeriesAndSeason.remove(key).orEmpty().forEach { episodesById.remove(it.id) }
+                        }
+                        episodesById.entries.removeAll { it.value.episode.seriesId == staleId }
                         removeOrphanedMetadataForItemIdLocked(staleId)
                     }
+                }
+
+                // 3c. 对仍然存在的剧集，严格基于扫描前基线快照精准清理远端已删除的分季与单集，并失效变更分季的剧照缓存时间戳
+                for ((seriesId, newSeasons) in freshSeasonsMap) {
+                    val oldSeasons = previousSeasonsSnapshot[seriesId].orEmpty()
+                    val newSeasonIds = newSeasons.map { it.id }.toHashSet()
+                    val newSeasonNumById = newSeasons.associate { it.id to it.seasonNumber }
+
+                    for (oldSeason in oldSeasons) {
+                        val oldEps = previousEpisodesBySeasonSnapshot[seriesId to oldSeason.id].orEmpty()
+                        if (oldSeason.id !in newSeasonIds) {
+                            episodesBySeriesAndSeason.remove(seriesId to oldSeason.id)
+                            oldEps.forEach { episodesById.remove(it.id) }
+                            seasonEpisodesFetchedAtMs.remove(seasonFetchKey(seriesId, oldSeason.seasonNumber))
+                            val epMetaPrefix = "$seriesId|S${oldSeason.seasonNumber}|"
+                            scrapedEpisodesByKey.keys.removeAll { it.startsWith(epMetaPrefix) }
+                        } else {
+                            val newEps = freshEpisodesBySeasonMap[seriesId to oldSeason.id].orEmpty()
+                            val oldEpIds = oldEps.map { it.id }.toHashSet()
+                            val newEpIds = newEps.map { it.id }.toHashSet()
+                            for (oldEpId in oldEpIds) {
+                                if (oldEpId !in newEpIds) {
+                                    episodesById.remove(oldEpId)
+                                }
+                            }
+                            if (oldEpIds != newEpIds) {
+                                val targetSeasonNum = newSeasonNumById[oldSeason.id] ?: oldSeason.seasonNumber
+                                seasonEpisodesFetchedAtMs.remove(seasonFetchKey(seriesId, targetSeasonNum))
+                            }
+                        }
+                    }
+
+                    // 原子替换该剧集全部内存分季与单集，确保零残留
+                    replaceSeriesEpisodesInMemoryLocked(
+                        seriesId = seriesId,
+                        newSeasons = newSeasons,
+                        newEpisodesBySeason = freshEpisodesBySeasonMap,
+                        newEpisodeEntries = freshEpisodeEntriesMap
+                    )
                 }
 
                 libraryItems[dir] = freshList
                 for (entry in freshList) {
                     itemsById[entry.item.id] = entry
                 }
-                seasonsBySeriesId.putAll(freshSeasonsByLib[dir].orEmpty())
-                episodesBySeriesAndSeason.putAll(freshEpisodesBySeasonByLib[dir].orEmpty())
-                episodesById.putAll(freshEpisodeEntriesByLib[dir].orEmpty())
                 indexedLibraries += dir
 
                 if (handleRootDirectOnly && dir == ROOT_VIDEOS_LIBRARY_ID) {
                     pruneDirectRootNfoOrphansLocked()
-                } else if (dir !in hadScanErrorByLib && dir !in hitDepthLimitByLib) {
+                } else {
                     pruneOrphanedCacheForCompletedRootLocked(
                         rootDir = dir,
-                        visitedDirs = visitedDirsByLib[dir].orEmpty()
+                        visitedDirs = visitedDirsByLib[dir].orEmpty(),
+                        protectedSubtrees = protectedSubtrees
                     )
                 }
             }
@@ -1528,6 +1684,7 @@ class WebDavRepository(
             val existing = playbackProgress[spec.itemId]
             val durationMs = existing?.durationMs?.takeIf { it > 0L }
                 ?: resolveKnownDurationMsLocked(spec.itemId)
+            lastReportedPausedByItemId[spec.itemId] = false
             playbackProgress[spec.itemId] = WebDavPlaybackProgress(
                 itemId = spec.itemId,
                 positionMs = safePos,
@@ -1553,6 +1710,21 @@ class WebDavRepository(
             val durationMs = existing?.durationMs?.takeIf { it > 0L }
                 ?: resolveKnownDurationMsLocked(spec.itemId)
             val isCompleted = durationMs > 0L && safePos >= (durationMs * PLAYED_COMPLETION_RATIO).toLong()
+            val previousPaused = lastReportedPausedByItemId[spec.itemId]
+            val positionDeltaMs = if (existing != null) {
+                kotlin.math.abs(safePos - existing.positionMs)
+            } else {
+                Long.MAX_VALUE
+            }
+            val shouldPersist = existing == null ||
+                existing.played != isCompleted ||
+                existing.durationMs != durationMs ||
+                positionDeltaMs >= PROGRESS_PERSIST_MIN_DELTA_MS ||
+                (isPaused && previousPaused != true && safePos != existing.positionMs)
+            lastReportedPausedByItemId[spec.itemId] = isPaused
+            if (!shouldPersist) {
+                return@withLock null
+            }
             playbackProgress[spec.itemId] = WebDavPlaybackProgress(
                 itemId = spec.itemId,
                 positionMs = safePos,
@@ -1562,7 +1734,9 @@ class WebDavRepository(
             )
             LinkedHashMap(playbackProgress)
         }
-        saveProgressSnapshot(currentServer.id, progressToSave)
+        if (progressToSave != null) {
+            saveProgressSnapshot(currentServer.id, progressToSave)
+        }
     }
 
     override suspend fun reportPlaybackStopped(spec: PlaybackSpec, positionMs: Long): Result<Unit> = safeCall {
@@ -1574,6 +1748,7 @@ class WebDavRepository(
             val durationMs = existing?.durationMs?.takeIf { it > 0L }
                 ?: resolveKnownDurationMsLocked(spec.itemId)
             val isCompleted = durationMs > 0L && safePos >= (durationMs * PLAYED_COMPLETION_RATIO).toLong()
+            lastReportedPausedByItemId.remove(spec.itemId)
             playbackProgress[spec.itemId] = WebDavPlaybackProgress(
                 itemId = spec.itemId,
                 positionMs = if (isCompleted) 0L else safePos,
@@ -1597,7 +1772,8 @@ class WebDavRepository(
             forceRefresh = false,
             onProgress = {},
             onItemsBatch = {},
-            resetSessionScanState = true
+            resetSessionScanState = true,
+            verifyAllDirectories = true
         )
         Unit
     }
@@ -1671,6 +1847,7 @@ class WebDavRepository(
             ).getOrThrow()
         }
 
+        val engineAiConfigured = engine.isAiConfigured()
         val targets = stateMutex.withLock {
             val seenIds = HashSet<String>()
             val collected = mutableListOf<ScrapeTarget>()
@@ -1679,15 +1856,26 @@ class WebDavRepository(
                 for (entry in entries) {
                     val item = entry.item
                     if (!seenIds.add(item.id)) continue
+                    val relativePath = buildScrapeRelativePathLocked(item)
+                    val localHint = buildLocalMetadataHint(entry)
+                    val signature = computeScrapeSignature(relativePath, localHint)
                     val existing = scrapedByItemId[item.id]
-                    // 永久元数据保护：已成功获取的基础元数据（封面/标题/简介等）在增量刮削中绝不重复请求或被覆盖
-                    if (!forceRescrape && existing != null && existing.source != MetadataSource.FILENAME) {
+                    val action = decideIncrementalScrapeAction(
+                        existing = existing,
+                        localHint = localHint,
+                        currentSignature = signature,
+                        forceRescrape = forceRescrape,
+                        aiConfigured = engineAiConfigured
+                    )
+                    if (action == IncrementalScrapeAction.SKIP) {
                         continue
                     }
                     collected += ScrapeTarget(
                         itemId = item.id,
-                        relativePath = buildScrapeRelativePathLocked(item),
-                        localMetadata = buildLocalMetadataHint(entry)
+                        relativePath = relativePath,
+                        localMetadata = localHint,
+                        scrapeSignature = signature,
+                        skipTmdbL2 = action == IncrementalScrapeAction.AI_ONLY
                     )
                 }
             }
@@ -1705,9 +1893,11 @@ class WebDavRepository(
                     var checkpointSnapshot: WebDavCatalogSnapshot? = null
                     val enrichedItem: MediaItem? = stateMutex.withLock {
                         val existing = scrapedByItemId[itemResult.itemId]
-                        val shouldPersist = forceRescrape ||
-                            existing == null ||
-                            existing.source == MetadataSource.FILENAME
+                        val shouldPersist = shouldPersistScrapedResult(
+                            existing = existing,
+                            incoming = itemResult.metadata,
+                            forceRescrape = forceRescrape
+                        )
                         if (shouldPersist) {
                             if (itemResult.metadata.mediaType == MediaType.SERIES &&
                                 (forceRescrape || (existing?.tmdbId != null && existing.tmdbId != itemResult.metadata.tmdbId))
@@ -1760,7 +1950,7 @@ class WebDavRepository(
             val snapshotToSave = stateMutex.withLock {
                 for ((itemId, itemResult) in batchResult.results) {
                     val existing = scrapedByItemId[itemId]
-                    if (forceRescrape || existing == null || existing.source == MetadataSource.FILENAME) {
+                    if (shouldPersistScrapedResult(existing, itemResult.metadata, forceRescrape)) {
                         scrapedByItemId[itemId] = itemResult.metadata
                     }
                 }
@@ -1914,11 +2104,27 @@ class WebDavRepository(
             val existingTvId = scrapedByItemId[seriesId]?.tmdbId ?: itemsById[seriesId]?.item?.tmdbId
             val seriesTarget = if (existingTvId == null || existingTvId <= 0) {
                 itemsById[seriesId]?.let { entry ->
-                    ScrapeTarget(
-                        itemId = seriesId,
-                        relativePath = buildScrapeRelativePathLocked(entry.item),
-                        localMetadata = buildLocalMetadataHint(entry)
+                    val relativePath = buildScrapeRelativePathLocked(entry.item)
+                    val localHint = buildLocalMetadataHint(entry)
+                    val signature = computeScrapeSignature(relativePath, localHint)
+                    val action = decideIncrementalScrapeAction(
+                        existing = scrapedByItemId[seriesId],
+                        localHint = localHint,
+                        currentSignature = signature,
+                        forceRescrape = forceRefresh,
+                        aiConfigured = engine.isAiConfigured()
                     )
+                    if (action == IncrementalScrapeAction.SKIP) {
+                        null
+                    } else {
+                        ScrapeTarget(
+                            itemId = seriesId,
+                            relativePath = relativePath,
+                            localMetadata = localHint,
+                            scrapeSignature = signature,
+                            skipTmdbL2 = action == IncrementalScrapeAction.AI_ONLY
+                        )
+                    }
                 }
             } else {
                 null
@@ -1947,7 +2153,7 @@ class WebDavRepository(
                 val basicSnapshot = stateMutex.withLock {
                     var snap: WebDavCatalogSnapshot? = null
                     val existing = scrapedByItemId[seriesId]
-                    if (existing == null || existing.source == MetadataSource.FILENAME) {
+                    if (shouldPersistScrapedResult(existing, singleResult.metadata, forceRefresh)) {
                         scrapedByItemId[seriesId] = singleResult.metadata
                         snap = buildSnapshotLocked(currentServer)
                         if (singleResult.metadata.source != MetadataSource.FILENAME || singleResult.metadata.tmdbId != null) {
@@ -2163,7 +2369,7 @@ class WebDavRepository(
         collectedEpisodeEntries: MutableMap<String, IndexedEpisodeEntry>,
         onSeasonDirsDiscovered: ((Int) -> Unit)? = null,
         onSeasonDirScanned: (suspend (String) -> Unit)? = null,
-        onSeasonDirError: (() -> Unit)? = null
+        onSeasonDirError: ((String) -> Unit)? = null
     ) {
         val seriesId = WebDavPathUtils.stableId("series", seriesDirPath)
         val seriesDirName = WebDavResource(path = seriesDirPath, isDirectory = true).name
@@ -2202,7 +2408,7 @@ class WebDavRepository(
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
-                onSeasonDirError?.invoke()
+                onSeasonDirError?.invoke(seasonDir.path)
                 logger.log(
                     TAG,
                     "跳过无法读取的季目录 path=${RedactingDiagnosticLogger.hashItemToken(seasonDir.path)} (${t::class.java.simpleName})"
@@ -2509,6 +2715,11 @@ class WebDavRepository(
         cached: WebDavDirectorySnapshot?
     ): Boolean {
         if (hint == null || cached == null) return false
+        // POSIX / NAS / AList / CloudDrive2 规则：修改深层子目录中的文件不会更新祖先目录的 mtime / ETag，
+        // 因此只要缓存显示该目录下仍有子目录，绝不能凭父目录传来的 hint 跳过整棵子树！
+        if (cached.entries.any { it.isDirectory && !WebDavLocalAssetMatcher.isHiddenOrSystemEntry(it) }) {
+            return false
+        }
         val hintEtag = hint.etag?.takeIf { it.isNotBlank() }
         val cachedEtag = cached.directoryEtag?.takeIf { it.isNotBlank() }
         if (hintEtag != null && cachedEtag != null) {
@@ -3477,6 +3688,7 @@ class WebDavRepository(
         nfoFingerprints.clear()
         failedNfoPaths.clear()
         playbackProgress.clear()
+        lastReportedPausedByItemId.clear()
         scrapedByItemId.clear()
         scrapedEpisodesByKey.clear()
         seasonEpisodesFetchedAtMs.clear()
@@ -3570,13 +3782,22 @@ class WebDavRepository(
     }
 
     /**
-     * 仅在根目录递归扫描完整无错误完成时，保守回收该根目录下已从服务端删除的子目录快照、NFO 缓存与刮削孤儿。
+     * 回收该根目录下已从服务端删除的子目录快照、NFO 缓存与刮削孤儿；
+     * 仅保护本次读取报错或触及深度上限的子树（[protectedSubtrees]），绝不因某个无关子目录异常而放弃回收全库其余已删除项。
      */
     private fun pruneOrphanedCacheForCompletedRootLocked(
         rootDir: String,
-        visitedDirs: Set<String>
+        visitedDirs: Set<String>,
+        protectedSubtrees: Set<String> = emptySet()
     ) {
         if (visitedDirs.isEmpty()) return
+
+        fun isUnderProtectedSubtree(path: String): Boolean {
+            if (protectedSubtrees.isEmpty()) return false
+            return protectedSubtrees.any { protectedRoot ->
+                isPathEqualOrUnder(path, protectedRoot)
+            }
+        }
 
         val liveNfoPaths = HashSet<String>()
         for (dirPath in visitedDirs) {
@@ -3590,7 +3811,9 @@ class WebDavRepository(
 
         val orphanItemIds = HashSet<String>()
         val orphanedDirs = directorySnapshots.keys.filter { cachedDir ->
-            isStrictlyUnder(cachedDir, rootDir) && cachedDir !in visitedDirs
+            isStrictlyUnder(cachedDir, rootDir) &&
+                cachedDir !in visitedDirs &&
+                !isUnderProtectedSubtree(cachedDir)
         }
         for (orphanDir in orphanedDirs) {
             val snap = directorySnapshots.remove(orphanDir)
@@ -3607,7 +3830,9 @@ class WebDavRepository(
 
         val orphanedNfos = (nfoByPath.keys + nfoFingerprints.keys + failedNfoPaths.keys)
             .filterTo(HashSet()) { nfoPath ->
-                isStrictlyUnder(nfoPath, rootDir) && nfoPath !in liveNfoPaths
+                isStrictlyUnder(nfoPath, rootDir) &&
+                    nfoPath !in liveNfoPaths &&
+                    !isUnderProtectedSubtree(nfoPath)
             }
         for (nfoPath in orphanedNfos) {
             nfoByPath.remove(nfoPath)
@@ -3688,8 +3913,92 @@ class WebDavRepository(
         Result.failure(t)
     }
 
+    internal enum class IncrementalScrapeAction {
+        SKIP,
+        AI_ONLY,
+        FULL
+    }
+
     companion object {
         private const val TAG = "WebDavRepository"
+
+        internal fun computeScrapeSignature(
+            relativePath: String,
+            localHint: LocalMetadataHint?
+        ): String {
+            val canonical = buildString {
+                append(WebDavPathUtils.normalizePath(relativePath))
+                append('|')
+                if (localHint != null) {
+                    append(localHint.hasLocalNfo)
+                    append('|')
+                    append(localHint.hasLocalArtwork)
+                    append('|')
+                    append(localHint.needsTmdbSupplement)
+                    append('|')
+                    append(localHint.tmdbId ?: 0)
+                    append('|')
+                    append(localHint.title.orEmpty().trim())
+                    append('|')
+                    append(localHint.year ?: 0)
+                } else {
+                    append("none")
+                }
+            }
+            return WebDavPathUtils.stableId("sig", canonical)
+        }
+
+        internal fun decideIncrementalScrapeAction(
+            existing: ScrapedMetadata?,
+            localHint: LocalMetadataHint?,
+            currentSignature: String,
+            forceRescrape: Boolean,
+            aiConfigured: Boolean
+        ): IncrementalScrapeAction {
+            if (forceRescrape) return IncrementalScrapeAction.FULL
+            if (existing == null) return IncrementalScrapeAction.FULL
+            if (existing.isManualOverride) return IncrementalScrapeAction.SKIP
+
+            return when (existing.source) {
+                MetadataSource.TMDB, MetadataSource.AI_TMDB -> IncrementalScrapeAction.SKIP
+                MetadataSource.LOCAL_NFO -> {
+                    // 若本地 NFO 与封面仍齐全则零网络跳过；若远端删掉了本地 NFO 或封面，则自动触发补刮
+                    if (localHint != null && localHint.hasLocalNfo && !localHint.needsTmdbSupplement) {
+                        IncrementalScrapeAction.SKIP
+                    } else if (localHint != null && localHint.hasLocalNfo && existing.tmdbAttempted && existing.scrapeSignature == currentSignature) {
+                        IncrementalScrapeAction.SKIP
+                    } else {
+                        IncrementalScrapeAction.FULL
+                    }
+                }
+                MetadataSource.FILENAME -> {
+                    val signatureUnchanged = existing.scrapeSignature.isNotEmpty() &&
+                        existing.scrapeSignature == currentSignature
+                    when {
+                        // 核心防烧钱护栏：该片在当前路径/本地特征下已经正式经过 AI 评估，绝不再重复请求 AI 或 TMDB
+                        signatureUnchanged && existing.aiAttempted -> IncrementalScrapeAction.SKIP
+                        // 已经查过 TMDB 未命中，且当前未配置 AI：绝不再重复请求 TMDB
+                        signatureUnchanged && existing.tmdbAttempted && !aiConfigured -> IncrementalScrapeAction.SKIP
+                        // 此前仅查过 TMDB 未命中、如今新配置了 AI：跳过 L2 TMDB 直接做一次 L3 AI 补判
+                        signatureUnchanged && existing.tmdbAttempted && !existing.aiAttempted && aiConfigured ->
+                            IncrementalScrapeAction.AI_ONLY
+                        else -> IncrementalScrapeAction.FULL
+                    }
+                }
+            }
+        }
+
+        internal fun shouldPersistScrapedResult(
+            existing: ScrapedMetadata?,
+            incoming: ScrapedMetadata,
+            forceRescrape: Boolean
+        ): Boolean {
+            if (forceRescrape || existing == null) return true
+            if (existing.isManualOverride) return false
+            if (existing.source == MetadataSource.FILENAME) return true
+            if (existing.source == MetadataSource.LOCAL_NFO) return true
+            return existing.scrapeSignature != incoming.scrapeSignature
+        }
         const val AGGREGATED_LIBRARY_ID = "__all_favorites__"
         const val AGGREGATED_LIBRARY_NAME = "全部影片"
         const val ROOT_VIDEOS_LIBRARY_ID = "/"
@@ -3709,5 +4018,6 @@ class WebDavRepository(
         private const val TICKS_PER_MS = 10_000L
         private const val TICKS_PER_MINUTE = 60L * 1000L * TICKS_PER_MS
         private const val PLAYED_COMPLETION_RATIO = 0.92
+        internal const val PROGRESS_PERSIST_MIN_DELTA_MS = 5_000L
     }
 }

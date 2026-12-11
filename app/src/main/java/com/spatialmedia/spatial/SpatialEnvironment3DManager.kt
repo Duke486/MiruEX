@@ -545,7 +545,13 @@ object AmbientGlowTextureSynthesizer {
         }
     }
 
-    private val defaultLut64 = PrecomputedLut(TEXTURE_SIZE)
+    private val defaultLut64: PrecomputedLut by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        PrecomputedLut(TEXTURE_SIZE)
+    }
+
+    internal fun warmup() {
+        defaultLut64
+    }
 
     private class GridScratch {
         val gR = FloatArray(9)
@@ -750,7 +756,7 @@ object AmbientGlowTextureSynthesizer {
 
 /**
  * 暗化透视硬件色彩查找表（LUT）曲线策略（纯 Kotlin 可单测）：
- * 经 `javap -c com.meta.spatial.core.Lut` 字节码实证：`Lut.setMapping` 内部索引步长为 `16`，
+ * 按 SDK 公开 API 行为验证：`Lut.setMapping` 内部索引步长为 `16`，
  * 因此必须固定实例化 `Lut(16)`（`rIn, gIn, bIn ∈ 0..15`，输出 `0..255`）。
  */
 internal object DimmedPassthroughLutPolicy {
@@ -760,25 +766,54 @@ internal object DimmedPassthroughLutPolicy {
     private const val GREEN_SCALE = 0.27f
     private const val BLUE_SCALE = 0.30f
 
+    private class ChannelTables(
+        val red: IntArray,
+        val green: IntArray,
+        val blue: IntArray
+    )
+
+    private val precomputedChannels: ChannelTables by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        val red = IntArray(LUT_DIMENSION)
+        val green = IntArray(LUT_DIMENSION)
+        val blue = IntArray(LUT_DIMENSION)
+        val denom = (LUT_DIMENSION - 1).toFloat()
+        for (i in 0 until LUT_DIMENSION) {
+            val gammaVal = (i / denom).pow(DIM_GAMMA)
+            red[i] = (gammaVal * RED_SCALE * 255f).roundToInt().coerceIn(0, 255)
+            green[i] = (gammaVal * GREEN_SCALE * 255f).roundToInt().coerceIn(0, 255)
+            blue[i] = (gammaVal * BLUE_SCALE * 255f).roundToInt().coerceIn(0, 255)
+        }
+        ChannelTables(red = red, green = green, blue = blue)
+    }
+
+    private val cachedDefaultLut: Lut by lazy(LazyThreadSafetyMode.SYNCHRONIZED) {
+        buildLut()
+    }
+
     fun mapChannel(inputIndex: Int, scale: Float): Int {
         val normalized = (inputIndex.coerceIn(0, LUT_DIMENSION - 1)) / (LUT_DIMENSION - 1).toFloat()
         return (normalized.pow(DIM_GAMMA) * scale * 255f).roundToInt().coerceIn(0, 255)
     }
 
     fun buildLut(): Lut {
+        val tables = precomputedChannels
+        val redTable = tables.red
+        val greenTable = tables.green
+        val blueTable = tables.blue
         val lut = Lut(LUT_DIMENSION)
         for (b in 0 until LUT_DIMENSION) {
-            val bOut = mapChannel(b, BLUE_SCALE)
+            val bOut = blueTable[b]
             for (g in 0 until LUT_DIMENSION) {
-                val gOut = mapChannel(g, GREEN_SCALE)
+                val gOut = greenTable[g]
                 for (r in 0 until LUT_DIMENSION) {
-                    val rOut = mapChannel(r, RED_SCALE)
-                    lut.setMapping(r, g, b, rOut, gOut, bOut)
+                    lut.setMapping(r, g, b, redTable[r], gOut, bOut)
                 }
             }
         }
         return lut
     }
+
+    fun getDefaultLut(): Lut = cachedDefaultLut
 }
 
 /**
@@ -916,7 +951,7 @@ class SpatialEnvironment3DManager(
             EnvironmentMode.MR_DIMMED_PASSTHROUGH -> {
                 ambientVisible = false
                 ambientRig?.setVisible(false)
-                val lut = dimmedPassthroughLut ?: DimmedPassthroughLutPolicy.buildLut().also {
+                val lut = dimmedPassthroughLut ?: DimmedPassthroughLutPolicy.getDefaultLut().also {
                     dimmedPassthroughLut = it
                 }
                 runCatching {
@@ -1413,5 +1448,14 @@ class SpatialEnvironment3DManager(
         private const val CROSSFADE_TAU_SEC = 1.45f
         private const val UPLOAD_INTERVAL_NS = 42_000_000L
         private const val CONVERGENCE_EPSILON = 0.0025f
+
+        /**
+         * 线程安全、幂等的后台预热入口（可由 `MainActivity` 在 `Dispatchers.IO` 提前调用）：
+         * 预初始化 64×64 氛围辉光 LUT 及暗化透视 16³ 色彩查找表，消除首次切换环境模式时的主线程冷初始化卡顿。
+         */
+        fun warmupBackground() {
+            AmbientGlowTextureSynthesizer.warmup()
+            DimmedPassthroughLutPolicy.getDefaultLut()
+        }
     }
 }

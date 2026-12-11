@@ -172,4 +172,72 @@ class ThumbstickScrollAxisFilterTest {
         assertNull(ControllerDriftFilter.isLeftHandDevice(77))
         assertNull(ControllerDriftFilter.readFreshAnalogStick(77L, nowMs = t2))
     }
+
+    @Test
+    fun `lock-free analog stick snapshots remain immutable across subsequent writes and concurrent reads`() {
+        val entityId = 123L
+        ControllerDriftFilter.registerHandEntity(entityId, isLeftHand = false)
+        ControllerDriftFilter.updateConfig(
+            ControllerAntiDriftConfig(rightEnabled = true, rightDeadzonePercent = 20)
+        )
+
+        ControllerDriftFilter.recordAnalogScrollSample(entityId, scrollX = 0.6f, scrollY = -0.3f, nowMs = 5_000L)
+        val firstSnapshot = ControllerDriftFilter.readFreshAnalogStick(entityId, nowMs = 5_010L)
+        assertNotNull(firstSnapshot)
+
+        // 写入新样本后，先前读取的快照引用必须保持不可变（零字段撕裂）
+        ControllerDriftFilter.recordAnalogScrollSample(entityId, scrollX = -0.2f, scrollY = 0.8f, nowMs = 5_020L)
+        assertEquals(0.6f, firstSnapshot!!.x, 1e-6f)
+        assertEquals(-0.3f, firstSnapshot.y, 1e-6f)
+        assertEquals(5_000L, firstSnapshot.timestampMs)
+
+        val secondSnapshot = ControllerDriftFilter.readFreshAnalogStick(entityId, nowMs = 5_025L)
+        assertNotNull(secondSnapshot)
+        assertEquals(-0.2f, secondSnapshot!!.x, 1e-6f)
+        assertEquals(0.8f, secondSnapshot.y, 1e-6f)
+
+        // 清空后立刻不可读，过期后也返回 null
+        ControllerDriftFilter.clearAnalogScrollSample(entityId)
+        assertNull(ControllerDriftFilter.readFreshAnalogStick(entityId, nowMs = 5_025L))
+
+        ControllerDriftFilter.recordAnalogScrollSample(entityId, scrollX = 0.5f, scrollY = 0f, nowMs = 6_000L)
+        assertNull(
+            ControllerDriftFilter.readFreshAnalogStick(
+                entityId,
+                nowMs = 6_000L + ControllerDriftFilter.PLAYBACK_ANALOG_TTL_MS + 1L
+            )
+        )
+
+        // 多线程并发写入 + 90Hz 读取一致性校验（无锁无撕裂）
+        val errors = java.util.concurrent.ConcurrentLinkedQueue<Throwable>()
+        val running = java.util.concurrent.atomic.AtomicBoolean(true)
+        val writer = Thread {
+            runCatching {
+                for (i in 1..2_000) {
+                    val v = (i % 100) / 100f
+                    ControllerDriftFilter.recordAnalogScrollSample(entityId, v, v, nowMs = 10_000L + i)
+                }
+            }.onFailure { errors.add(it) }
+            running.set(false)
+        }
+        val reader = Thread {
+            runCatching {
+                while (running.get()) {
+                    val snap = ControllerDriftFilter.readFreshAnalogStick(
+                        entityId,
+                        nowMs = 12_000L,
+                        ttlMs = 5_000L
+                    )
+                    if (snap != null && snap.x != snap.y) {
+                        throw AssertionError("Torn snapshot detected: x=${snap.x} y=${snap.y}")
+                    }
+                }
+            }.onFailure { errors.add(it) }
+        }
+        writer.start()
+        reader.start()
+        writer.join(5_000L)
+        reader.join(5_000L)
+        assertTrue("Expected zero concurrency errors: $errors", errors.isEmpty())
+    }
 }

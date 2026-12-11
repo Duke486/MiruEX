@@ -3,6 +3,7 @@ package com.spatialmedia.spatial
 import android.Manifest
 import android.content.pm.PackageManager
 import android.os.Bundle
+import android.os.Looper
 import android.view.Surface
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.collectAsState
@@ -131,6 +132,9 @@ class MainActivity : AppSystemActivity() {
     @Volatile
     private var videoAmbientTee: VideoAmbientSurfaceTee? = null
     private var videoAmbientTeeFailedForSurface: Surface? = null
+    private var videoAmbientTeeJob: Job? = null
+    private var videoAmbientTeePendingSurface: Surface? = null
+    private var videoAmbientTeeGeneration: Long = 0L
 
     private var activeVideoEntity: Entity? = null
     private var activeVideoPanelSceneObject: PanelSceneObject? = null
@@ -424,29 +428,57 @@ class MainActivity : AppSystemActivity() {
                 }
             ),
 
-            // 3. 底部紧凑主控栏（1.22m × 0.275m @ 800 dp/m -> 976dp × 220dp，兼容手柄与手追大控件 + 4XVR 微进度浮囊；zIndex = 2）
+            // 3. 底部紧凑主控栏（1.22m × 0.275m @ 800 dp/m -> 976dp × 220dp，兼容手柄与手追大控件 + 微进度浮囊；zIndex = 2）
             ComposeViewPanelRegistration(
                 R.id.panel_player_hud,
                 { _, context ->
                     ComposeView(context).apply {
                         setContent {
                             SpatialCinemaTheme {
-                                val initialHudPair = remember {
+                                val initialHudStaticPair = remember {
                                     val initUi = viewModel.uiState.value
                                     val initPlayer = viewModel.playerState.value
-                                    initUi to SpatialOverlayPolicy.normalizeHudPlayerState(initUi, initPlayer)
+                                    initUi to SpatialOverlayPolicy.normalizeHudStaticPlayerState(initUi, initPlayer)
                                 }
-                                val hudPair by remember {
+                                val hudStaticPair by remember {
                                     combine(
                                         viewModel.uiState.distinctUntilChanged(SpatialOverlayPolicy::playerHudUiStateEquivalent),
                                         viewModel.playerState
                                     ) { ui, player ->
-                                        ui to SpatialOverlayPolicy.normalizeHudPlayerState(ui, player)
+                                        ui to SpatialOverlayPolicy.normalizeHudStaticPlayerState(ui, player)
                                     }.distinctUntilChanged { (uiA, playerA), (uiB, playerB) ->
                                         SpatialOverlayPolicy.playerHudUiStateEquivalent(uiA, uiB) && playerA == playerB
                                     }
-                                }.collectAsState(initial = initialHudPair)
-                                val (uiState, playerState) = hudPair
+                                }.collectAsState(initial = initialHudStaticPair)
+                                val initialHudClock = remember {
+                                    val normalized = SpatialOverlayPolicy.normalizeHudPlayerState(
+                                        viewModel.uiState.value,
+                                        viewModel.playerState.value
+                                    )
+                                    normalized.positionMs to normalized.durationMs
+                                }
+                                val hudLiveClockState = remember {
+                                    combine(
+                                        viewModel.uiState.distinctUntilChanged(SpatialOverlayPolicy::playerHudUiStateEquivalent),
+                                        viewModel.playerState
+                                    ) { ui, player ->
+                                        val normalized = SpatialOverlayPolicy.normalizeHudPlayerState(ui, player)
+                                        normalized.positionMs to normalized.durationMs
+                                    }.distinctUntilChanged()
+                                }.collectAsState(initial = initialHudClock)
+                                val (uiState, playerState) = hudStaticPair
+                                val hasPreviousEpisode = remember(
+                                    uiState.playbackQueue,
+                                    uiState.playbackQueueIndex,
+                                    uiState.episodes,
+                                    uiState.activeEpisodeId
+                                ) { viewModel.hasPreviousEpisode() }
+                                val hasNextEpisode = remember(
+                                    uiState.playbackQueue,
+                                    uiState.playbackQueueIndex,
+                                    uiState.episodes,
+                                    uiState.activeEpisodeId
+                                ) { viewModel.hasNextEpisode() }
                                 CompositionLocalProvider(LocalHandTrackingActive provides uiState.isHandTrackingActive) {
                                     PlayerHudPanel(
                                         cinemaState = uiState,
@@ -461,9 +493,11 @@ class MainActivity : AppSystemActivity() {
                                         onUserInteract = viewModel::keepPlayerHudAlive,
                                         onPlayPreviousEpisode = viewModel::playPreviousEpisode,
                                         onPlayNextEpisode = viewModel::playNextEpisode,
-                                        hasPreviousEpisode = viewModel.hasPreviousEpisode(),
-                                        hasNextEpisode = viewModel.hasNextEpisode(),
-                                        onExitPlayer = viewModel::closePlayer
+                                        hasPreviousEpisode = hasPreviousEpisode,
+                                        hasNextEpisode = hasNextEpisode,
+                                        onExitPlayer = viewModel::closePlayer,
+                                        positionMsProvider = { hudLiveClockState.value.first },
+                                        durationMsProvider = { hudLiveClockState.value.second }
                                     )
                                 }
                             }
@@ -982,6 +1016,18 @@ class MainActivity : AppSystemActivity() {
         }
 
         observeSpatialState()
+
+        // 后台预热 3D 氛围辉光与暗化透视 LUT，避免首次切换环境模式时主线程冷初始化卡顿
+        activityScope.launch(Dispatchers.IO) {
+            SpatialEnvironment3DManager.warmupBackground()
+        }
+        // 首帧与空间场景初始化空闲后懒预热 ExoPlayer / AudioManager 步进缓存，兼顾冷启动零阻塞与首播秒开
+        Looper.myQueue().addIdleHandler {
+            if (!spatialResourcesTornDown && !isFinishing && !isDestroyed) {
+                viewModel.warmupPlaybackEngine()
+            }
+            false
+        }
     }
 
     private fun observeSpatialState() {
@@ -1605,80 +1651,180 @@ class MainActivity : AppSystemActivity() {
                 return
             }
 
-            releaseVideoAmbientTee(detachFromPlayer = true)
-            // 先从原始 OpenXR Surface 解绑 ExoPlayer（Media3 同步解绑），再建立 EGL WindowSurface
+            // 已有同一 rawSurface 的异步 Tee 初始化在途：避免重复取消重建，待其就绪后自动同步最新全量状态
+            if (videoAmbientTeeJob?.isActive == true && videoAmbientTeePendingSurface === rawSurface) {
+                return
+            }
+
+            val generation = ++videoAmbientTeeGeneration
+            videoAmbientTeeJob?.cancel()
+            videoAmbientTeeJob = null
+            videoAmbientTeePendingSurface = rawSurface
+
+            val previousTee = detachVideoAmbientTeeHandle(detachFromPlayer = true)
+            // 先从原始 OpenXR Surface 解绑 ExoPlayer（Media3 同步解绑），再异步建立 EGL WindowSurface
             viewModel.clearVideoSurface(rawSurface)
-            val createdTee = VideoAmbientSurfaceTee.create(
-                rawOutputSurface = rawSurface,
-                initialStereoLayout = format.stereoLayout,
-                initialDetectedColor = playerState.videoColorInfo,
-                initialUserConfig = cinemaState.videoColorConfig,
-                initialAmbientSamplingEnabled = isAmbient2D,
-                onSampledRgbaFrame = { rgbaBottomUp, width, height ->
-                    environment3DManager?.submitLiveVideoRgbaFrame(rgbaBottomUp, width, height)
-                },
-                onFrameDataSpaceDetected = { detected ->
-                    viewModel.reportHardwareVideoColorInfo(detected, source = "surfaceDataSpace")
-                },
-                onFatalGlError = {
-                    activityScope.launch {
-                        val currentTee = videoAmbientTee
-                        if (currentTee != null && currentTee.rawOutputSurface === rawSurface) {
-                            videoAmbientTeeFailedForSurface = rawSurface
-                            releaseVideoAmbientTee(detachFromPlayer = true)
-                            if (viewModel.playerState.value.isActive && rawSurface.isValid) {
-                                viewModel.attachVideoSurface(rawSurface)
-                                val latestPlayer = viewModel.playerState.value
-                                if (!latestPlayer.isPlaying) {
-                                    viewModel.seekTo(latestPlayer.positionMs)
+
+            val teeToWaitBeforeReuse = previousTee?.takeIf { it.rawOutputSurface === rawSurface }
+            if (previousTee != null && teeToWaitBeforeReuse == null) {
+                previousTee.releaseAsync()
+            }
+
+            videoAmbientTeeJob = activityScope.launch {
+                try {
+                    if (teeToWaitBeforeReuse != null) {
+                        // 在 IO 线程等待同一 ANativeWindow 的旧 EGL 窗口解绑完成，主线程 0 阻塞且零 BufferQueue 冲突
+                        withContext(Dispatchers.IO) {
+                            teeToWaitBeforeReuse.releaseBlocking()
+                        }
+                    }
+                    if (generation != videoAmbientTeeGeneration ||
+                        activeVideoSurface !== rawSurface ||
+                        !rawSurface.isValid ||
+                        !viewModel.playerState.value.isActive
+                    ) {
+                        return@launch
+                    }
+                    val latestUiBeforeCreate = viewModel.uiState.value
+                    val latestPlayerBeforeCreate = viewModel.playerState.value
+                    val latestFormatBeforeCreate = activeVideoFormat ?: latestPlayerBeforeCreate.activeFormat
+                    val latestIsAmbient2D = latestUiBeforeCreate.environmentMode == EnvironmentMode.VR_AMBIENT &&
+                        isReshapable2DProjection(latestFormatBeforeCreate.projection)
+
+                    val createdTee = VideoAmbientSurfaceTee.createSuspending(
+                        rawOutputSurface = rawSurface,
+                        initialStereoLayout = latestFormatBeforeCreate.stereoLayout,
+                        initialDetectedColor = latestPlayerBeforeCreate.videoColorInfo,
+                        initialUserConfig = latestUiBeforeCreate.videoColorConfig,
+                        initialAmbientSamplingEnabled = latestIsAmbient2D,
+                        onSampledRgbaFrame = { rgbaBottomUp, width, height ->
+                            environment3DManager?.submitLiveVideoRgbaFrame(rgbaBottomUp, width, height)
+                        },
+                        onFrameDataSpaceDetected = { detected ->
+                            viewModel.reportHardwareVideoColorInfo(detected, source = "surfaceDataSpace")
+                        },
+                        onFatalGlError = {
+                            activityScope.launch {
+                                val currentTee = videoAmbientTee
+                                if (currentTee != null && currentTee.rawOutputSurface === rawSurface) {
+                                    videoAmbientTeeFailedForSurface = rawSurface
+                                    val failedTee = detachVideoAmbientTeeHandle(detachFromPlayer = true)
+                                    val fallbackGen = ++videoAmbientTeeGeneration
+                                    if (failedTee != null) {
+                                        withContext(Dispatchers.IO) { failedTee.releaseBlocking() }
+                                    }
+                                    if (fallbackGen == videoAmbientTeeGeneration &&
+                                        activeVideoSurface === rawSurface &&
+                                        viewModel.playerState.value.isActive &&
+                                        rawSurface.isValid
+                                    ) {
+                                        viewModel.attachVideoSurface(rawSurface)
+                                        val latestPlayer = viewModel.playerState.value
+                                        if (!latestPlayer.isPlaying) {
+                                            viewModel.seekTo(latestPlayer.positionMs)
+                                        }
+                                    }
+                                }
+                            }
+                        },
+                        onStereoRuntimeSnapshot = { snapshot ->
+                            activityScope.launch {
+                                if (viewModel.playerState.value.isActive) {
+                                    viewModel.reportVrStereoRuntimeSnapshot(snapshot)
                                 }
                             }
                         }
+                    )
+
+                    if (generation != videoAmbientTeeGeneration ||
+                        activeVideoSurface !== rawSurface ||
+                        !rawSurface.isValid ||
+                        !viewModel.playerState.value.isActive
+                    ) {
+                        createdTee?.releaseAsync()
+                        return@launch
                     }
-                },
-                onStereoRuntimeSnapshot = { snapshot ->
-                    activityScope.launch {
-                        if (viewModel.playerState.value.isActive) {
-                            viewModel.reportVrStereoRuntimeSnapshot(snapshot)
+
+                    val teeInput = createdTee?.inputSurface
+                    if (createdTee != null && teeInput != null && teeInput.isValid) {
+                        val liveUi = viewModel.uiState.value
+                        val livePlayer = viewModel.playerState.value
+                        val liveFormat = activeVideoFormat ?: livePlayer.activeFormat
+                        val liveAmbient2D = liveUi.environmentMode == EnvironmentMode.VR_AMBIENT &&
+                            isReshapable2DProjection(liveFormat.projection)
+                        videoAmbientTee = createdTee
+                        createdTee.updateStereoLayout(liveFormat.stereoLayout)
+                        createdTee.setAmbientSamplingEnabled(liveAmbient2D)
+                        createdTee.updateColorInputs(
+                            detectedColor = livePlayer.videoColorInfo,
+                            userConfig = liveUi.videoColorConfig
+                        )
+                        createdTee.updateHeadGazeAndIpd(
+                            gazeEyeU = lastGazeRoiU,
+                            gazeEyeV = lastGazeRoiV,
+                            userIpdMeters = lastMeasuredUserIpdMeters
+                        )
+                        createdTee.updateStereoRenderState(
+                            compareOriginal = liveUi.vrStereoCompareOriginal,
+                            projection = liveFormat.projection
+                        )
+                        createdTee.updateAutofocusConfig(liveUi.vrAutofocusConfig)
+                        if (!liveAmbient2D) {
+                            environment3DManager?.clearLiveVideoFeed()
                         }
+                        viewModel.attachVideoSurface(teeInput)
+                        // 暂停态首次挂 Tee 时 MediaCodec.setOutputSurface 不会主动重绘旧帧，160ms 未锁存则轻寻当前位点唤醒静态帧
+                        if (!livePlayer.isPlaying) {
+                            schedulePausedTeeWakeup(createdTee)
+                        }
+                    } else {
+                        createdTee?.releaseAsync()
+                        videoAmbientTeeFailedForSurface = rawSurface
+                        viewModel.attachVideoSurface(rawSurface)
+                    }
+                } finally {
+                    if (videoAmbientTeePendingSurface === rawSurface && generation == videoAmbientTeeGeneration) {
+                        videoAmbientTeePendingSurface = null
                     }
                 }
-            )
-            val teeInput = createdTee?.inputSurface
-            if (createdTee != null && teeInput != null && teeInput.isValid) {
-                videoAmbientTee = createdTee
-                createdTee.updateHeadGazeAndIpd(
-                    gazeEyeU = lastGazeRoiU,
-                    gazeEyeV = lastGazeRoiV,
-                    userIpdMeters = lastMeasuredUserIpdMeters
-                )
-                createdTee.updateStereoRenderState(
-                    compareOriginal = cinemaState.vrStereoCompareOriginal,
-                    projection = format.projection
-                )
-                createdTee.updateAutofocusConfig(cinemaState.vrAutofocusConfig)
-                viewModel.attachVideoSurface(teeInput)
-                // 暂停态首次挂 Tee 时 MediaCodec.setOutputSurface 不会主动重绘旧帧，160ms 未锁存则轻寻当前位点唤醒静态帧
-                if (!playerState.isPlaying) {
-                    schedulePausedTeeWakeup(createdTee)
-                }
-            } else {
-                createdTee?.releaseBlocking()
-                videoAmbientTeeFailedForSurface = rawSurface
-                viewModel.attachVideoSurface(rawSurface)
             }
         } else {
-            val hadTee = videoAmbientTee != null
-            if (hadTee) {
-                releaseVideoAmbientTee(detachFromPlayer = true)
-            }
-            if (playerState.isActive) {
-                viewModel.attachVideoSurface(rawSurface)
-                // 暂停态从 GPU Tee 退回原始 OpenXR Surface 时，MediaCodec.setOutputSurface 不会主动重绘，
-                // 立即轻寻当前真实位点刷新原画，防止关闭自动对焦后仍残留旧减压帧（注意从 live playerState 读取真实 positionMs）
-                if (hadTee && !playerState.isPlaying) {
-                    viewModel.seekTo(viewModel.playerState.value.positionMs)
+            val generation = ++videoAmbientTeeGeneration
+            videoAmbientTeeJob?.cancel()
+            videoAmbientTeeJob = null
+            videoAmbientTeePendingSurface = null
+
+            val oldTee = detachVideoAmbientTeeHandle(detachFromPlayer = true)
+            if (oldTee != null) {
+                if (playerState.isActive && oldTee.rawOutputSurface === rawSurface) {
+                    // 动态从 Tee 退回同一 OpenXR Surface 直出：先在 IO 线程等待 EGL 解绑 ANativeWindow，
+                    // 主线程 0 阻塞且避免 MediaCodec 抢占已连接 BufferQueue
+                    videoAmbientTeeJob = activityScope.launch {
+                        withContext(Dispatchers.IO) {
+                            oldTee.releaseBlocking()
+                        }
+                        if (generation == videoAmbientTeeGeneration &&
+                            activeVideoSurface === rawSurface &&
+                            rawSurface.isValid &&
+                            viewModel.playerState.value.isActive
+                        ) {
+                            viewModel.attachVideoSurface(rawSurface)
+                            // 暂停态从 GPU Tee 退回原始 OpenXR Surface 时，MediaCodec.setOutputSurface 不会主动重绘，
+                            // 立即轻寻当前真实位点刷新原画，防止关闭自动对焦后仍残留旧减压帧
+                            val latestPlayer = viewModel.playerState.value
+                            if (!latestPlayer.isPlaying) {
+                                viewModel.seekTo(latestPlayer.positionMs)
+                            }
+                        }
+                    }
+                } else {
+                    oldTee.releaseAsync()
+                    if (playerState.isActive) {
+                        viewModel.attachVideoSurface(rawSurface)
+                    }
                 }
+            } else if (playerState.isActive) {
+                viewModel.attachVideoSurface(rawSurface)
             }
         }
     }
@@ -1706,10 +1852,10 @@ class MainActivity : AppSystemActivity() {
         lastMeasuredUserIpdMeters = VideoStereoShaderMath.DEFAULT_USER_IPD_METERS
     }
 
-    private fun releaseVideoAmbientTee(detachFromPlayer: Boolean) {
+    private fun detachVideoAmbientTeeHandle(detachFromPlayer: Boolean): VideoAmbientSurfaceTee? {
         pausedTeeWakeupJob?.cancel()
         pausedTeeWakeupJob = null
-        val tee = videoAmbientTee ?: return
+        val tee = videoAmbientTee ?: return null
         videoAmbientTee = null
         if (detachFromPlayer) {
             val teeInput = tee.inputSurface
@@ -1717,8 +1863,17 @@ class MainActivity : AppSystemActivity() {
                 viewModel.clearVideoSurface(teeInput)
             }
         }
-        tee.releaseBlocking()
         environment3DManager?.clearLiveVideoFeed()
+        return tee
+    }
+
+    private fun releaseVideoAmbientTee(detachFromPlayer: Boolean) {
+        videoAmbientTeeGeneration++
+        videoAmbientTeeJob?.cancel()
+        videoAmbientTeeJob = null
+        videoAmbientTeePendingSurface = null
+        val tee = detachVideoAmbientTeeHandle(detachFromPlayer = detachFromPlayer) ?: return
+        tee.releaseAsync()
     }
 
     private fun buildVideoSpecKey(playerState: PlayerUiState): String? {
@@ -2535,12 +2690,14 @@ internal object SpatialOverlayPolicy {
      * 底部播控栏 Compose 订阅等价判断：剥离 VR 遥测、语音状态与浏览态字段。
      */
     fun playerHudUiStateEquivalent(a: CinemaUiState, b: CinemaUiState): Boolean =
-        a.detailParts == b.detailParts &&
+        a.activeEpisodeId == b.activeEpisodeId &&
+            a.detailParts == b.detailParts &&
             a.environmentMode == b.environmentMode &&
             a.episodes == b.episodes &&
             a.isHandTrackingActive == b.isHandTrackingActive &&
             a.microScrubState == b.microScrubState &&
             a.playbackQueue == b.playbackQueue &&
+            a.playbackQueueIndex == b.playbackQueueIndex &&
             a.playerHudDrawer == b.playerHudDrawer &&
             a.playerHudLocked == b.playerHudLocked &&
             a.playerHudVisible == b.playerHudVisible &&
@@ -2572,6 +2729,17 @@ internal object SpatialOverlayPolicy {
             )
         }
     }
+
+    /**
+     * 底部播控栏外层静态状态裁剪：在 `normalizeHudPlayerState` 基础上剥离 `positionMs` 与 `durationMs`，
+     * 使 500ms 播放时钟仅通过 `positionMsProvider` / `durationMsProvider` 驱动进度条与时间文本，
+     * 避免顶行/底行静态按钮、徽章与胶囊以 2Hz 整树重组。
+     */
+    fun normalizeHudStaticPlayerState(cinemaState: CinemaUiState, playerState: PlayerUiState): PlayerUiState =
+        normalizeHudPlayerState(cinemaState, playerState).copy(
+            positionMs = 0L,
+            durationMs = 0L
+        )
 
     /**
      * 独立播控抽屉面板 Compose 订阅等价判断：

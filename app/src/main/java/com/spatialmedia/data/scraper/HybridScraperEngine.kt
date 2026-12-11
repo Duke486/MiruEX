@@ -20,20 +20,29 @@ import kotlin.math.max
 import kotlin.math.min
 
 /**
- * Infuse 风格三层混合智能刮削引擎：
+ * 标准媒体库三层混合智能刮削引擎：
  * - L1：本地 NFO / 同目录元数据直通（零网络开销）
- * - L2：确定性 `InfuseFilenameParser` + `TmdbApiClient`（名称相似度 + 年份加权打分）
+ * - L2：确定性 `MediaFilenameParser` + `TmdbApiClient`（名称相似度 + 年份加权打分）
  * - L3：仅针对 L2 未命中/低置信度歧义项批量调用 `AiMetadataFallbackClient`，再二次精准查 TMDB
  * - 支持用户通过 `manualMatchByTmdbId` 手动指定 TMDB ID 纠偏
  */
 class HybridScraperEngine(
     private val tmdbClient: TmdbApiClient? = null,
     private val aiClient: AiMetadataFallbackClient? = null,
-    private val parser: InfuseFilenameParser = InfuseFilenameParser,
+    private val parser: MediaFilenameParser = MediaFilenameParser,
     private val minMatchConfidence: Float = DEFAULT_MIN_MATCH_CONFIDENCE,
     private val logger: DiagnosticLogger? = null,
     private val maxTmdbConcurrency: Int = DEFAULT_MAX_TMDB_CONCURRENCY
 ) {
+
+    fun isTmdbConfigured(): Boolean = tmdbClient != null && tmdbClient.isConfigured()
+
+    fun isAiConfigured(): Boolean = aiClient != null && aiClient.isConfigured()
+
+    private data class TmdbMatchOutcome(
+        val metadata: ScrapedMetadata?,
+        val evaluated: Boolean
+    )
 
     /**
      * 刮削单条媒体项。
@@ -72,6 +81,7 @@ class HybridScraperEngine(
 
         val resultsMap = linkedMapOf<String, ScrapeItemResult>()
         val unresolvedForAi = mutableListOf<Pair<ScrapeTarget, ParsedMediaFilename>>()
+        val tmdbEvaluatedIds = hashSetOf<String>()
         val stateMutex = Mutex()
         val processedCounter = AtomicInteger(0)
         val matchedCounter = AtomicInteger(0)
@@ -114,7 +124,9 @@ class HybridScraperEngine(
         for ((target, parsed) in parsedTargets) {
             val local = target.localMetadata
             if (local != null && !local.needsTmdbSupplement && !local.title.isNullOrBlank()) {
-                val localMetadata = buildLocalMetadata(local, parsed)
+                val localMetadata = buildLocalMetadata(local, parsed).copy(
+                    scrapeSignature = target.scrapeSignature
+                )
                 val itemResult = ScrapeItemResult(
                     itemId = target.itemId,
                     relativePath = target.relativePath,
@@ -151,7 +163,10 @@ class HybridScraperEngine(
                     async {
                         val local = target.localMetadata
                         val effectiveParsed = refineParsedWithLocalNfo(parsed, local)
-                        val l2RawMetadata = if (canUseTmdb) {
+                        val l2Outcome: TmdbMatchOutcome = if (target.skipTmdbL2 && local?.hasLocalNfo != true) {
+                            // 此前已确认 L2 TMDB 未命中，本次仅为新配置的 AI 补判，跳过冗余 TMDB 搜索
+                            TmdbMatchOutcome(metadata = null, evaluated = true)
+                        } else if (canUseTmdb) {
                             tmdbSemaphore.withPermit {
                                 val byId = local?.tmdbId
                                     ?.takeIf { it > 0 }
@@ -164,23 +179,34 @@ class HybridScraperEngine(
                                             detailCache = detailCache
                                         )
                                     }
-                                byId ?: if (effectiveParsed.cleanTitle.isNotBlank()) {
-                                    matchViaTmdb(
+                                if (byId != null) {
+                                    TmdbMatchOutcome(metadata = byId, evaluated = true)
+                                } else if (effectiveParsed.cleanTitle.isNotBlank()) {
+                                    matchViaTmdbWithOutcome(
                                         parsed = effectiveParsed,
                                         source = MetadataSource.TMDB,
                                         detailCache = detailCache
                                     )
                                 } else {
-                                    null
+                                    TmdbMatchOutcome(metadata = null, evaluated = true)
                                 }
                             }
                         } else {
-                            null
+                            TmdbMatchOutcome(metadata = null, evaluated = false)
                         }
 
-                        val l2Metadata = l2RawMetadata?.let { mergeLocalPriority(local, it) }
+                        val l2Metadata = l2Outcome.metadata?.let {
+                            mergeLocalPriority(local, it).copy(
+                                scrapeSignature = target.scrapeSignature,
+                                tmdbAttempted = true,
+                                aiAttempted = false
+                            )
+                        }
 
                         stateMutex.withLock {
+                            if (l2Outcome.evaluated) {
+                                tmdbEvaluatedIds.add(target.itemId)
+                            }
                             if (l2Metadata != null) {
                                 val detailText = when {
                                     local != null && local.hasLocalNfo -> DETAIL_TMDB_SUPPLEMENT_ARTWORK
@@ -209,7 +235,11 @@ class HybridScraperEngine(
                                 )
                             } else if (local != null && local.hasLocalNfo && !local.title.isNullOrBlank()) {
                                 // 已有本地 NFO 但未从 TMDB 补到封面（如未配置 TMDB Key 或冷门片）：保留 NFO 不浪费 AI
-                                val preservedLocal = buildLocalMetadata(local, parsed)
+                                val preservedLocal = buildLocalMetadata(local, parsed).copy(
+                                    scrapeSignature = target.scrapeSignature,
+                                    tmdbAttempted = l2Outcome.evaluated,
+                                    aiAttempted = false
+                                )
                                 val itemResult = ScrapeItemResult(
                                     itemId = target.itemId,
                                     relativePath = target.relativePath,
@@ -261,7 +291,7 @@ class HybridScraperEngine(
                     var aiAttempted = false
                     var aiQuotaExhausted = false
 
-                    val aiSuggestions: Map<String, AiParsedSuggestion> = if (activeAiClient == null) {
+                    val aiBatchResult: AiBatchInferenceResult = if (activeAiClient == null) {
                         val unconfiguredDetail =
                             "存在 ${unresolvedCount} 部疑难片名未命中 TMDB（未配置 AI 兜底，可在设置中配置后开启智能辅助）"
                         val noticeProgress = stateMutex.withLock {
@@ -274,7 +304,7 @@ class HybridScraperEngine(
                         }
                         onProgress(noticeProgress)
                         logger?.log(TAG, "L3 跳过 AI 兜底：未配置 AI 服务 pendingCount=$unresolvedCount")
-                        emptyMap()
+                        AiBatchInferenceResult(suggestions = emptyMap(), evaluatedIds = emptySet(), skippedByQuota = false)
                     } else {
                         val inputs = orderedUnresolved.map { (target, parsed) ->
                             AiFallbackInput(
@@ -298,7 +328,7 @@ class HybridScraperEngine(
                             }
                             onProgress(quotaProgress)
                             logger?.log(TAG, "L3 跳过 AI 解析：今日 Token 配额已用尽 pendingCount=$unresolvedCount")
-                            activeAiClient.inferMetadataBatch(inputs)
+                            activeAiClient.inferMetadataBatchDetailed(inputs)
                         } else {
                             val startAiDetail =
                                 "AI ($activeModelLabel) 正在批量解析 ${unresolvedCount} 部疑难文件名..."
@@ -316,15 +346,16 @@ class HybridScraperEngine(
                                 "进入 L3 AI 批量辅助解析 phase=AI_FALLBACK pendingCount=$unresolvedCount model=$activeModelLabel"
                             )
 
-                            val rawSuggestions = activeAiClient.inferMetadataBatch(inputs)
+                            val detailedOutcome = activeAiClient.inferMetadataBatchDetailed(inputs)
+                            val rawSuggestions = detailedOutcome.suggestions
                             val budgetAfter = activeAiClient.getTokenBudgetState()
-                            val hitQuotaDuringBatch =
+                            val hitQuotaDuringBatch = detailedOutcome.skippedByQuota ||
                                 budgetAfter.skippedBatchCount > budgetBefore.skippedBatchCount ||
-                                    (budgetAfter.isExhausted && rawSuggestions.isEmpty())
+                                (budgetAfter.isExhausted && rawSuggestions.isEmpty())
 
                             if (hitQuotaDuringBatch) {
                                 aiQuotaExhausted = true
-                                aiAttempted = rawSuggestions.isNotEmpty()
+                                aiAttempted = detailedOutcome.evaluatedIds.isNotEmpty()
                                 val quotaProgress = stateMutex.withLock {
                                     aiActiveCount = if (rawSuggestions.isNotEmpty()) rawSuggestions.size else 0
                                     aiLastDetail = DETAIL_AI_QUOTA_EXHAUSTED
@@ -339,7 +370,7 @@ class HybridScraperEngine(
                                     "L3 AI 配额触发上限 resolvedCount=${rawSuggestions.size} pendingCount=$unresolvedCount"
                                 )
                             } else {
-                                aiAttempted = true
+                                aiAttempted = detailedOutcome.evaluatedIds.isNotEmpty()
                                 val parsedDetail =
                                     "AI ($activeModelLabel) 已解析 ${rawSuggestions.size}/${unresolvedCount} 部候选片名，正在二次核验 TMDB..."
                                 val afterAiProgress = stateMutex.withLock {
@@ -351,29 +382,41 @@ class HybridScraperEngine(
                                 }
                                 onProgress(afterAiProgress)
                             }
-                            rawSuggestions
+                            detailedOutcome
                         }
                     }
+                    val aiSuggestions = aiBatchResult.suggestions
+                    val aiEvaluatedIds = aiBatchResult.evaluatedIds
 
                     val l3Jobs = orderedUnresolved.map { (target, parsed) ->
                         async {
                             val local = target.localMetadata
                             val suggestion = aiSuggestions[target.itemId]
-                            val aiTmdbMetadata = if (suggestion != null && canUseTmdb) {
+                            val itemAiEvaluated = target.itemId in aiEvaluatedIds
+                            val aiTmdbOutcome = if (suggestion != null && canUseTmdb) {
                                 val refined = mergeAiSuggestion(parsed, suggestion)
                                 tmdbSemaphore.withPermit {
-                                    matchViaTmdb(
+                                    matchViaTmdbWithOutcome(
                                         parsed = refined,
                                         source = MetadataSource.AI_TMDB,
                                         detailCache = detailCache
                                     )
-                                }?.let { mergeLocalPriority(local, it) }
+                                }
                             } else {
-                                null
+                                TmdbMatchOutcome(metadata = null, evaluated = false)
                             }
+                            val aiTmdbMetadata = aiTmdbOutcome.metadata?.let { mergeLocalPriority(local, it) }
+                            val tmdbWasEvaluated = target.skipTmdbL2 ||
+                                (target.itemId in tmdbEvaluatedIds) ||
+                                aiTmdbOutcome.evaluated
 
-                            val finalMetadata = aiTmdbMetadata
-                                ?: mergeLocalPriority(local, buildFilenameFallbackMetadata(parsed, suggestion))
+                            val finalMetadata = (aiTmdbMetadata
+                                ?: mergeLocalPriority(local, buildFilenameFallbackMetadata(parsed, suggestion)))
+                                .copy(
+                                    scrapeSignature = target.scrapeSignature,
+                                    tmdbAttempted = tmdbWasEvaluated,
+                                    aiAttempted = itemAiEvaluated
+                                )
                             val (itemAiInvolved, itemAiDetail) = when {
                                 aiTmdbMetadata != null -> {
                                     val cleanTitle = suggestion?.title?.trim()?.takeIf { it.isNotBlank() }
@@ -386,7 +429,7 @@ class HybridScraperEngine(
                                 suggestion != null -> {
                                     true to DETAIL_AI_DIRECT_FALLBACK
                                 }
-                                aiAttempted -> {
+                                itemAiEvaluated -> {
                                     true to DETAIL_AI_UNMATCHED
                                 }
                                 else -> {
@@ -629,12 +672,12 @@ class HybridScraperEngine(
         }
     }
 
-    private suspend fun matchViaTmdb(
+    private suspend fun matchViaTmdbWithOutcome(
         parsed: ParsedMediaFilename,
         source: MetadataSource,
         detailCache: TmdbDetailFlightCache
-    ): ScrapedMetadata? {
-        val client = tmdbClient ?: return null
+    ): TmdbMatchOutcome {
+        val client = tmdbClient ?: return TmdbMatchOutcome(metadata = null, evaluated = false)
         return if (parsed.isTvShowHint) {
             matchTvViaTmdb(client, parsed, source, detailCache)
         } else {
@@ -647,14 +690,18 @@ class HybridScraperEngine(
         parsed: ParsedMediaFilename,
         source: MetadataSource,
         detailCache: TmdbDetailFlightCache
-    ): ScrapedMetadata? {
+    ): TmdbMatchOutcome {
         val queryTitles = buildQueryTitles(parsed)
+        if (queryTitles.isEmpty()) return TmdbMatchOutcome(metadata = null, evaluated = true)
         val candidates = linkedMapOf<Int, TmdbMovieResult>()
+        var anySearchSucceeded = false
 
         // 先带年份精确检索主片名，不足时尝试双语副片名，最后放宽年份重试
         for (query in queryTitles) {
             val found = try {
-                client.searchMovie(query, parsed.year)
+                val res = client.searchMovie(query, parsed.year)
+                anySearchSucceeded = true
+                res
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
@@ -665,14 +712,19 @@ class HybridScraperEngine(
 
             val currentBest = pickBestMovie(candidates.values, parsed)
             if (currentBest != null && currentBest.second >= STRONG_EARLY_ACCEPT_SCORE) {
-                return hydrateMovie(client, currentBest.first, currentBest.second, parsed, source, detailCache)
+                return TmdbMatchOutcome(
+                    metadata = hydrateMovie(client, currentBest.first, currentBest.second, parsed, source, detailCache),
+                    evaluated = true
+                )
             }
         }
 
         if (parsed.year != null) {
             for (query in queryTitles) {
                 val found = try {
-                    client.searchMovie(query, year = null)
+                    val res = client.searchMovie(query, year = null)
+                    anySearchSucceeded = true
+                    res
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (t: Throwable) {
@@ -683,9 +735,15 @@ class HybridScraperEngine(
             }
         }
 
-        val best = pickBestMovie(candidates.values, parsed) ?: return null
-        if (best.second < minMatchConfidence) return null
-        return hydrateMovie(client, best.first, best.second, parsed, source, detailCache)
+        val best = pickBestMovie(candidates.values, parsed)
+            ?: return TmdbMatchOutcome(metadata = null, evaluated = anySearchSucceeded)
+        if (best.second < minMatchConfidence) {
+            return TmdbMatchOutcome(metadata = null, evaluated = anySearchSucceeded)
+        }
+        return TmdbMatchOutcome(
+            metadata = hydrateMovie(client, best.first, best.second, parsed, source, detailCache),
+            evaluated = true
+        )
     }
 
     private suspend fun matchTvViaTmdb(
@@ -693,13 +751,17 @@ class HybridScraperEngine(
         parsed: ParsedMediaFilename,
         source: MetadataSource,
         detailCache: TmdbDetailFlightCache
-    ): ScrapedMetadata? {
+    ): TmdbMatchOutcome {
         val queryTitles = buildQueryTitles(parsed)
+        if (queryTitles.isEmpty()) return TmdbMatchOutcome(metadata = null, evaluated = true)
         val candidates = linkedMapOf<Int, TmdbTvResult>()
+        var anySearchSucceeded = false
 
         for (query in queryTitles) {
             val found = try {
-                client.searchTv(query, parsed.year)
+                val res = client.searchTv(query, parsed.year)
+                anySearchSucceeded = true
+                res
             } catch (ce: CancellationException) {
                 throw ce
             } catch (t: Throwable) {
@@ -710,14 +772,19 @@ class HybridScraperEngine(
 
             val currentBest = pickBestTv(candidates.values, parsed)
             if (currentBest != null && currentBest.second >= STRONG_EARLY_ACCEPT_SCORE) {
-                return hydrateTv(client, currentBest.first, currentBest.second, parsed, source, detailCache)
+                return TmdbMatchOutcome(
+                    metadata = hydrateTv(client, currentBest.first, currentBest.second, parsed, source, detailCache),
+                    evaluated = true
+                )
             }
         }
 
         if (parsed.year != null) {
             for (query in queryTitles) {
                 val found = try {
-                    client.searchTv(query, year = null)
+                    val res = client.searchTv(query, year = null)
+                    anySearchSucceeded = true
+                    res
                 } catch (ce: CancellationException) {
                     throw ce
                 } catch (t: Throwable) {
@@ -728,9 +795,15 @@ class HybridScraperEngine(
             }
         }
 
-        val best = pickBestTv(candidates.values, parsed) ?: return null
-        if (best.second < minMatchConfidence) return null
-        return hydrateTv(client, best.first, best.second, parsed, source, detailCache)
+        val best = pickBestTv(candidates.values, parsed)
+            ?: return TmdbMatchOutcome(metadata = null, evaluated = anySearchSucceeded)
+        if (best.second < minMatchConfidence) {
+            return TmdbMatchOutcome(metadata = null, evaluated = anySearchSucceeded)
+        }
+        return TmdbMatchOutcome(
+            metadata = hydrateTv(client, best.first, best.second, parsed, source, detailCache),
+            evaluated = true
+        )
     }
 
     private suspend fun hydrateMovie(

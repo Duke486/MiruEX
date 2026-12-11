@@ -37,7 +37,16 @@ import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
 import java.util.concurrent.atomic.AtomicLong
 import java.util.concurrent.atomic.AtomicReference
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.suspendCancellableCoroutine
+import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
 import kotlin.math.abs
+import kotlin.math.pow
 
 /**
  * 传入 GLES 3.0 实时视频着色器的解析后色彩管线参数（纯 Kotlin，可直接 JVM 单测）。
@@ -219,6 +228,27 @@ object VideoColorPipelinePolicy {
         }
         return false
     }
+
+    /**
+     * 预计算 HDR 峰值映射亮度缩放倒数 `1 / pow(clamp(hdrPeakNits / 1000, 0.30, 4.00), 0.35)`：
+     * CPU 每帧仅计算 1 次并通过 `uInvPeakScale` 送入片段着色器，消除 4K/8K 画面每像素重复 `pow()` 与除法。
+     */
+    fun computeInvPeakScale(hdrPeakNits: Float): Float {
+        val peakNorm = (hdrPeakNits / 1000f).coerceIn(0.30f, 4.00f)
+        return (1.0 / peakNorm.toDouble().pow(0.35)).toFloat()
+    }
+
+    /**
+     * 预计算输出 Gamma 倒数 `1 / max(gamma, 0.1)`，消除 4K/8K 片段着色器逐像素重复除法。
+     */
+    fun computeInvOutputGamma(gamma: Float): Float =
+        1.0f / maxOf(gamma, 0.1f)
+
+    /**
+     * 预计算安全曝光增益 `max(exposure, 0.05)`，消除 4K/8K 片段着色器逐像素 `max()`。
+     */
+    fun computeSafeExposure(exposure: Float): Float =
+        maxOf(exposure, 0.05f)
 }
 
 /**
@@ -259,6 +289,10 @@ class VideoAmbientSurfaceTee private constructor(
         private set
 
     private val released = AtomicBoolean(false)
+    private val releaseLock = Any()
+    private val teardownLatch = CountDownLatch(1)
+    private var teardownCompleted: Boolean = false
+    private var pendingReleaseCallbacks: MutableList<() -> Unit>? = null
     private val fatalErrorNotified = AtomicBoolean(false)
     private val mediaResetGeneration = AtomicLong(0L)
     private var appliedResetGeneration: Long = 0L
@@ -302,6 +336,8 @@ class VideoAmbientSurfaceTee private constructor(
     private var uOutputModeLoc: Int = -1
     private var uHdrParamsLoc: Int = -1
     private var uGammaLoc: Int = -1
+    private var uInvPeakScaleLoc: Int = -1
+    private var uInvGammaLoc: Int = -1
     private var uBypassColorLoc: Int = -1
     private var uStereoLayoutLoc: Int = -1
     private var uStereoShiftLoc: Int = -1
@@ -309,6 +345,7 @@ class VideoAmbientSurfaceTee private constructor(
     private var uRoiBoxTapStepLoc: Int = -1
     private var uRoiClampBoundsLoc: Int = -1
 
+    private var quadVboId: Int = 0
     private var oesTexId: Int = 0
     private var surfaceTexture: SurfaceTexture? = null
 
@@ -547,27 +584,69 @@ class VideoAmbientSurfaceTee private constructor(
     }
 
     /**
-     * 同步安全释放 EGL WindowSurface 与工作线程：
-     * 必须先于 ExoPlayer 重新绑定原始 OpenXR `Surface` 调用，确保底层 `ANativeWindow` 生产者干净解绑。
-     * 通过 `postAtFrontOfQueue` 抢占队列头部，避免停在大量排队视频帧之后超时。
+     * 非阻塞异步释放 EGL WindowSurface、GL 对象与工作线程：
+     * - 立即向 worker 线程队列头部投递销毁信号并返回，绝不阻塞调用线程（如主线程）；
+     * - 幂等且与 [releaseBlocking] 互斥安全：重复调用不会二次销毁，销毁完成后会在 worker 线程（或已完成时立即）触发 [onReleased]。
      */
-    fun releaseBlocking(timeoutMs: Long = 1_200L) {
+    fun releaseAsync(onReleased: (() -> Unit)? = null) {
+        if (onReleased != null) {
+            val alreadyDone: Boolean
+            synchronized(releaseLock) {
+                if (teardownCompleted) {
+                    alreadyDone = true
+                } else {
+                    alreadyDone = false
+                    val list = pendingReleaseCallbacks ?: ArrayList<() -> Unit>(2).also {
+                        pendingReleaseCallbacks = it
+                    }
+                    list.add(onReleased)
+                }
+            }
+            if (alreadyDone) {
+                runCatching { onReleased() }
+                return
+            }
+        }
         if (!released.compareAndSet(false, true)) return
-        val latch = CountDownLatch(1)
         val posted = workerHandler.postAtFrontOfQueue {
             try {
                 teardownGlLocked(releaseSurfaceTexture = true)
             } finally {
-                latch.countDown()
+                finishReleaseOnWorkerOrFallback()
             }
         }
-        if (posted) {
-            val completed = runCatching { latch.await(timeoutMs, TimeUnit.MILLISECONDS) }.getOrDefault(false)
-            if (!completed) {
-                Log.w(TAG, "releaseBlocking timed out after ${timeoutMs}ms waiting for GL teardown")
+        if (!posted) {
+            Log.w(TAG, "releaseAsync failed to enqueue GL teardown on worker thread")
+            finishReleaseOnWorkerOrFallback()
+        }
+    }
+
+    private fun finishReleaseOnWorkerOrFallback() {
+        val callbacks: List<() -> Unit>?
+        synchronized(releaseLock) {
+            if (teardownCompleted) {
+                callbacks = null
+            } else {
+                teardownCompleted = true
+                callbacks = pendingReleaseCallbacks
+                pendingReleaseCallbacks = null
             }
-        } else {
-            Log.w(TAG, "releaseBlocking failed to enqueue GL teardown on worker thread")
+        }
+        teardownLatch.countDown()
+        runCatching { workerThread.quitSafely() }
+        callbacks?.forEach { cb -> runCatching { cb() } }
+    }
+
+    /**
+     * 同步安全释放 EGL WindowSurface 与工作线程：
+     * 必须先于 ExoPlayer 重新绑定原始 OpenXR `Surface` 调用，确保底层 `ANativeWindow` 生产者干净解绑。
+     * 通过 [releaseAsync] 抢占队列头部并在 [teardownLatch] 上等待销毁完成（即使先前已调用过 [releaseAsync] 也会等到解绑结束）。
+     */
+    fun releaseBlocking(timeoutMs: Long = 1_200L) {
+        releaseAsync()
+        val completed = runCatching { teardownLatch.await(timeoutMs, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+        if (!completed) {
+            Log.w(TAG, "releaseBlocking timed out after ${timeoutMs}ms waiting for GL teardown")
         }
         runCatching { workerThread.quitSafely() }
     }
@@ -588,6 +667,9 @@ class VideoAmbientSurfaceTee private constructor(
     }
 
     private fun initOnWorkerThread(): Boolean {
+        if (released.get()) {
+            return false
+        }
         if (!rawOutputSurface.isValid) {
             Log.w(TAG, "initOnWorkerThread aborted: rawOutputSurface is invalid")
             return false
@@ -613,6 +695,10 @@ class VideoAmbientSurfaceTee private constructor(
             if (!buildGlPipelineLocked(initialDesired)) {
                 return false
             }
+            if (released.get()) {
+                teardownGlLocked(releaseSurfaceTexture = true)
+                return false
+            }
 
             val st = SurfaceTexture(oesTexId).apply {
                 setDefaultBufferSize(1920, 1080)
@@ -620,6 +706,10 @@ class VideoAmbientSurfaceTee private constructor(
             }
             surfaceTexture = st
             inputSurface = Surface(st)
+            if (released.get()) {
+                teardownGlLocked(releaseSurfaceTexture = true)
+                return false
+            }
             Log.i(
                 TAG,
                 "VideoAmbientSurfaceTee ready (ambient=${ambientSamplingEnabled.get()}, " +
@@ -673,12 +763,32 @@ class VideoAmbientSurfaceTee private constructor(
         uOutputModeLoc = GLES20.glGetUniformLocation(programId, "uOutputMode")
         uHdrParamsLoc = GLES20.glGetUniformLocation(programId, "uHdrParams")
         uGammaLoc = GLES20.glGetUniformLocation(programId, "uGamma")
+        uInvPeakScaleLoc = GLES20.glGetUniformLocation(programId, "uInvPeakScale")
+        uInvGammaLoc = GLES20.glGetUniformLocation(programId, "uInvGamma")
         uBypassColorLoc = GLES20.glGetUniformLocation(programId, "uBypassColor")
         uStereoLayoutLoc = GLES20.glGetUniformLocation(programId, "uStereoLayout")
         uStereoShiftLoc = GLES20.glGetUniformLocation(programId, "uStereoShift")
         uEyeHalfTexelLoc = GLES20.glGetUniformLocation(programId, "uEyeHalfTexel")
         uRoiBoxTapStepLoc = GLES20.glGetUniformLocation(programId, "uRoiBoxTapStep")
         uRoiClampBoundsLoc = GLES20.glGetUniformLocation(programId, "uRoiClampBounds")
+
+        // 静态全屏 Quad VBO（GL_STATIC_DRAW）：避免每帧从客户端内存重复上传顶点数组
+        val vboOut = IntArray(1)
+        GLES20.glGenBuffers(1, vboOut, 0)
+        quadVboId = vboOut[0]
+        if (quadVboId == 0) {
+            Log.e(TAG, "Quad VBO creation failed")
+            return false
+        }
+        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, quadVboId)
+        quadVertices.position(0)
+        GLES20.glBufferData(
+            GLES20.GL_ARRAY_BUFFER,
+            QUAD_VERTEX_DATA.size * 4,
+            quadVertices,
+            GLES20.GL_STATIC_DRAW
+        )
+        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
 
         val texOut = IntArray(1)
         GLES20.glGenTextures(1, texOut, 0)
@@ -849,7 +959,7 @@ class VideoAmbientSurfaceTee private constructor(
         val maxAttempts = if (isHdr10Bit) 1 else EGL_WINDOW_ATTACH_MAX_ATTEMPTS
         var createdSurface: EGLSurface = EGL14.EGL_NO_SURFACE
         for (attempt in 1..maxAttempts) {
-            if (!rawOutputSurface.isValid) break
+            if (released.get() || !rawOutputSurface.isValid) break
             createdSurface = EGL14.eglCreateWindowSurface(
                 eglDisplay,
                 eglConfig,
@@ -862,8 +972,11 @@ class VideoAmbientSurfaceTee private constructor(
                 TAG,
                 "eglCreateWindowSurface(mode=$eglMode) attempt $attempt/$maxAttempts failed: ${eglErrHex()}"
             )
-            if (attempt < maxAttempts) {
-                runCatching { Thread.sleep(EGL_WINDOW_ATTACH_RETRY_DELAY_MS) }
+            if (attempt < maxAttempts && !released.get()) {
+                val backoffMs = EGL_WINDOW_ATTACH_RETRY_DELAYS_MS[
+                    (attempt - 1).coerceAtMost(EGL_WINDOW_ATTACH_RETRY_DELAYS_MS.lastIndex)
+                ]
+                runCatching { Thread.sleep(backoffMs) }
             }
         }
         eglWindowSurface = createdSurface
@@ -1489,11 +1602,13 @@ class VideoAmbientSurfaceTee private constructor(
         GLES20.glUniform4f(
             uHdrParamsLoc,
             colorParams.hdrPeakNits,
-            colorParams.exposure,
+            VideoColorPipelinePolicy.computeSafeExposure(colorParams.exposure),
             colorParams.contrast,
             colorParams.saturation
         )
         GLES20.glUniform1f(uGammaLoc, colorParams.gamma)
+        GLES20.glUniform1f(uInvPeakScaleLoc, VideoColorPipelinePolicy.computeInvPeakScale(colorParams.hdrPeakNits))
+        GLES20.glUniform1f(uInvGammaLoc, VideoColorPipelinePolicy.computeInvOutputGamma(colorParams.gamma))
         GLES20.glUniform1i(uBypassColorLoc, if (colorParams.bypassColorPipeline) 1 else 0)
 
         GLES20.glUniform1i(uStereoLayoutLoc, stereoLayoutMode)
@@ -1502,18 +1617,18 @@ class VideoAmbientSurfaceTee private constructor(
         GLES20.glUniform2f(uRoiBoxTapStepLoc, roiBoxTapStepX, roiBoxTapStepY)
         GLES20.glUniform4f(uRoiClampBoundsLoc, roiClampMinU, roiClampMinV, roiClampMaxU, roiClampMaxV)
 
-        quadVertices.position(0)
+        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, quadVboId)
         GLES20.glEnableVertexAttribArray(aPosLoc)
-        GLES20.glVertexAttribPointer(aPosLoc, 2, GLES20.GL_FLOAT, false, 16, quadVertices)
+        GLES20.glVertexAttribPointer(aPosLoc, 2, GLES20.GL_FLOAT, false, 16, 0)
 
-        quadVertices.position(2)
         GLES20.glEnableVertexAttribArray(aUvLoc)
-        GLES20.glVertexAttribPointer(aUvLoc, 2, GLES20.GL_FLOAT, false, 16, quadVertices)
+        GLES20.glVertexAttribPointer(aUvLoc, 2, GLES20.GL_FLOAT, false, 16, 8)
 
         GLES20.glDrawArrays(GLES20.GL_TRIANGLE_STRIP, 0, 4)
 
         GLES20.glDisableVertexAttribArray(aPosLoc)
         GLES20.glDisableVertexAttribArray(aUvLoc)
+        GLES20.glBindBuffer(GLES20.GL_ARRAY_BUFFER, 0)
     }
 
     private fun destroyGlObjectsLocked() {
@@ -1553,6 +1668,10 @@ class VideoAmbientSurfaceTee private constructor(
             if (oesTexId != 0) {
                 GLES20.glDeleteTextures(1, intArrayOf(oesTexId), 0)
                 oesTexId = 0
+            }
+            if (quadVboId != 0) {
+                GLES20.glDeleteBuffers(1, intArrayOf(quadVboId), 0)
+                quadVboId = 0
             }
             if (programId != 0) {
                 GLES20.glDeleteProgram(programId)
@@ -1664,7 +1783,8 @@ class VideoAmbientSurfaceTee private constructor(
         const val STEREO_ROI_EYE_WIDTH = StereoDisparityAnalyzer.ROI_EYE_WIDTH
         const val STEREO_ROI_BYTES = StereoDisparityAnalyzer.ROI_RGBA_BYTES
         private const val EGL_WINDOW_ATTACH_MAX_ATTEMPTS = 4
-        private const val EGL_WINDOW_ATTACH_RETRY_DELAY_MS = 35L
+        private val EGL_WINDOW_ATTACH_RETRY_DELAYS_MS = longArrayOf(10L, 20L, 35L)
+        private const val CREATE_TIMEOUT_MS = 1_600L
         private const val MAX_CONSECUTIVE_SWAP_FAILURES = 3
         private const val SAMPLE_INTERVAL_NS = 250_000_000L
         private const val STEREO_AUTOFOCUS_INTERVAL_NS = 85_000_000L
@@ -1718,6 +1838,8 @@ class VideoAmbientSurfaceTee private constructor(
             uniform int uOutputMode;
             uniform vec4 uHdrParams;
             uniform float uGamma;
+            uniform float uInvPeakScale;
+            uniform float uInvGamma;
             uniform int uBypassColor;
             uniform int uStereoLayout;
             uniform vec2 uStereoShift;
@@ -1728,16 +1850,22 @@ class VideoAmbientSurfaceTee private constructor(
             varying vec2 vRawUv;
             varying vec2 vCroppedUv;
 
+            const mat3 BT2020_TO_709 = mat3(
+                 1.6604910, -0.1245505, -0.0181508,
+                -0.5876411,  1.1328999, -0.1005789,
+                -0.0728499, -0.0083494,  1.1187297
+            );
+
             vec3 pqEotfToNits(vec3 e) {
-                const float m1 = 0.1593017578125;
-                const float m2 = 78.84375;
+                const float invM1 = 1.0 / 0.1593017578125;
+                const float invM2 = 1.0 / 78.84375;
                 const float c1 = 0.8359375;
                 const float c2 = 18.8515625;
                 const float c3 = 18.6875;
-                vec3 p = pow(max(e, vec3(1e-7)), vec3(1.0 / m2));
+                vec3 p = pow(max(e, vec3(1e-7)), vec3(invM2));
                 vec3 num = max(p - vec3(c1), vec3(0.0));
                 vec3 den = max(vec3(c2) - vec3(c3) * p, vec3(1e-6));
-                return 10000.0 * pow(max(num / den, vec3(1e-7)), vec3(1.0 / m1));
+                return 10000.0 * pow(max(num / den, vec3(1e-7)), vec3(invM1));
             }
 
             vec3 nitsToPqOetf(vec3 nits) {
@@ -1746,7 +1874,7 @@ class VideoAmbientSurfaceTee private constructor(
                 const float c1 = 0.8359375;
                 const float c2 = 18.8515625;
                 const float c3 = 18.6875;
-                vec3 y = clamp(nits / 10000.0, 0.0, 1.0);
+                vec3 y = clamp(nits * 0.0001, 0.0, 1.0);
                 vec3 ym = pow(max(y, vec3(1e-7)), vec3(m1));
                 vec3 num = vec3(c1) + vec3(c2) * ym;
                 vec3 den = vec3(1.0) + vec3(c3) * ym;
@@ -1754,11 +1882,11 @@ class VideoAmbientSurfaceTee private constructor(
             }
 
             vec3 hlgInverseOetf(vec3 e) {
-                const float a = 0.17883277;
+                const float invA = 1.0 / 0.17883277;
                 const float b = 0.28466892;
                 const float c = 0.55991073;
-                vec3 low = (e * e) / 3.0;
-                vec3 high = (exp((e - vec3(c)) / a) + vec3(b)) / 12.0;
+                vec3 low = (e * e) * (1.0 / 3.0);
+                vec3 high = (exp((e - vec3(c)) * invA) + vec3(b)) * (1.0 / 12.0);
                 return mix(low, high, step(vec3(0.5), e));
             }
 
@@ -1773,9 +1901,10 @@ class VideoAmbientSurfaceTee private constructor(
             }
 
             vec3 linearToSrgb(vec3 lin) {
+                const float invSrgbGamma = 1.0 / 2.4;
                 vec3 c = clamp(lin, 0.0, 1.0);
                 vec3 low = c * 12.92;
-                vec3 high = 1.055 * pow(max(c, vec3(1e-7)), vec3(1.0 / 2.4)) - 0.055;
+                vec3 high = 1.055 * pow(max(c, vec3(1e-7)), vec3(invSrgbGamma)) - 0.055;
                 return mix(low, high, step(vec3(0.0031308), c));
             }
 
@@ -1784,13 +1913,13 @@ class VideoAmbientSurfaceTee private constructor(
 
                 // 分支 A：原生 10-bit PQ HDR 表面上的实时调色（不降级为 SDR）
                 if (uOutputMode == 1) {
-                    vec3 nits = pqEotfToNits(rgb) * max(uHdrParams.y, 0.05);
+                    vec3 nits = pqEotfToNits(rgb) * uHdrParams.y;
                     if (abs(uGamma - 1.0) > 0.002) {
-                        vec3 normNits = max(nits / 203.0, vec3(1e-7));
-                        nits = pow(normNits, vec3(1.0 / max(uGamma, 0.1))) * 203.0;
+                        vec3 normNits = max(nits * (1.0 / 203.0), vec3(1e-7));
+                        nits = pow(normNits, vec3(uInvGamma)) * 203.0;
                     }
                     if (abs(uHdrParams.z - 1.0) > 0.002) {
-                        vec3 normNits = max(nits / 36.0, vec3(1e-5));
+                        vec3 normNits = max(nits * (1.0 / 36.0), vec3(1e-5));
                         nits = pow(normNits, vec3(uHdrParams.z)) * 36.0;
                     }
                     if (abs(uHdrParams.w - 1.0) > 0.002) {
@@ -1802,12 +1931,12 @@ class VideoAmbientSurfaceTee private constructor(
 
                 // 分支 B：原生 10-bit HLG HDR 表面上的实时调色
                 if (uOutputMode == 2) {
-                    vec3 scene = hlgInverseOetf(rgb) * max(uHdrParams.y, 0.05);
+                    vec3 scene = hlgInverseOetf(rgb) * uHdrParams.y;
                     if (abs(uGamma - 1.0) > 0.002) {
-                        scene = pow(max(scene, vec3(1e-7)), vec3(1.0 / max(uGamma, 0.1)));
+                        scene = pow(max(scene, vec3(1e-7)), vec3(uInvGamma));
                     }
                     if (abs(uHdrParams.z - 1.0) > 0.002) {
-                        scene = pow(max(scene / 0.18, vec3(1e-5)), vec3(uHdrParams.z)) * 0.18;
+                        scene = pow(max(scene * (1.0 / 0.18), vec3(1e-5)), vec3(uHdrParams.z)) * 0.18;
                     }
                     if (abs(uHdrParams.w - 1.0) > 0.002) {
                         float luma2020 = dot(scene, vec3(0.2627, 0.6780, 0.0593));
@@ -1819,7 +1948,7 @@ class VideoAmbientSurfaceTee private constructor(
                 // 分支 C：8-bit sRGB 主屏或 16×10 / 256×64 采样 FBO —— 完整 HDR -> Rec.709 sRGB 色调映射
                 vec3 lin;
                 if (uTransferMode == 1) {
-                    lin = pqEotfToNits(rgb) / 160.0;
+                    lin = pqEotfToNits(rgb) * (1.0 / 160.0);
                 } else if (uTransferMode == 2) {
                     vec3 scene = hlgInverseOetf(rgb);
                     float ys = dot(scene, vec3(0.2627, 0.6780, 0.0593));
@@ -1829,13 +1958,8 @@ class VideoAmbientSurfaceTee private constructor(
                 }
 
                 if (uIsBt2020 > 0.5) {
-                    mat3 bt2020To709 = mat3(
-                         1.6604910, -0.1245505, -0.0181508,
-                        -0.5876411,  1.1328999, -0.1005789,
-                        -0.0728499, -0.0083494,  1.1187297
-                    );
                     float luma2020 = max(dot(lin, vec3(0.2627, 0.6780, 0.0593)), 0.0);
-                    vec3 lin709 = bt2020To709 * lin;
+                    vec3 lin709 = BT2020_TO_709 * lin;
                     float minCh = min(lin709.r, min(lin709.g, lin709.b));
                     if (minCh < 0.0) {
                         float t = luma2020 / max(luma2020 - minCh, 1e-5);
@@ -1844,13 +1968,12 @@ class VideoAmbientSurfaceTee private constructor(
                     lin = max(lin709, vec3(0.0));
                 }
 
-                lin *= max(uHdrParams.y, 0.05);
+                lin *= uHdrParams.y;
 
                 if (uTransferMode != 0) {
                     float luma = dot(lin, vec3(0.2126, 0.7152, 0.0722));
                     if (luma > 1e-6) {
-                        float peakNorm = clamp(uHdrParams.x / 1000.0, 0.30, 4.00);
-                        float adjLuma = luma / pow(peakNorm, 0.35);
+                        float adjLuma = luma * uInvPeakScale;
                         float ks = 0.55;
                         float mappedLuma = adjLuma;
                         if (adjLuma > ks) {
@@ -1873,7 +1996,7 @@ class VideoAmbientSurfaceTee private constructor(
                 vec3 srgb = linearToSrgb(lin);
 
                 if (abs(uGamma - 1.0) > 0.002) {
-                    srgb = pow(max(srgb, vec3(1e-7)), vec3(1.0 / max(uGamma, 0.1)));
+                    srgb = pow(max(srgb, vec3(1e-7)), vec3(uInvGamma));
                 }
                 if (abs(uHdrParams.z - 1.0) > 0.002) {
                     srgb = clamp((srgb - vec3(0.5)) * uHdrParams.z + vec3(0.5), 0.0, 1.0);
@@ -2000,13 +2123,153 @@ class VideoAmbientSurfaceTee private constructor(
                     latch.countDown()
                 }
             }
-            val finished = runCatching { latch.await(1_600L, TimeUnit.MILLISECONDS) }.getOrDefault(false)
+            val finished = runCatching { latch.await(CREATE_TIMEOUT_MS, TimeUnit.MILLISECONDS) }.getOrDefault(false)
             if (!finished || !ok || tee.inputSurface?.isValid != true) {
                 Log.w(TAG, "create() failed: finished=$finished ok=$ok")
                 tee.releaseBlocking()
                 return null
             }
             return tee
+        }
+
+        /**
+         * 非阻塞回调创建接口：在专用 GL 工作线程完成 EGL/Shader/VBO/FBO 初始化后通过 [onReady] 回调返回；
+         * 初始化失败时自动异步释放资源并回调 `onReady(null)`。
+         */
+        fun createAsync(
+            rawOutputSurface: Surface,
+            initialStereoLayout: StereoLayout,
+            initialDetectedColor: DetectedVideoColorInfo = DetectedVideoColorInfo(),
+            initialUserConfig: VideoColorConfig = VideoColorConfig(),
+            initialAmbientSamplingEnabled: Boolean = true,
+            onSampledRgbaFrame: (rgbaBottomUp: ByteArray, width: Int, height: Int) -> Unit,
+            onFrameDataSpaceDetected: ((DetectedVideoColorInfo) -> Unit)? = null,
+            onFatalGlError: (() -> Unit)? = null,
+            onStereoRuntimeSnapshot: ((VrStereoRuntimeSnapshot) -> Unit)? = null,
+            onReady: (VideoAmbientSurfaceTee?) -> Unit
+        ) {
+            if (!rawOutputSurface.isValid) {
+                onReady(null)
+                return
+            }
+            val thread = HandlerThread("VideoAmbientTee", Process.THREAD_PRIORITY_DISPLAY).apply {
+                start()
+            }
+            val handler = Handler(thread.looper)
+            val tee = VideoAmbientSurfaceTee(
+                rawOutputSurface = rawOutputSurface,
+                workerThread = thread,
+                workerHandler = handler,
+                stereoLayoutRef = AtomicReference(initialStereoLayout),
+                engineColorRef = AtomicReference(initialDetectedColor),
+                userConfigRef = AtomicReference(initialUserConfig.clamped()),
+                ambientSamplingEnabled = AtomicBoolean(initialAmbientSamplingEnabled),
+                onSampledRgbaFrame = onSampledRgbaFrame,
+                onFrameDataSpaceDetected = onFrameDataSpaceDetected,
+                onFatalGlError = onFatalGlError,
+                onStereoRuntimeSnapshot = onStereoRuntimeSnapshot
+            )
+            val posted = handler.post {
+                val ok = tee.initOnWorkerThread()
+                val valid = ok && tee.inputSurface?.isValid == true && !tee.released.get()
+                if (valid) {
+                    onReady(tee)
+                } else {
+                    Log.w(TAG, "createAsync() failed: ok=$ok")
+                    tee.releaseAsync()
+                    onReady(null)
+                }
+            }
+            if (!posted) {
+                Log.w(TAG, "createAsync() failed to post init task")
+                tee.releaseAsync()
+                onReady(null)
+            }
+        }
+
+        /**
+         * 协程挂起式异步创建接口（在 `Dispatchers.IO` 启动工作线程并挂起等待 GL 线程初始化，主线程 0 阻塞）：
+         * - 若协程在初始化完成前被取消或超出 [timeoutMs] 超时，立即自动触发 [releaseAsync] 销毁刚创建的 EGL/Surface，绝不泄漏。
+         */
+        suspend fun createSuspending(
+            rawOutputSurface: Surface,
+            initialStereoLayout: StereoLayout,
+            initialDetectedColor: DetectedVideoColorInfo = DetectedVideoColorInfo(),
+            initialUserConfig: VideoColorConfig = VideoColorConfig(),
+            initialAmbientSamplingEnabled: Boolean = true,
+            onSampledRgbaFrame: (rgbaBottomUp: ByteArray, width: Int, height: Int) -> Unit,
+            onFrameDataSpaceDetected: ((DetectedVideoColorInfo) -> Unit)? = null,
+            onFatalGlError: (() -> Unit)? = null,
+            onStereoRuntimeSnapshot: ((VrStereoRuntimeSnapshot) -> Unit)? = null,
+            timeoutMs: Long = CREATE_TIMEOUT_MS
+        ): VideoAmbientSurfaceTee? = withContext(Dispatchers.IO) {
+            if (!rawOutputSurface.isValid) return@withContext null
+            var createdTee: VideoAmbientSurfaceTee? = null
+            try {
+                createdTee = withTimeoutOrNull(timeoutMs) {
+                    suspendCancellableCoroutine<VideoAmbientSurfaceTee?> { cont ->
+                        val delivered = AtomicBoolean(false)
+                        val thread = HandlerThread("VideoAmbientTee", Process.THREAD_PRIORITY_DISPLAY).apply {
+                            start()
+                        }
+                        val handler = Handler(thread.looper)
+                        val tee = VideoAmbientSurfaceTee(
+                            rawOutputSurface = rawOutputSurface,
+                            workerThread = thread,
+                            workerHandler = handler,
+                            stereoLayoutRef = AtomicReference(initialStereoLayout),
+                            engineColorRef = AtomicReference(initialDetectedColor),
+                            userConfigRef = AtomicReference(initialUserConfig.clamped()),
+                            ambientSamplingEnabled = AtomicBoolean(initialAmbientSamplingEnabled),
+                            onSampledRgbaFrame = onSampledRgbaFrame,
+                            onFrameDataSpaceDetected = onFrameDataSpaceDetected,
+                            onFatalGlError = onFatalGlError,
+                            onStereoRuntimeSnapshot = onStereoRuntimeSnapshot
+                        )
+                        cont.invokeOnCancellation {
+                            if (delivered.compareAndSet(false, true)) {
+                                tee.releaseAsync()
+                            }
+                        }
+                        val posted = handler.post {
+                            if (tee.released.get() || delivered.get()) {
+                                tee.releaseAsync()
+                                return@post
+                            }
+                            val ok = tee.initOnWorkerThread()
+                            val valid = ok && tee.inputSurface?.isValid == true && !tee.released.get()
+                            if (valid && delivered.compareAndSet(false, true)) {
+                                cont.resume(tee) { _, valueToRelease, _ ->
+                                    valueToRelease.releaseAsync()
+                                }
+                            } else {
+                                if (!valid) {
+                                    Log.w(TAG, "createSuspending() failed: ok=$ok")
+                                }
+                                tee.releaseAsync()
+                                if (delivered.compareAndSet(false, true)) {
+                                    cont.resume(null)
+                                }
+                            }
+                        }
+                        if (!posted) {
+                            Log.w(TAG, "createSuspending() failed to post init task")
+                            tee.releaseAsync()
+                            if (delivered.compareAndSet(false, true)) {
+                                cont.resume(null)
+                            }
+                        }
+                    }
+                }
+                if (createdTee != null && !currentCoroutineContext().isActive) {
+                    createdTee.releaseAsync()
+                    return@withContext null
+                }
+                createdTee
+            } catch (cancel: CancellationException) {
+                createdTee?.releaseAsync()
+                throw cancel
+            }
         }
     }
 }

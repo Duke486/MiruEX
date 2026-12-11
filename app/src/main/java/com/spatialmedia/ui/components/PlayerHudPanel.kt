@@ -160,11 +160,21 @@ private val ASPECT_OPTIONS = listOf(
     AspectOption("9:16 竖屏", VideoAspectOverride.RATIO_9_16)
 )
 
+private val HudCapsuleShape = RoundedCornerShape(30.dp)
+private val HudCapsuleBorder = BorderStroke(1.dp, SpatialPalette.GlassRimBrush)
+private val QuickFeedbackBorder = BorderStroke(0.95.dp, SpatialPalette.GlassRimBrush)
+private val VolumeBadgeBorder = BorderStroke(0.75.dp, SpatialPalette.BadgeGlassBorder)
+private val FormatBadgeBorder = BorderStroke(0.7.dp, SpatialPalette.BadgeGlassBorder)
+private val MicroScrubShape = RoundedCornerShape(28.dp)
+private val MicroScrubBorder = BorderStroke(1.1.dp, SpatialPalette.GlassRimBrush)
+
 /**
- * Apple visionOS 极简悬浮播控底栏（912dp × 164dp @ 800 dp/m，零透明死区）：
- * - 优先呈现 4XVR 风格长按摇杆微进度预览胶囊；
+ * 极简悬浮播控底栏（912dp × 164dp @ 800 dp/m，零透明死区）：
+ * - 优先呈现长按摇杆微进度预览胶囊；
  * - 主控胶囊克制呼吸、对称均衡：顶行仅留核心片名与状态，底行左右对称留白，
- *   右侧精简为「音轨字幕」「画面」「选集/队列」三枚短标签触发胶囊，杜绝拥挤感。
+ *   右侧精简为「音轨字幕」「画面」「选集/队列」三枚短标签触发胶囊，杜绝拥挤感；
+ * - 500ms 高频播放进度与拖动状态严格隔离于 [PlaybackTimelineSection] / [QuickFeedbackTimeText]，
+ *   配合可选的进度 Provider lambda，彻底避免整棵播控树 2Hz 重复重组。
  */
 @Composable
 fun PlayerHudPanel(
@@ -183,6 +193,9 @@ fun PlayerHudPanel(
     hasPreviousEpisode: Boolean = false,
     hasNextEpisode: Boolean = false,
     @Suppress("UNUSED_PARAMETER") onSelectEnvironment: (EnvironmentMode) -> Unit = {},
+    positionMsProvider: () -> Long = { playerState.positionMs },
+    durationMsProvider: () -> Long = { playerState.durationMs },
+    bufferedPositionMsProvider: () -> Long = { 0L },
     modifier: Modifier = Modifier
 ) {
     if (!playerState.isActive) {
@@ -190,29 +203,12 @@ fun PlayerHudPanel(
         return
     }
 
-    val activePlaybackKey = playerState.activeSpec?.let {
-        "${it.itemId}:${it.mediaSourceId}:${it.playSessionId}"
+    val activePlaybackKey = remember(playerState.activeSpec) {
+        playerState.activeSpec?.let {
+            "${it.itemId}:${it.mediaSourceId}:${it.playSessionId}"
+        }
     }
-    var isScrubbing by remember(
-        activePlaybackKey,
-        cinemaState.playerHudVisible,
-        cinemaState.playerHudLocked,
-        cinemaState.microScrubState.isActive
-    ) { mutableStateOf(false) }
-    var scrubPositionMs by remember(
-        activePlaybackKey,
-        cinemaState.playerHudVisible,
-        cinemaState.playerHudLocked,
-        cinemaState.microScrubState.isActive
-    ) { mutableFloatStateOf(0f) }
     val handMode = cinemaState.isHandTrackingActive
-
-    val durationMs = playerState.durationMs.coerceAtLeast(1L)
-    val displayPosMs = if (isScrubbing) {
-        scrubPositionMs.toLong()
-    } else {
-        playerState.positionMs.coerceIn(0L, durationMs)
-    }
 
     Box(
         modifier = modifier
@@ -220,7 +216,7 @@ fun PlayerHudPanel(
             .padding(horizontal = 10.dp, vertical = 4.dp),
         contentAlignment = Alignment.BottomCenter
     ) {
-        // 情形 0（最高优先级）：4XVR 长按摇杆微进度预览胶囊
+        // 情形 0（最高优先级）：长按摇杆微进度预览胶囊
         if (cinemaState.microScrubState.isActive) {
             Box(
                 modifier = Modifier.fillMaxSize(),
@@ -237,8 +233,8 @@ fun PlayerHudPanel(
             if (!feedback.isNullOrBlank()) {
                 QuickFeedbackCapsule(
                     text = feedback,
-                    positionMs = displayPosMs,
-                    durationMs = playerState.durationMs,
+                    positionMsProvider = positionMsProvider,
+                    durationMsProvider = durationMsProvider,
                     volumePercent = playerState.volumePercent,
                     handMode = handMode
                 )
@@ -255,12 +251,14 @@ fun PlayerHudPanel(
             return@Box
         }
 
-        // 情形 3：Apple visionOS 烟熏玻璃主控胶囊（手追模式保持同 3 行布局，放大命中目标与进度条）
+        // 情形 3：烟熏玻璃主控胶囊（手追模式保持同 3 行布局，放大命中目标与进度条）
+        val baseLabelSmall = MaterialTheme.typography.labelSmall
+        val quickHintStyle = remember(baseLabelSmall) { tabularNumberStyle(baseLabelSmall) }
         Surface(
             modifier = Modifier.fillMaxWidth(),
-            shape = RoundedCornerShape(30.dp),
+            shape = HudCapsuleShape,
             color = Color.Transparent,
-            border = BorderStroke(1.dp, SpatialPalette.GlassRimBrush)
+            border = HudCapsuleBorder
         ) {
             Column(
                 modifier = Modifier
@@ -309,13 +307,18 @@ fun PlayerHudPanel(
                         if (!quickHint.isNullOrBlank()) {
                             Text(
                                 text = "· $quickHint",
-                                style = tabularNumberStyle(MaterialTheme.typography.labelSmall),
+                                style = quickHintStyle,
                                 color = SpatialPalette.TextSecondary,
                                 maxLines = 1,
                                 overflow = TextOverflow.Ellipsis
                             )
                         } else {
-                            InlinePlaybackAlert(playerState = playerState)
+                            InlinePlaybackAlert(
+                                isRecoveringExpiredLink = playerState.isRecoveringExpiredLink,
+                                errorMessage = playerState.errorMessage,
+                                isBuffering = playerState.isBuffering,
+                                playbackStatusDetail = playerState.playbackStatusDetail
+                            )
                         }
                     }
 
@@ -332,67 +335,16 @@ fun PlayerHudPanel(
                     )
                 }
 
-                // 中行：等宽时间 + 纯白流光进度滑条（手追模式升级为 44dp 大命中区 + 10dp 粗轨 + 24/28dp 大滑块）
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(10.dp)
-                ) {
-                    Text(
-                        text = formatTimeMs(displayPosMs),
-                        fontSize = if (handMode) 15.sp else 13.sp,
-                        fontWeight = FontWeight.Medium,
-                        color = SpatialPalette.TextPrimary,
-                        style = tabularNumberStyle(MaterialTheme.typography.labelMedium)
-                    )
-                    if (handMode) {
-                        HandTrackingProgressSlider(
-                            value = displayPosMs.toFloat(),
-                            valueRange = 0f..durationMs.toFloat(),
-                            isScrubbing = isScrubbing,
-                            onValueChange = { value ->
-                                isScrubbing = true
-                                scrubPositionMs = value
-                                onUserInteract()
-                            },
-                            onValueChangeFinished = {
-                                isScrubbing = false
-                                onSeekTo(scrubPositionMs.toLong())
-                            },
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(44.dp)
-                        )
-                    } else {
-                        Slider(
-                            value = displayPosMs.toFloat(),
-                            onValueChange = { value ->
-                                isScrubbing = true
-                                scrubPositionMs = value
-                                onUserInteract()
-                            },
-                            onValueChangeFinished = {
-                                isScrubbing = false
-                                onSeekTo(scrubPositionMs.toLong())
-                            },
-                            valueRange = 0f..durationMs.toFloat(),
-                            modifier = Modifier
-                                .weight(1f)
-                                .height(24.dp),
-                            colors = SliderDefaults.colors(
-                                thumbColor = Color.White,
-                                activeTrackColor = SpatialPalette.ProgressActive,
-                                inactiveTrackColor = SpatialPalette.ProgressTrack
-                            )
-                        )
-                    }
-                    Text(
-                        text = formatTimeMs(playerState.durationMs),
-                        fontSize = if (handMode) 15.sp else 13.sp,
-                        color = SpatialPalette.TextSecondary,
-                        style = tabularNumberStyle(MaterialTheme.typography.labelMedium)
-                    )
-                }
+                // 中行：独立隔离的等宽时间与进度滑条子树（仅本段响应 500ms 时钟与拖动）
+                PlaybackTimelineSection(
+                    activePlaybackKey = activePlaybackKey,
+                    handMode = handMode,
+                    positionMsProvider = positionMsProvider,
+                    durationMsProvider = durationMsProvider,
+                    bufferedPositionMsProvider = bufferedPositionMsProvider,
+                    onSeekTo = onSeekTo,
+                    onUserInteract = onUserInteract
+                )
 
                 // 底行：左（环境速切）— 中（上一集/上一个 · 纯白大圆播停 · 下一集/下一个）— 右（音轨字幕 · 画面 · 选集/队列）
                 val hasQueue = cinemaState.playbackQueue.isNotEmpty()
@@ -535,8 +487,118 @@ fun PlayerHudPanel(
 }
 
 /**
+ * 隔离 500ms 高频播放时钟与拖动状态的时间轴子树：
+ * - 仅在本 Composable 内部调用 [positionMsProvider] / [durationMsProvider] / [bufferedPositionMsProvider]，
+ *   将高频状态读取边界收口到最小子树，避免顶行与底行静态播控控件随 2Hz 时钟整树重组；
+ * - 按整秒缓存 `formatTimeMs` 字符串，减少半秒刻度上的 `Formatter` 临时对象分配。
+ */
+@Composable
+private fun PlaybackTimelineSection(
+    activePlaybackKey: String?,
+    handMode: Boolean,
+    positionMsProvider: () -> Long,
+    durationMsProvider: () -> Long,
+    bufferedPositionMsProvider: () -> Long,
+    onSeekTo: (Long) -> Unit,
+    onUserInteract: () -> Unit
+) {
+    var isScrubbing by remember(activePlaybackKey) { mutableStateOf(false) }
+    var scrubPositionMs by remember(activePlaybackKey) { mutableFloatStateOf(0f) }
+
+    val currentOnSeekTo by rememberUpdatedState(onSeekTo)
+    val currentOnUserInteract by rememberUpdatedState(onUserInteract)
+
+    val rawDurationMs = durationMsProvider()
+    val safeDurationMs = rawDurationMs.coerceAtLeast(1L)
+    val displayPosMs = if (isScrubbing) {
+        scrubPositionMs.toLong().coerceIn(0L, safeDurationMs)
+    } else {
+        positionMsProvider().coerceIn(0L, safeDurationMs)
+    }
+    val bufferedPosMs = bufferedPositionMsProvider().coerceIn(0L, safeDurationMs)
+    val bufferedFraction = if (bufferedPosMs > 0L) {
+        (bufferedPosMs.toFloat() / safeDurationMs.toFloat()).coerceIn(0f, 1f)
+    } else {
+        0f
+    }
+
+    val displaySec = displayPosMs / 1000L
+    val durationSec = rawDurationMs.coerceAtLeast(0L) / 1000L
+    val displayTimeText = remember(displaySec) { formatTimeMs(displaySec * 1000L) }
+    val durationTimeText = remember(durationSec) { formatTimeMs(durationSec * 1000L) }
+    val valueRange = remember(safeDurationMs) { 0f..safeDurationMs.toFloat() }
+
+    val baseLabelMedium = MaterialTheme.typography.labelMedium
+    val timeTextStyle = remember(baseLabelMedium) { tabularNumberStyle(baseLabelMedium) }
+    val sliderColors = SliderDefaults.colors(
+        thumbColor = Color.White,
+        activeTrackColor = SpatialPalette.ProgressActive,
+        inactiveTrackColor = SpatialPalette.ProgressTrack
+    )
+
+    val handleValueChange: (Float) -> Unit = remember(activePlaybackKey) {
+        { value ->
+            isScrubbing = true
+            scrubPositionMs = value
+            currentOnUserInteract()
+        }
+    }
+    val handleValueChangeFinished: () -> Unit = remember(activePlaybackKey) {
+        {
+            isScrubbing = false
+            currentOnSeekTo(scrubPositionMs.toLong())
+        }
+    }
+
+    // 中行：等宽时间 + 纯白流光进度滑条（手追模式升级为 44dp 大命中区 + 10dp 粗轨 + 24/28dp 大滑块）
+    Row(
+        modifier = Modifier.fillMaxWidth(),
+        verticalAlignment = Alignment.CenterVertically,
+        horizontalArrangement = Arrangement.spacedBy(10.dp)
+    ) {
+        Text(
+            text = displayTimeText,
+            fontSize = if (handMode) 15.sp else 13.sp,
+            fontWeight = FontWeight.Medium,
+            color = SpatialPalette.TextPrimary,
+            style = timeTextStyle
+        )
+        if (handMode) {
+            HandTrackingProgressSlider(
+                value = displayPosMs.toFloat(),
+                valueRange = valueRange,
+                bufferedFraction = bufferedFraction,
+                isScrubbing = isScrubbing,
+                onValueChange = handleValueChange,
+                onValueChangeFinished = handleValueChangeFinished,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(44.dp)
+            )
+        } else {
+            Slider(
+                value = displayPosMs.toFloat(),
+                onValueChange = handleValueChange,
+                onValueChangeFinished = handleValueChangeFinished,
+                valueRange = valueRange,
+                modifier = Modifier
+                    .weight(1f)
+                    .height(24.dp),
+                colors = sliderColors
+            )
+        }
+        Text(
+            text = durationTimeText,
+            fontSize = if (handMode) 15.sp else 13.sp,
+            color = SpatialPalette.TextSecondary,
+            style = timeTextStyle
+        )
+    }
+}
+
+/**
  * 独立悬浮播控面板与自动连播倒计时面板（`panel_player_drawer`，912dp × 432dp @ 800 dp/m）：
- * - 音轨与字幕采用 Apple TV+ / Infuse Pro 风格双栏独立竖向滚动清单，再多音轨/字幕均完整清晰呈现；
+ * - 音轨与字幕采用双栏独立竖向滚动清单，再多音轨/字幕均完整清晰呈现；
  * - 画面设置按「银幕与环境」「格式与比例」双页渐进披露，零横向溢出、零选项墙；
  * - 选集与队列升级为双列竖向网格，一屏呈现 10 项并支持手柄摇杆顺滑上下滚动。
  */
@@ -2392,7 +2454,7 @@ private fun SpatialInspectorSheet(
                 .fillMaxSize()
                 .background(SpatialPalette.ModalGlassBrush)
         ) {
-            // 顶部柔和镜面高光，营造 Apple visionOS 玻璃层次
+            // 顶部柔和镜面高光，营造空间玻璃层次
             Box(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -2877,7 +2939,7 @@ private fun QueueGridItemCard(
 }
 
 /**
- * 极简 visionOS 竖向磨砂滚动条（纯绘制期零额外排版开销，仅在内容溢出可滚时浮现）。
+ * 极简竖向磨砂滚动条（纯绘制期零额外排版开销，仅在内容溢出可滚时浮现）。
  */
 private fun Modifier.verticalGlassScrollbar(
     state: LazyListState,
@@ -2919,7 +2981,7 @@ private fun Modifier.verticalGlassScrollbar(
 }
 
 /**
- * 网格用极简 visionOS 竖向磨砂滚动条（仅在内容超过一屏时显示）。
+ * 网格用极简竖向磨砂滚动条（仅在内容超过一屏时显示）。
  */
 private fun Modifier.verticalGridGlassScrollbar(
     state: LazyGridState,
@@ -2961,7 +3023,7 @@ private fun Modifier.verticalGridGlassScrollbar(
 }
 
 /**
- * 4XVR 风格微进度悬浮胶囊：
+ * 长按摇杆微进度悬浮胶囊：
  * - 行 1：等宽粗体偏移徽标（`+01:45` 天空亮白 / `-00:35` 暖琥珀白）+ `起点 → 目标时间` + `/ 总时长`；
  * - 行 2：自定义 `6.dp` 极简微进度条（底轨 + 起点至目标高亮偏移段 + 起点竖标 + 目标发光圆点）。
  */
@@ -2971,16 +3033,31 @@ private fun MicroScrubCapsule(
 ) {
     val isForward = microScrub.deltaMs >= 0L
     val deltaColor = if (isForward) SpatialPalette.MicroScrubForward else SpatialPalette.MicroScrubBackward
-    val deltaLabel = formatMicroScrubDelta(microScrub.deltaMs)
+    val deltaSec = microScrub.deltaMs / 1000L
+    val originSec = microScrub.originPositionMs.coerceAtLeast(0L) / 1000L
+    val targetSec = microScrub.targetPositionMs.coerceAtLeast(0L) / 1000L
+    val durationSec = microScrub.durationMs.coerceAtLeast(0L) / 1000L
+    val deltaLabel = remember(isForward, deltaSec) { formatMicroScrubDelta(microScrub.deltaMs) }
+    val rangeLabel = remember(originSec, targetSec) {
+        "${formatTimeMs(originSec * 1000L)}  →  ${formatTimeMs(targetSec * 1000L)}"
+    }
+    val durationLabel = remember(durationSec) { "/ ${formatTimeMs(durationSec * 1000L)}" }
     val safeDuration = microScrub.durationMs.coerceAtLeast(1L).toFloat()
     val originFraction = (microScrub.originPositionMs.toFloat() / safeDuration).coerceIn(0f, 1f)
     val targetFraction = (microScrub.targetPositionMs.toFloat() / safeDuration).coerceIn(0f, 1f)
 
+    val baseTitleLarge = MaterialTheme.typography.titleLarge
+    val baseLabelLarge = MaterialTheme.typography.labelLarge
+    val baseLabelMedium = MaterialTheme.typography.labelMedium
+    val titleLargeStyle = remember(baseTitleLarge) { tabularNumberStyle(baseTitleLarge) }
+    val labelLargeStyle = remember(baseLabelLarge) { tabularNumberStyle(baseLabelLarge) }
+    val labelMediumStyle = remember(baseLabelMedium) { tabularNumberStyle(baseLabelMedium) }
+
     Surface(
         modifier = Modifier.width(560.dp),
-        shape = RoundedCornerShape(28.dp),
+        shape = MicroScrubShape,
         color = Color.Transparent,
-        border = BorderStroke(1.1.dp, SpatialPalette.GlassRimBrush)
+        border = MicroScrubBorder
     ) {
         Column(
             modifier = Modifier
@@ -3000,22 +3077,22 @@ private fun MicroScrubCapsule(
                     lineHeight = 24.sp,
                     fontWeight = FontWeight.Bold,
                     color = deltaColor,
-                    style = tabularNumberStyle(MaterialTheme.typography.titleLarge)
+                    style = titleLargeStyle
                 )
 
                 Text(
-                    text = "${formatTimeMs(microScrub.originPositionMs)}  →  ${formatTimeMs(microScrub.targetPositionMs)}",
+                    text = rangeLabel,
                     fontSize = 14.5.sp,
                     fontWeight = FontWeight.SemiBold,
                     color = SpatialPalette.TextPrimary,
-                    style = tabularNumberStyle(MaterialTheme.typography.labelLarge)
+                    style = labelLargeStyle
                 )
 
                 Text(
-                    text = "/ ${formatTimeMs(microScrub.durationMs)}",
+                    text = durationLabel,
                     fontSize = 13.sp,
                     color = SpatialPalette.TextMuted,
-                    style = tabularNumberStyle(MaterialTheme.typography.labelMedium)
+                    style = labelMediumStyle
                 )
             }
 
@@ -3102,6 +3179,7 @@ private fun formatMicroScrubDelta(deltaMs: Long): String {
 private fun HandTrackingProgressSlider(
     value: Float,
     valueRange: ClosedFloatingPointRange<Float>,
+    bufferedFraction: Float = 0f,
     isScrubbing: Boolean,
     onValueChange: (Float) -> Unit,
     onValueChangeFinished: () -> Unit,
@@ -3161,6 +3239,7 @@ private fun HandTrackingProgressSlider(
                 val corner = CornerRadius(trackHeightPx / 2f, trackHeightPx / 2f)
                 val glowCorner = CornerRadius(glowHeightPx / 2f, glowHeightPx / 2f)
                 val activeWidth = (size.width * fraction).coerceIn(0f, size.width)
+                val bufferedWidth = (size.width * bufferedFraction.coerceIn(0f, 1f)).coerceIn(0f, size.width)
 
                 drawRoundRect(
                     color = SpatialPalette.ProgressTrack,
@@ -3168,6 +3247,14 @@ private fun HandTrackingProgressSlider(
                     size = Size(size.width, trackHeightPx),
                     cornerRadius = corner
                 )
+                if (bufferedWidth > activeWidth) {
+                    drawRoundRect(
+                        color = Color(0x40FFFFFF),
+                        topLeft = Offset(0f, topY),
+                        size = Size(bufferedWidth, trackHeightPx),
+                        cornerRadius = corner
+                    )
+                }
                 if (activeWidth > 0f) {
                     drawRoundRect(
                         color = if (isScrubbing) Color(0x4DFFFFFF) else Color(0x2EFFFFFF),
@@ -3248,10 +3335,12 @@ private fun VolumeStatusBadge(
     handMode: Boolean = false
 ) {
     val clamped = volumePercent.coerceIn(0, 100)
+    val baseLabelSmall = MaterialTheme.typography.labelSmall
+    val labelSmallStyle = remember(baseLabelSmall) { tabularNumberStyle(baseLabelSmall) }
     Surface(
         shape = SpatialPalette.PillShape,
         color = SpatialPalette.BadgeGlassBg,
-        border = BorderStroke(0.75.dp, SpatialPalette.BadgeGlassBorder)
+        border = VolumeBadgeBorder
     ) {
         Row(
             modifier = Modifier.padding(
@@ -3269,7 +3358,7 @@ private fun VolumeStatusBadge(
             )
             Text(
                 text = "$clamped%",
-                style = tabularNumberStyle(MaterialTheme.typography.labelSmall),
+                style = labelSmallStyle,
                 fontSize = if (handMode) 12.5.sp else 11.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = SpatialPalette.TextPrimary
@@ -3557,9 +3646,14 @@ private fun NextEpisodeCountdownCard(
 }
 
 @Composable
-private fun InlinePlaybackAlert(playerState: PlayerUiState) {
+private fun InlinePlaybackAlert(
+    isRecoveringExpiredLink: Boolean,
+    errorMessage: String?,
+    isBuffering: Boolean,
+    playbackStatusDetail: String?
+) {
     when {
-        playerState.isRecoveringExpiredLink -> {
+        isRecoveringExpiredLink -> {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp)
@@ -3570,7 +3664,7 @@ private fun InlinePlaybackAlert(playerState: PlayerUiState) {
                     color = SpatialPalette.WarningAmber
                 )
                 Text(
-                    text = playerState.playbackStatusDetail?.takeIf { it.isNotBlank() }
+                    text = playbackStatusDetail?.takeIf { it.isNotBlank() }
                         ?: "自动续链中...",
                     fontSize = 12.sp,
                     color = SpatialPalette.WarningAmber,
@@ -3579,16 +3673,18 @@ private fun InlinePlaybackAlert(playerState: PlayerUiState) {
                 )
             }
         }
-        !playerState.errorMessage.isNullOrBlank() -> {
+        !errorMessage.isNullOrBlank() -> {
             Text(
-                text = "· ${playerState.errorMessage}",
+                text = "· $errorMessage",
                 fontSize = 12.sp,
                 color = SpatialPalette.DangerRose,
                 maxLines = 1,
                 overflow = TextOverflow.Ellipsis
             )
         }
-        playerState.isBuffering -> {
+        isBuffering -> {
+            val baseLabelSmall = MaterialTheme.typography.labelSmall
+            val statusStyle = remember(baseLabelSmall) { tabularNumberStyle(baseLabelSmall) }
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(5.dp)
@@ -3599,9 +3695,9 @@ private fun InlinePlaybackAlert(playerState: PlayerUiState) {
                     color = SpatialPalette.TextPrimary
                 )
                 Text(
-                    text = playerState.playbackStatusDetail?.takeIf { it.isNotBlank() }
+                    text = playbackStatusDetail?.takeIf { it.isNotBlank() }
                         ?: "缓冲中...",
-                    style = tabularNumberStyle(MaterialTheme.typography.labelSmall),
+                    style = statusStyle,
                     color = SpatialPalette.TextSecondary,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis
@@ -3614,16 +3710,20 @@ private fun InlinePlaybackAlert(playerState: PlayerUiState) {
 @Composable
 private fun QuickFeedbackCapsule(
     text: String,
-    positionMs: Long,
-    durationMs: Long,
+    positionMsProvider: () -> Long,
+    durationMsProvider: () -> Long,
     volumePercent: Int,
     handMode: Boolean = false
 ) {
-    val isVolumeFeedback = text.startsWith("音量") || text.startsWith("微手势 音量")
+    val isVolumeFeedback = remember(text) {
+        text.startsWith("音量") || text.startsWith("微手势 音量")
+    }
+    val baseLabelLarge = MaterialTheme.typography.labelLarge
+    val labelLargeStyle = remember(baseLabelLarge) { tabularNumberStyle(baseLabelLarge) }
     Surface(
         shape = SpatialPalette.PillShape,
         color = Color.Transparent,
-        border = BorderStroke(0.95.dp, SpatialPalette.GlassRimBrush)
+        border = QuickFeedbackBorder
     ) {
         Row(
             modifier = Modifier
@@ -3648,7 +3748,7 @@ private fun QuickFeedbackCapsule(
                 fontSize = if (handMode) 15.sp else 14.sp,
                 fontWeight = FontWeight.SemiBold,
                 color = SpatialPalette.TextPrimary,
-                style = tabularNumberStyle(MaterialTheme.typography.labelLarge)
+                style = labelLargeStyle
             )
             if (isVolumeFeedback) {
                 LinearProgressIndicator(
@@ -3660,16 +3760,39 @@ private fun QuickFeedbackCapsule(
                     color = SpatialPalette.ProgressActive,
                     trackColor = SpatialPalette.ProgressTrack
                 )
-            } else if (durationMs > 0L) {
-                Text(
-                    text = "${formatTimeMs(positionMs)} / ${formatTimeMs(durationMs)}",
-                    fontSize = if (handMode) 14.sp else 13.sp,
-                    color = SpatialPalette.TextSecondary,
-                    style = tabularNumberStyle(MaterialTheme.typography.labelMedium)
+            } else {
+                QuickFeedbackTimeText(
+                    positionMsProvider = positionMsProvider,
+                    durationMsProvider = durationMsProvider,
+                    handMode = handMode
                 )
             }
         }
     }
+}
+
+@Composable
+private fun QuickFeedbackTimeText(
+    positionMsProvider: () -> Long,
+    durationMsProvider: () -> Long,
+    handMode: Boolean
+) {
+    val durationMs = durationMsProvider()
+    if (durationMs <= 0L) return
+    val positionMs = positionMsProvider().coerceIn(0L, durationMs)
+    val posSec = positionMs / 1000L
+    val durSec = durationMs / 1000L
+    val timeText = remember(posSec, durSec) {
+        "${formatTimeMs(posSec * 1000L)} / ${formatTimeMs(durSec * 1000L)}"
+    }
+    val baseLabelMedium = MaterialTheme.typography.labelMedium
+    val timeStyle = remember(baseLabelMedium) { tabularNumberStyle(baseLabelMedium) }
+    Text(
+        text = timeText,
+        fontSize = if (handMode) 14.sp else 13.sp,
+        color = SpatialPalette.TextSecondary,
+        style = timeStyle
+    )
 }
 
 @Composable
@@ -3730,26 +3853,28 @@ private fun FormatStatusBadge(
     format: VideoFormatSpec,
     handMode: Boolean = false
 ) {
-    val label = buildString {
-        append(
-            when (format.projection) {
-                VideoProjection.CURVED_2D -> "微曲面"
-                VideoProjection.FLAT_2D -> "平面"
-                VideoProjection.VR180 -> "VR180"
-                VideoProjection.VR360 -> "VR360"
+    val label = remember(format) {
+        buildString {
+            append(
+                when (format.projection) {
+                    VideoProjection.CURVED_2D -> "微曲面"
+                    VideoProjection.FLAT_2D -> "平面"
+                    VideoProjection.VR180 -> "VR180"
+                    VideoProjection.VR360 -> "VR360"
+                }
+            )
+            when (format.stereoLayout) {
+                StereoLayout.SIDE_BY_SIDE -> append(" · 3D左右")
+                StereoLayout.TOP_BOTTOM -> append(" · 3D上下")
+                StereoLayout.MONO -> Unit
             }
-        )
-        when (format.stereoLayout) {
-            StereoLayout.SIDE_BY_SIDE -> append(" · 3D左右")
-            StereoLayout.TOP_BOTTOM -> append(" · 3D上下")
-            StereoLayout.MONO -> Unit
         }
     }
 
     Surface(
         shape = SpatialPalette.PillShape,
         color = SpatialPalette.BadgeGlassBg,
-        border = BorderStroke(0.7.dp, SpatialPalette.BadgeGlassBorder)
+        border = FormatBadgeBorder
     ) {
         Text(
             text = label,

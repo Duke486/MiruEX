@@ -39,6 +39,7 @@ class LanConfigServer(
     private val configStore: AppConfigStore,
     private val port: Int = DEFAULT_PORT,
     private val logger: DiagnosticLogger? = null,
+    private val isPrivacyUnlockedProvider: () -> Boolean = { true },
     private val onConfigSaved: (AppSecretsConfig) -> Unit = {}
 ) {
     private val json = Json {
@@ -290,6 +291,7 @@ class LanConfigServer(
             ?.trim()
             ?.takeIf { it.isNotEmpty() }
 
+        var lockedConflictError: String? = null
         val updatedConfig = configStore.updateConfig { current ->
             var servers = current.servers
             var activeServerId = current.activeServerId
@@ -302,6 +304,10 @@ class LanConfigServer(
                 val existing = servers.firstOrNull {
                     (payload.serverId != null && it.id == payload.serverId) ||
                         (it.baseUrl.trim().trimEnd('/').equals(normalizedUrl, ignoreCase = true) && it.type == resolvedType)
+                }
+                if (existing?.isLocked == true && !isPrivacyUnlockedProvider()) {
+                    lockedConflictError = "该媒体源处于隐私锁保护状态，请先在头显端解锁隐私锁后再修改"
+                    return@updateConfig current
                 }
                 val idPrefix = if (resolvedType == SourceType.WEBDAV) "webdav" else "emby"
                 val serverId = payload.serverId?.takeIf { it.isNotBlank() }
@@ -368,6 +374,18 @@ class LanConfigServer(
             )
         }
 
+        if (lockedConflictError != null) {
+            logger?.log(TAG, "Rejected LAN config overwrite on locked media source while privacy lock is active")
+            writeResponse(
+                output = output,
+                statusCode = 403,
+                statusText = "Forbidden",
+                contentType = "application/json; charset=utf-8",
+                body = """{"ok":false,"error":"${escapeJsonString(lockedConflictError!!)}"}"""
+            )
+            return
+        }
+
         logger?.log(TAG, "LAN configuration saved (servers=${updatedConfig.servers.size})")
         onConfigSaved(updatedConfig)
 
@@ -409,16 +427,8 @@ class LanConfigServer(
         val bodyToken = payloadToken?.trim()?.takeIf { it.isNotEmpty() }
         val suppliedToken = headerToken ?: bodyToken
 
-        val isBrowserRequest = !headers["origin"].isNullOrBlank() ||
-            !headers["referer"].isNullOrBlank() ||
-            !headers["sec-fetch-site"].isNullOrBlank()
-
         if (suppliedToken == null) {
-            return if (isBrowserRequest) {
-                "安全校验令牌缺失，请刷新配置页面后重试"
-            } else {
-                null
-            }
+            return "安全校验令牌缺失，请刷新配置页面后重试"
         }
 
         val expectedBytes = sessionCsrfToken.toByteArray(Charsets.UTF_8)
@@ -624,7 +634,7 @@ class LanConfigServer(
         <head>
           <meta charset="UTF-8" />
           <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-          <title>空间影院 VR (SpatialCinemaVR) — 局域网配置</title>
+          <title>MiruEX — 局域网配置</title>
           <style>
             :root { color-scheme: dark; }
             body {
@@ -672,8 +682,8 @@ class LanConfigServer(
         </head>
         <body>
           <div class="card">
-            <h1>空间影院 VR · SpatialCinemaVR</h1>
-            <p class="sub">通过手机或电脑浏览器直接配置 Emby / WebDAV 媒体源、自定义 User-Agent 及 TMDB / AI 智能刮削密钥，并自动加密同步到 Quest 3。</p>
+            <h1>MiruEX · 局域网配置</h1>
+            <p class="sub">请仅在可信家庭 Wi-Fi 下使用本临时页面，配置完成后及时在头显端关闭服务。所有凭据均仅加密保存在头显本机 Keystore 中。</p>
             <div id="summaryBanner" class="summary-banner">$redactedSummary</div>
             <form id="cfgForm" method="POST" action="/api/config">
               <input id="csrfToken" name="csrfToken" type="hidden" value="$csrfToken" />
@@ -681,7 +691,7 @@ class LanConfigServer(
               <label for="sourceType">媒体源类型</label>
               <select id="sourceType" name="sourceType">
                 <option value="EMBY">Emby 媒体服务器</option>
-                <option value="WEBDAV">WebDAV 网盘 / NAS（支持 Infuse 刮削）</option>
+                <option value="WEBDAV">WebDAV 存储 / NAS（支持标准媒体库刮削）</option>
               </select>
 
               <label for="serverName">服务器名称</label>

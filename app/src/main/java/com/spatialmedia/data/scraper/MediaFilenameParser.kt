@@ -3,7 +3,7 @@ package com.spatialmedia.data.scraper
 import java.util.Locale
 
 /**
- * Infuse 风格工业级确定性文件名与目录上下文解析器。
+ * 标准媒体库确定性文件名与目录上下文解析器。
  *
  * 支持：
  * - 英文电影、中文电影、中英双语电影（含标题内数字如 2001 / Blade Runner 2049 / 1917）
@@ -12,7 +12,7 @@ import java.util.Locale
  * - 3D / VR180 / VR360 空间片源标识提取与噪声剥离
  * - 结合父目录 / 祖父目录上下文进行剧名、年份与季数推理
  */
-object InfuseFilenameParser {
+object MediaFilenameParser {
 
     private val VIDEO_EXTENSIONS = setOf(
         "mkv", "mp4", "avi", "mov", "m4v", "ts", "m2ts", "wmv",
@@ -187,7 +187,7 @@ object InfuseFilenameParser {
         val hadLeadingOrTrailingBrackets =
             LEADING_BRACKET_TAG_REGEX.containsMatchIn(working) || hadTrailingBrackets
 
-        // 先去除前导字幕组/站点方括号，例如 [ANi]、[LoliHouse]、[电影天堂...]
+        // 先去除前导字幕组/来源方括号，例如 [SubGroup]、[Fansub]、[SourceTag]
         working = working.replace(LEADING_BRACKET_TAG_REGEX, "")
 
         // 在剥离尾部括号前先检查圆括号/方括号里的年份，例如 Inception (2010) [BluRay 1080p]

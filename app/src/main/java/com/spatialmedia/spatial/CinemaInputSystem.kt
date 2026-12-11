@@ -38,9 +38,9 @@ import kotlin.math.atan2
  * - **食指扳机（`ButtonTriggerL / ButtonTriggerR`）**：
  *   - 射线悬停播控或抽屉面板时：由 SDK 原生点击按钮；
  *   - 未悬停播控或抽屉面板时：点击画面/空白处一键显隐播控栏。
- * - **4XVR 风格摇杆快进/微进度预览 + 粘性轴锁防串轴调音（`ThumbstickPlaybackController`）**：
+ * - **摇杆快进/微进度预览 + 粘性轴锁防串轴调音（`ThumbstickPlaybackController`）**：
  *   - 左右短拨（`< 240ms`）：瞬移 `±15 秒`；
- *   - 左右长按（`>= 240ms`）：进入 4XVR 微进度悬浮预览，平滑加速推演目标时间、松手瞬间单次精准跳转；
+ *   - 左右长按（`>= 240ms`）：进入微进度悬浮预览，平滑加速推演目标时间、松手瞬间单次精准跳转；
  *   - 上下长按（`>= 110ms` 纯垂直确认）：1% 级精细音量调节（0%–100%），水平/垂直严格轴锁 + 160ms 正交冷却零串轴。
  * - **悬停保活**：任一指针悬停在可见播控/抽屉面板上时节流刷新隐藏倒计时。
  */
@@ -76,12 +76,14 @@ class CinemaInputSystem(
 
     private val controllerQuery = Query.where { has(Controller.id) }
     private val localControllers = ArrayList<Entity>(4)
+    private val localControllerComponents = ArrayList<Controller>(4)
     private val handCache = HashMap<Long, Boolean>(4)
     private val yawPitchScratch = FloatArray(2)
 
     private val thumbstickController = ThumbstickPlaybackController()
     private val handPinchDragController = HandPinchDragController()
-    private var lastHandTrackingActive: Boolean? = null
+    private var hasHandTrackingState: Boolean = false
+    private var lastHandTrackingActive: Boolean = false
     private var wasPlaying: Boolean = false
     private var lastHoverPingMs: Long = 0L
     private var lastGripDistanceTimeMs: Long = 0L
@@ -89,7 +91,7 @@ class CinemaInputSystem(
     fun isHandPinchDragging(): Boolean = handPinchDragController.isDragging
 
     // 侧扳机环绕拖拽状态（同时支持观影银幕与主界面面板，90Hz 渲染循环内零分配计算）
-    private var draggingControllerId: Long? = null
+    private var draggingControllerId: Long = NO_ENTITY_ID
     private var draggingTargetIsPlayer: Boolean = false
     private var dragStartAimYawDeg: Float = 0f
     private var dragStartAimPitchDeg: Float = 0f
@@ -99,23 +101,16 @@ class CinemaInputSystem(
     private var lastDragScreenPitchDeg: Float = 0f
 
     override fun execute() {
+        // 每帧仅查 1 次 entity.tryGetComponent<Controller>() 并缓存复用，彻底消除 90Hz 热路径上的重复 JNI 桥接查找
         localControllers.clear()
-        for (entity in controllerQuery.eval()) {
-            if (entity.isLocal()) {
-                localControllers.add(entity)
-            }
-        }
-        val controllerCount = localControllers.size
-        val now = ControllerDriftFilter.monotonicNowMs()
-        val playing = isPlayerActive()
-        val hudVisible = isHudVisible()
-
-        // 扫描本机控制器与手势实体：更新手追模式状态，并仅对尚未缓存的物理手柄登记左右手映射
+        localControllerComponents.clear()
         var anyLocalHandActive = false
         var anyLocalControllerActive = false
-        for (i in 0 until controllerCount) {
-            val entity = localControllers[i]
+        for (entity in controllerQuery.eval()) {
+            if (!entity.isLocal()) continue
             val ctrl = entity.tryGetComponent<Controller>() ?: continue
+            localControllers.add(entity)
+            localControllerComponents.add(ctrl)
             if (ctrl.type == ControllerType.CONTROLLER && !handCache.containsKey(entity.id)) {
                 resolveAndRegisterIsLeftHand(entity, ctrl)
             }
@@ -127,8 +122,14 @@ class CinemaInputSystem(
                 }
             }
         }
+        val controllerCount = localControllers.size
+        val now = ControllerDriftFilter.monotonicNowMs()
+        val playing = isPlayerActive()
+        val hudVisible = isHudVisible()
+
         val handModeActive = anyLocalHandActive && !anyLocalControllerActive
-        if (lastHandTrackingActive != handModeActive) {
+        if (!hasHandTrackingState || lastHandTrackingActive != handModeActive) {
+            hasHandTrackingState = true
             lastHandTrackingActive = handModeActive
             onHandTrackingActiveChanged(handModeActive)
         }
@@ -136,16 +137,16 @@ class CinemaInputSystem(
         // 播放状态切换边界：入场重置防漂移守卫（拦截卡死漂移摇杆），并安全结束跨模式拖拽与微进度状态
         if (playing && !wasPlaying) {
             ControllerDriftFilter.resetPlaybackGuards(checkStuckOnEntry = true)
-            if (draggingControllerId != null && !draggingTargetIsPlayer) {
-                draggingControllerId = null
+            if (draggingControllerId != NO_ENTITY_ID && !draggingTargetIsPlayer) {
+                draggingControllerId = NO_ENTITY_ID
                 onBrowserOrbitEnd(lastDragScreenYawDeg, lastDragScreenPitchDeg)
             }
             resetThumbstickAndCancelScrub()
             resetHandPinchAndCancelScrub()
         } else if (!playing && wasPlaying) {
             ControllerDriftFilter.resetPlaybackGuards(checkStuckOnEntry = false)
-            if (draggingControllerId != null && draggingTargetIsPlayer) {
-                draggingControllerId = null
+            if (draggingControllerId != NO_ENTITY_ID && draggingTargetIsPlayer) {
+                draggingControllerId = NO_ENTITY_ID
                 onScreenOrbitEnd(lastDragScreenYawDeg, lastDragScreenPitchDeg)
             }
             resetThumbstickAndCancelScrub()
@@ -162,20 +163,21 @@ class CinemaInputSystem(
 
         // 1. 优先处理正在进行的侧扳机环绕拖拽（仅限物理手柄，播放态拖银幕，非播放态拖主界面与左侧导航栏；拖拽期间上下摇杆调距）
         val activeDragId = draggingControllerId
-        if (activeDragId != null && draggingTargetIsPlayer == playing) {
+        if (activeDragId != NO_ENTITY_ID && draggingTargetIsPlayer == playing) {
             if (playing) {
                 resetThumbstickAndCancelScrub()
                 resetHandPinchAndCancelScrub()
             }
             var dragEntity: Entity? = null
+            var dragCtrl: Controller? = null
             for (i in 0 until controllerCount) {
                 val candidate = localControllers[i]
                 if (candidate.id == activeDragId) {
                     dragEntity = candidate
+                    dragCtrl = localControllerComponents[i]
                     break
                 }
             }
-            val dragCtrl = dragEntity?.tryGetComponent<Controller>()
             val stillHolding = dragCtrl != null &&
                 dragCtrl.isActive &&
                 dragCtrl.type == ControllerType.CONTROLLER &&
@@ -238,7 +240,7 @@ class CinemaInputSystem(
                 }
                 return
             } else {
-                draggingControllerId = null
+                draggingControllerId = NO_ENTITY_ID
                 if (draggingTargetIsPlayer) {
                     onScreenOrbitEnd(lastDragScreenYawDeg, lastDragScreenPitchDeg)
                 } else {
@@ -267,7 +269,7 @@ class CinemaInputSystem(
 
         for (i in 0 until controllerCount) {
             val entity = localControllers[i]
-            val controller = entity.tryGetComponent<Controller>() ?: continue
+            val controller = localControllerComponents[i]
             if (!controller.isActive) continue
 
             val pointerId = entity.id
@@ -403,7 +405,7 @@ class CinemaInputSystem(
             }
         }
 
-        // 6. 播放态连续输入状态机：手追模式驱动捏合虚拟摇杆，手柄模式驱动 4XVR 模拟摇杆
+        // 6. 播放态连续输入状态机：手追模式驱动捏合虚拟摇杆，手柄模式驱动模拟摇杆微进度预览
         if (playing) {
             if (handModeActive) {
                 if (trackedPinchPointerId != null && trackedHandEntity == null) {
@@ -707,5 +709,6 @@ class CinemaInputSystem(
         private const val ANALOG_VOLUME_THRESHOLD = 0.22f
         private const val ANALOG_SEEK_THRESHOLD = 0.30f
         private const val ANALOG_CARDINAL_DOMINANCE = 1.35f
+        private const val NO_ENTITY_ID = Long.MIN_VALUE
     }
 }

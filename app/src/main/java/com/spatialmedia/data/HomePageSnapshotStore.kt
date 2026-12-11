@@ -164,46 +164,80 @@ class HomePageSnapshotStore(
             delete(server.id)
             return
         }
-        val base = sanitizeBaseUrl(server.baseUrl)
-        if (base.isBlank()) return
+        val rawBaseUrl = server.baseUrl.trim()
+        if (rawBaseUrl.trimEnd('/').isEmpty()) return
 
         val isEmby = server.type == SourceType.EMBY
-        val sanitizedSnapshot = HomePageSnapshot(
-            schemaVersion = HomePageSnapshot.CURRENT_SCHEMA_VERSION,
-            serverId = server.id,
-            serverType = server.type,
-            serverBaseUrl = base,
-            savedAtEpochMs = clock(),
-            libraries = libraries.map(::sanitizeLibraryForDisk),
-            continueWatching = continueWatching.take(MAX_SHELF_ITEMS).map(::sanitizeItemForDisk),
-            homeRandomPicks = homeRandomPicks.take(MAX_SHELF_ITEMS).map(::sanitizeItemForDisk),
-            homeLatestMovies = if (isEmby) emptyList() else homeLatestMovies.take(MAX_SHELF_ITEMS).map(::sanitizeItemForDisk),
-            homeLatestShows = if (isEmby) emptyList() else homeLatestShows.take(MAX_SHELF_ITEMS).map(::sanitizeItemForDisk),
-            latestShelves = if (isEmby) {
-                latestShelves.take(MAX_EMBY_SHELVES).mapNotNull { shelf ->
-                    val items = shelf.items.take(MAX_SHELF_ITEMS).map(::sanitizeItemForDisk)
-                    if (items.isEmpty()) null
-                    else LibraryLatestShelf(library = sanitizeLibraryForDisk(shelf.library), items = items)
-                }
-            } else {
-                emptyList()
-            },
-            webDavLastScanEpochMs = if (isEmby) 0L else webDavLastScanEpochMs.coerceAtLeast(0L)
-        )
+        val librariesCopy = libraries.toList()
+        val continueWatchingCopy = continueWatching.take(MAX_SHELF_ITEMS)
+        val homeRandomPicksCopy = homeRandomPicks.take(MAX_SHELF_ITEMS)
+        val homeLatestMoviesCopy = if (isEmby) emptyList() else homeLatestMovies.take(MAX_SHELF_ITEMS)
+        val homeLatestShowsCopy = if (isEmby) emptyList() else homeLatestShows.take(MAX_SHELF_ITEMS)
+        val latestShelvesCopy = if (isEmby) {
+            latestShelves.take(MAX_EMBY_SHELVES).mapNotNull { shelf ->
+                val items = shelf.items.take(MAX_SHELF_ITEMS)
+                if (items.isEmpty()) null else LibraryLatestShelf(library = shelf.library, items = items)
+            }
+        } else {
+            emptyList()
+        }
 
-        if (sanitizedSnapshot.libraries.isEmpty() && !sanitizedSnapshot.hasHomeContent) {
+        val hasHomeContent = continueWatchingCopy.isNotEmpty() ||
+            homeRandomPicksCopy.isNotEmpty() ||
+            (!isEmby && (homeLatestMoviesCopy.isNotEmpty() || homeLatestShowsCopy.isNotEmpty())) ||
+            (isEmby && latestShelvesCopy.isNotEmpty())
+        if (librariesCopy.isEmpty() && !hasHomeContent) {
+            delete(server.id)
             return
         }
 
+        val serverId = server.id
+        val serverType = server.type
+        val savedAtEpochMs = clock()
+        val safeWebDavLastScanEpochMs = if (isEmby) 0L else webDavLastScanEpochMs.coerceAtLeast(0L)
+
         val expectedSeq = synchronized(lock) {
-            recordMutationLocked(server.id, isDelete = false)
+            recordMutationLocked(serverId, isDelete = false)
         }
         val writeAction = Runnable {
-            writeAtomicallyLocked(server.id, sanitizedSnapshot, expectedSeq)
+            // 若已有更新的写入/删除覆盖了本次序号，直接跳过 URL 清洗与 JSON 序列化
+            val stillLatest = synchronized(lock) {
+                latestMutationSeq[serverId] == expectedSeq
+            }
+            if (!stillLatest) return@Runnable
+
+            val base = sanitizeBaseUrl(rawBaseUrl)
+            if (base.isBlank()) return@Runnable
+
+            val sanitizedSnapshot = HomePageSnapshot(
+                schemaVersion = HomePageSnapshot.CURRENT_SCHEMA_VERSION,
+                serverId = serverId,
+                serverType = serverType,
+                serverBaseUrl = base,
+                savedAtEpochMs = savedAtEpochMs,
+                libraries = librariesCopy.map(::sanitizeLibraryForDisk),
+                continueWatching = continueWatchingCopy.map(::sanitizeItemForDisk),
+                homeRandomPicks = homeRandomPicksCopy.map(::sanitizeItemForDisk),
+                homeLatestMovies = if (isEmby) emptyList() else homeLatestMoviesCopy.map(::sanitizeItemForDisk),
+                homeLatestShows = if (isEmby) emptyList() else homeLatestShowsCopy.map(::sanitizeItemForDisk),
+                latestShelves = if (isEmby) {
+                    latestShelvesCopy.map { shelf ->
+                        LibraryLatestShelf(
+                            library = sanitizeLibraryForDisk(shelf.library),
+                            items = shelf.items.map(::sanitizeItemForDisk)
+                        )
+                    }
+                } else {
+                    emptyList()
+                },
+                webDavLastScanEpochMs = safeWebDavLastScanEpochMs
+            )
+            val payload = runCatching { json.encodeToString(sanitizedSnapshot) }.getOrNull() ?: return@Runnable
+            writeAtomicallyLocked(serverId, payload, expectedSeq)
         }
-        if (blocking || !persistAsync || ioExecutor.isShutdown) {
+        if (blocking || !persistAsync) {
             writeAction.run()
-        } else {
+        } else if (!ioExecutor.isShutdown) {
             runCatching { ioExecutor.execute(writeAction) }
         }
     }
@@ -216,11 +250,17 @@ class HomePageSnapshotStore(
         val action = Runnable {
             deleteLocked(serverId, expectedSeq)
         }
-        if (!persistAsync || ioExecutor.isShutdown) {
+        if (!persistAsync) {
             action.run()
-        } else {
+        } else if (!ioExecutor.isShutdown) {
             runCatching { ioExecutor.execute(action) }
-                .onFailure { action.run() }
+                .onFailure {
+                    // 异步执行器已被拒绝或关闭时避免回退到主线程同步 I/O；
+                    // recordMutationLocked 已标记删除态，本会话内 load() 会立即返回 null。
+                    runCatching {
+                        android.util.Log.w(TAG, "Skip async snapshot delete because executor rejected task")
+                    }
+                }
         }
     }
 
@@ -261,7 +301,7 @@ class HomePageSnapshotStore(
 
     private fun writeAtomicallyLocked(
         serverId: String,
-        snapshot: HomePageSnapshot,
+        payload: String,
         expectedSeq: Long
     ) {
         synchronized(lock) {
@@ -274,7 +314,6 @@ class HomePageSnapshotStore(
                 if (!cacheDir.exists()) {
                     cacheDir.mkdirs()
                 }
-                val payload = json.encodeToString(snapshot)
                 tmp.writeText(payload, StandardCharsets.UTF_8)
                 // 优先直接原子 rename 替换目标文件（不预先删除 target，防止强杀丢失快照）
                 if (!tmp.renameTo(target)) {
@@ -303,14 +342,15 @@ class HomePageSnapshotStore(
     }
 
     private fun snapshotFileFor(serverId: String): File {
-        val digest = MessageDigest.getInstance("SHA-256")
+        val digest = SHA256_DIGEST.get()!!.apply { reset() }
             .digest(serverId.trim().toByteArray(StandardCharsets.UTF_8))
-        val hex = buildString(digest.size * 2) {
-            for (b in digest) {
-                append(String.format(Locale.ROOT, "%02x", b.toInt() and 0xFF))
-            }
+        val chars = CharArray(digest.size * 2)
+        for (i in digest.indices) {
+            val v = digest[i].toInt() and 0xFF
+            chars[i * 2] = HEX_CHARS[v ushr 4]
+            chars[i * 2 + 1] = HEX_CHARS[v and 0x0F]
         }
-        return File(cacheDir, "$hex.json")
+        return File(cacheDir, "${String(chars)}.json")
     }
 
     private fun reconcileWebDavLibraries(
@@ -375,11 +415,20 @@ class HomePageSnapshotStore(
     )
 
     companion object {
+        private const val TAG = "HomePageSnapshotStore"
         private const val SNAPSHOT_DIR_NAME = "home_page_snapshots"
         private const val MAX_SHELF_ITEMS = 16
         private const val MAX_EMBY_SHELVES = 24
         private const val MAX_OVERVIEW_CHARS = 240
         internal const val MAX_SNAPSHOT_FILE_BYTES = 16L * 1024L * 1024L
+
+        private val SHA256_DIGEST: ThreadLocal<MessageDigest> =
+            ThreadLocal.withInitial { MessageDigest.getInstance("SHA-256") }
+
+        private val HEX_CHARS: CharArray = charArrayOf(
+            '0', '1', '2', '3', '4', '5', '6', '7',
+            '8', '9', 'a', 'b', 'c', 'd', 'e', 'f'
+        )
 
         private val SENSITIVE_QUERY_KEYS = setOf(
             "api_key",

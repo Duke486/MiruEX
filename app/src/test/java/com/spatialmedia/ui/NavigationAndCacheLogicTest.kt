@@ -687,7 +687,7 @@ class NavigationAndCacheLogicTest {
     }
 
     // -------------------------------------------------------------------------
-    // 7. WebDAV Infuse 扫库策略判断与实时刮削明细 RingBuffer 逻辑
+    // 7. WebDAV 扫库策略判断与实时刮削明细 RingBuffer 逻辑
     // -------------------------------------------------------------------------
 
     @Test
@@ -935,9 +935,9 @@ class NavigationAndCacheLogicTest {
     fun `WebDavPinnedShortcutPolicy normalizes, toggles, highlights deepest nested pin, and disambiguates duplicate names`() {
         // 规范化与根目录过滤
         val normalized = WebDavPinnedShortcutPolicy.normalizePinnedDirs(
-            listOf("/", "/Temp/", "/Temp", "/115/临时", "/夸克/临时/")
+            listOf("/", "/Temp/", "/Temp", "/CloudA/临时", "/CloudB/临时/")
         )
-        assertEquals(listOf("/Temp", "/115/临时", "/夸克/临时"), normalized)
+        assertEquals(listOf("/Temp", "/CloudA/临时", "/CloudB/临时"), normalized)
 
         // 根目录不允许固定为捷径
         val (unchanged, rootAdded) = WebDavPinnedShortcutPolicy.togglePinnedDir(normalized, "/")
@@ -945,36 +945,36 @@ class NavigationAndCacheLogicTest {
         assertEquals(normalized, unchanged)
 
         // 添加与取消固定
-        val (afterAdd, added) = WebDavPinnedShortcutPolicy.togglePinnedDir(normalized, "/115/临时/4K原盘/")
+        val (afterAdd, added) = WebDavPinnedShortcutPolicy.togglePinnedDir(normalized, "/CloudA/临时/4K影像/")
         assertTrue(added)
-        assertTrue("/115/临时/4K原盘" in afterAdd)
+        assertTrue("/CloudA/临时/4K影像" in afterAdd)
 
         val (afterRemove, removedFlag) = WebDavPinnedShortcutPolicy.togglePinnedDir(afterAdd, "/Temp")
         assertFalse(removedFlag)
         assertFalse("/Temp" in afterRemove)
 
         // 嵌套固定捷径严格单选最深匹配项，非文件浏览页返回 null
-        val nestedPins = listOf("/115/临时", "/115/临时/4K原盘")
+        val nestedPins = listOf("/CloudA/临时", "/CloudA/临时/4K影像")
         assertEquals(
-            "/115/临时/4K原盘",
+            "/CloudA/临时/4K影像",
             WebDavPinnedShortcutPolicy.resolveActivePinnedDir(
                 destination = AppDestination.WebDavFiles,
-                currentWebDavDir = "/115/临时/4K原盘/2026",
+                currentWebDavDir = "/CloudA/临时/4K影像/2026",
                 pinnedDirs = nestedPins
             )
         )
         assertEquals(
-            "/115/临时",
+            "/CloudA/临时",
             WebDavPinnedShortcutPolicy.resolveActivePinnedDir(
                 destination = AppDestination.WebDavFiles,
-                currentWebDavDir = "/115/临时/其他",
+                currentWebDavDir = "/CloudA/临时/其他",
                 pinnedDirs = nestedPins
             )
         )
         assertNull(
             WebDavPinnedShortcutPolicy.resolveActivePinnedDir(
                 destination = AppDestination.Library(WebDavRepository.AGGREGATED_LIBRARY_ID),
-                currentWebDavDir = "/115/临时",
+                currentWebDavDir = "/CloudA/临时",
                 pinnedDirs = nestedPins
             )
         )
@@ -988,10 +988,10 @@ class NavigationAndCacheLogicTest {
 
         // 同名不同父路径自动消歧
         val labels = WebDavPinnedShortcutPolicy.formatShortcutLabels(
-            listOf("/115/临时", "/夸克/临时", "/下载")
+            listOf("/CloudA/临时", "/CloudB/临时", "/下载")
         )
-        assertEquals("临时 (115)", labels["/115/临时"])
-        assertEquals("临时 (夸克)", labels["/夸克/临时"])
+        assertEquals("临时 (CloudA)", labels["/CloudA/临时"])
+        assertEquals("临时 (CloudB)", labels["/CloudB/临时"])
         assertEquals("下载", labels["/下载"])
 
         // 左侧栏点击「文件目录」：正处于固定捷径内时回根目录，非捷径时保留当前浏览路径
@@ -999,7 +999,7 @@ class NavigationAndCacheLogicTest {
             "/",
             WebDavPinnedShortcutPolicy.resolveNavFileBrowserTargetPath(
                 currentDestination = AppDestination.WebDavFiles,
-                currentWebDavDir = "/115/临时/4K原盘",
+                currentWebDavDir = "/CloudA/临时/4K影像",
                 pinnedDirs = nestedPins
             )
         )
@@ -1014,7 +1014,7 @@ class NavigationAndCacheLogicTest {
     }
 
     // -------------------------------------------------------------------------
-    // 9. 独立播控抽屉可见性（零透明死区）& Infuse 风格 WebDAV 本地分类/类型筛选
+    // 9. 独立播控抽屉可见性（零透明死区）& WebDAV 本地分类/类型筛选
     // -------------------------------------------------------------------------
 
     @Test
@@ -1117,7 +1117,7 @@ class NavigationAndCacheLogicTest {
         )
         val dav1 = ServerConfig(
             id = "dav-1",
-            name = "115 STRM",
+            name = "CloudA STRM",
             type = SourceType.WEBDAV,
             baseUrl = "http://dav1.local:5244/dav",
             favoriteDirs = listOf("/")
@@ -1178,7 +1178,7 @@ class NavigationAndCacheLogicTest {
     }
 
     @Test
-    fun `Infuse Movies and Shows destinations, SortDirection cache keys, and asc-desc multi-sort behave accurately`() {
+    fun `WebDAV Movies and Shows destinations, SortDirection cache keys, and asc-desc multi-sort behave accurately`() {
         val allDests: List<AppDestination> = listOf(
             AppDestination.Home,
             AppDestination.Movies,
@@ -1515,5 +1515,40 @@ class NavigationAndCacheLogicTest {
         assertEquals(1_200_000L, patchedState.homeRandomPicks.single().positionMs)
         assertSame(moviesList, patchedState.homeLatestMovies)
         assertSame(showsList, patchedState.homeLatestShows)
+    }
+
+    @Test
+    fun `invalidateAfterWebDavCatalogChange clears affected library pages, virtual shelves, details, episodes, and dir cache while preserving scroll anchors`() {
+        val cache = CinemaSessionCacheManager().forServer("srv-webdav-sync")
+        val virtualIds = setOf("__movies__", "__shows__", "__search_all__")
+
+        cache.putLibraryPage(WebDavRepository.AGGREGATED_LIBRARY_ID, MediaSortBy.DATE_CREATED, "", listOf(sampleItem("a", "A")), 1, 100L)
+        cache.putLibraryPage("/Movies", MediaSortBy.DATE_CREATED, "", listOf(sampleItem("a", "A")), 1, 100L)
+        cache.putLibraryPage("/Anime", MediaSortBy.DATE_CREATED, "", listOf(sampleItem("b", "B")), 1, 100L)
+        cache.putLibraryPage("__movies__", MediaSortBy.DATE_CREATED, "", listOf(sampleItem("a", "A")), 1, 100L)
+        cache.putLibraryPage("__shows__", MediaSortBy.DATE_CREATED, "", listOf(sampleItem("s", "S", MediaType.SERIES)), 1, 100L)
+        cache.putDetail(sampleItem("a", "A"))
+        cache.putSeasons("s", listOf(Season("s1", "s", "第 1 季", 1, episodeCount = 1)))
+        cache.putEpisodes("s", "s1", listOf(sampleEpisode("e1", "s", "s1", 1)))
+        cache.putWebDavDirectory("/Movies", listOf(WebDavResource("/Movies/A.mkv", isDirectory = false)))
+        val anchor = ScrollAnchor(firstVisibleItemIndex = 10, firstVisibleItemScrollOffset = 50)
+        cache.saveScrollAnchor(AppDestination.Library("/Movies").routeKey(), anchor)
+
+        // 单库 /Movies 扫描完成：清空 /Movies、聚合库、虚拟电影/剧集库、详情、分季/单集与目录浏览缓存，但保留无关库 /Anime 与滚动锚点
+        cache.invalidateAfterWebDavCatalogChange("/Movies", virtualIds)
+        assertNull(cache.getLibraryPage("/Movies", MediaSortBy.DATE_CREATED, ""))
+        assertNull(cache.getLibraryPage(WebDavRepository.AGGREGATED_LIBRARY_ID, MediaSortBy.DATE_CREATED, ""))
+        assertNull(cache.getLibraryPage("__movies__", MediaSortBy.DATE_CREATED, ""))
+        assertNull(cache.getLibraryPage("__shows__", MediaSortBy.DATE_CREATED, ""))
+        assertNotNull("无关收藏库分页缓存应保留", cache.getLibraryPage("/Anime", MediaSortBy.DATE_CREATED, ""))
+        assertNull(cache.getDetail("a"))
+        assertNull(cache.getSeasons("s"))
+        assertNull(cache.getEpisodes("s", "s1"))
+        assertNull(cache.getWebDavDirectory("/Movies"))
+        assertEquals(anchor, cache.getScrollAnchor(AppDestination.Library("/Movies").routeKey()))
+
+        // 聚合扫描完成：清空全部列表分页缓存
+        cache.invalidateAfterWebDavCatalogChange(WebDavRepository.AGGREGATED_LIBRARY_ID, virtualIds)
+        assertNull(cache.getLibraryPage("/Anime", MediaSortBy.DATE_CREATED, ""))
     }
 }

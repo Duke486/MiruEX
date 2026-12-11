@@ -688,4 +688,40 @@ class HdrAndSubtitleTuningTest {
         )
         assertFalse(SpatialOverlayPolicy.subtitlesUiStateEquivalent(subDebugA, subDebugB))
     }
+
+    @Test
+    fun `precomputed shader color scales match exact HDR tone-map and gamma formulas`() {
+        val peakCases = floatArrayOf(100f, 300f, 600f, 1000f, 2000f, 4000f, 10000f)
+        for (peakNits in peakCases) {
+            val peakNorm = (peakNits / 1000f).coerceIn(0.30f, 4.00f)
+            val expectedInvPeak = (1.0 / Math.pow(peakNorm.toDouble(), 0.35)).toFloat()
+            assertEquals(
+                "computeInvPeakScale mismatch for peakNits=$peakNits",
+                expectedInvPeak,
+                VideoColorPipelinePolicy.computeInvPeakScale(peakNits),
+                1e-6f
+            )
+        }
+
+        val gammaCases = floatArrayOf(-1f, 0f, 0.05f, 0.1f, 0.8f, 1.0f, 1.4f, 2.2f)
+        for (gamma in gammaCases) {
+            val expectedInvGamma = 1.0f / maxOf(gamma, 0.1f)
+            assertEquals(
+                "computeInvOutputGamma mismatch for gamma=$gamma",
+                expectedInvGamma,
+                VideoColorPipelinePolicy.computeInvOutputGamma(gamma),
+                1e-6f
+            )
+        }
+
+        val exposureCases = floatArrayOf(-0.5f, 0f, 0.02f, 0.05f, 1.0f, 1.6f)
+        for (exposure in exposureCases) {
+            assertEquals(
+                "computeSafeExposure mismatch for exposure=$exposure",
+                maxOf(exposure, 0.05f),
+                VideoColorPipelinePolicy.computeSafeExposure(exposure),
+                1e-6f
+            )
+        }
+    }
 }

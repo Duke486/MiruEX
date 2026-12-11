@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- 保留对局域网 NAS / 自建 Emby 与 WebDAV HTTP 服务的兼容 -->
+    <base-config cleartextTrafficPermitted="true" />
+
+    <!-- 强制公网敏感 API 仅允许 HTTPS，杜绝第三方密钥意外通过明文 HTTP 传输 -->
+    <domain-config cleartextTrafficPermitted="false">
+        <domain includeSubdomains="true">themoviedb.org</domain>
+        <domain includeSubdomains="true">tmdb.org</domain>
+        <domain includeSubdomains="true">bytedance.com</domain>
+        <domain includeSubdomains="true">volces.com</domain>
+        <domain includeSubdomains="true">openai.com</domain>
+    </domain-config>
+</network-security-config>

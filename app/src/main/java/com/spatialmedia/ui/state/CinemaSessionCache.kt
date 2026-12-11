@@ -100,6 +100,10 @@ class ServerSessionCache(
         get() = synchronized(lock) { field }
         set(value) = synchronized(lock) { field = value }
 
+    var homeShelvesLoaded: Boolean = false
+        get() = synchronized(lock) { field }
+        set(value) = synchronized(lock) { field = value }
+
     var catalogLoadedAtMs: Long = 0L
         get() = synchronized(lock) { field }
         set(value) = synchronized(lock) { field = value }
@@ -230,7 +234,60 @@ class ServerSessionCache(
         homeRandomPicks = emptyList()
         homeLatestMovies = emptyList()
         homeLatestShows = emptyList()
+        homeShelvesLoaded = false
         webDavLastScanEpochMs = 0L
+    }
+
+    /**
+     * WebDAV 扫库或目录变动完成后，彻底失效所有受影响的列表分页、虚拟库（电影/剧集/全局搜索）、
+     * 详情、剧集分季/单集以及目录浏览缓存，确保远端增删改在全站任意视图立即可见。
+     */
+    fun invalidateAfterWebDavCatalogChange(
+        scannedLibraryId: String,
+        virtualLibraryIds: Set<String>
+    ) = synchronized(lock) {
+        if (scannedLibraryId == com.spatialmedia.data.webdav.WebDavRepository.AGGREGATED_LIBRARY_ID) {
+            itemsByLibrary.clear()
+        } else {
+            val normalizedScanned = com.spatialmedia.data.webdav.WebDavPathUtils.normalizePath(scannedLibraryId)
+            val prefixesToClear = LinkedHashSet<String>().apply {
+                add("${com.spatialmedia.data.webdav.WebDavRepository.AGGREGATED_LIBRARY_ID}|")
+                add("$scannedLibraryId|")
+                add("$normalizedScanned|")
+                virtualLibraryIds.forEach { add("$it|") }
+            }
+            itemsByLibrary.keys.removeAll { key ->
+                if (prefixesToClear.any { key.startsWith(it) }) {
+                    true
+                } else {
+                    val keyLib = key.substringBefore('|')
+                    keyLib.startsWith("/") && (
+                        normalizedScanned == "/" ||
+                            keyLib == normalizedScanned ||
+                            keyLib.startsWith("$normalizedScanned/") ||
+                            normalizedScanned.startsWith("$keyLib/")
+                        )
+                }
+            }
+        }
+        detailByItemId.clear()
+        detailLoadedAtByItemId.clear()
+        seasonsBySeriesId.clear()
+        episodesBySeasonKey.clear()
+        episodesLoadedAtBySeason.clear()
+        webDavDirCache.clear()
+    }
+
+    /**
+     * Emby 手动刷新时清空列表分页与 10 分钟详情/分季/单集缓存，确保远端增删改单集立即生效，保留滚动锚点。
+     */
+    fun invalidateAfterEmbyRefresh() = synchronized(lock) {
+        itemsByLibrary.clear()
+        detailByItemId.clear()
+        detailLoadedAtByItemId.clear()
+        seasonsBySeriesId.clear()
+        episodesBySeasonKey.clear()
+        episodesLoadedAtBySeason.clear()
     }
 
     fun markWebDavLibraryIndexed(libraryId: String) = synchronized(lock) {

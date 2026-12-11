@@ -324,4 +324,104 @@ class HomePageSnapshotStoreTest {
 
         assertNull("Oversized snapshot file must be ignored safely", store.load(server))
     }
+
+    @Test
+    fun `saving an empty snapshot removes stale snapshot file on disk`() {
+        val store = HomePageSnapshotStore(tempFolder.root, persistAsync = false) { 999_000L }
+        val dav = ServerConfig(
+            id = "dav-empty-1",
+            name = "NAS",
+            type = SourceType.WEBDAV,
+            baseUrl = "https://nas.local/dav",
+            favoriteDirs = listOf("/Movies")
+        )
+        val movie = MediaItem(id = "m-1", title = "旧电影", type = MediaType.MOVIE)
+        store.save(
+            server = dav,
+            libraries = listOf(
+                MediaLibrary(id = WebDavRepository.AGGREGATED_LIBRARY_ID, name = "全部影片", collectionType = "all"),
+                MediaLibrary(id = "/Movies", name = "Movies", collectionType = "folders")
+            ),
+            continueWatching = emptyList(),
+            homeRandomPicks = listOf(movie),
+            homeLatestMovies = listOf(movie),
+            homeLatestShows = emptyList(),
+            latestShelves = emptyList()
+        )
+        assertNotNull(store.load(dav))
+
+        // 全部清空后保存应直接删除磁盘旧快照，防止重启复活旧片
+        store.save(
+            server = dav,
+            libraries = emptyList(),
+            continueWatching = emptyList(),
+            homeRandomPicks = emptyList(),
+            homeLatestMovies = emptyList(),
+            homeLatestShows = emptyList(),
+            latestShelves = emptyList()
+        )
+        assertNull(store.load(dav))
+    }
+
+    @Test
+    fun `async save snapshots caller lists before offloading sanitization and delete degrades safely after close`() {
+        val store = HomePageSnapshotStore(tempFolder.root, persistAsync = true) { 555_000L }
+        val server = ServerConfig(
+            id = "emby-async-copy",
+            name = "异步测试服",
+            type = SourceType.EMBY,
+            baseUrl = "http://192.168.1.88:8096/emby",
+            accessToken = "ASYNC_SECRET_TOK",
+            userId = "u-async"
+        )
+        val lib = MediaLibrary(
+            id = "lib-1",
+            name = "电影",
+            collectionType = "movies",
+            imageUrl = "http://192.168.1.88:8096/emby/Items/lib-1/Images/Primary?api_key=ASYNC_SECRET_TOK"
+        )
+        val item = MediaItem(
+            id = "item-async-1",
+            title = "星际穿越",
+            type = MediaType.MOVIE,
+            primaryImageUrl = "http://192.168.1.88:8096/emby/Items/item-async-1/Images/Primary?tag=a1&api_key=ASYNC_SECRET_TOK"
+        )
+        val mutableLibs = mutableListOf(lib)
+        val mutableCw = mutableListOf(item)
+        val mutableShelves = mutableListOf(LibraryLatestShelf(lib, mutableListOf(item)))
+
+        try {
+            store.save(
+                server = server,
+                libraries = mutableLibs,
+                continueWatching = mutableCw,
+                homeRandomPicks = emptyList(),
+                homeLatestMovies = emptyList(),
+                homeLatestShows = emptyList(),
+                latestShelves = mutableShelves,
+                blocking = false
+            )
+            // 调用返回后立刻清空外部可变列表，后台线程仍应落盘调用时刻的快照副本
+            mutableLibs.clear()
+            mutableCw.clear()
+            mutableShelves.clear()
+            store.flushPendingWrites()
+
+            val snapshotDir = File(tempFolder.root, "home_page_snapshots")
+            val rawDiskText = snapshotDir.listFiles()!!.first().readText(Charsets.UTF_8)
+            assertFalse("Async background sanitization must strip accessToken", rawDiskText.contains("ASYNC_SECRET_TOK"))
+
+            val loaded = store.load(server)
+            assertNotNull(loaded)
+            assertEquals(1, loaded!!.libraries.size)
+            assertEquals("item-async-1", loaded.continueWatching.first().id)
+            assertEquals(1, loaded.latestShelves.size)
+        } finally {
+            store.close()
+        }
+
+        // 执行器已关闭后调用 delete() 不应抛出异常，且内存删除标记应令 load() 立即返回 null
+        store.delete(server.id)
+        assertNull(store.load(server))
+    }
 }

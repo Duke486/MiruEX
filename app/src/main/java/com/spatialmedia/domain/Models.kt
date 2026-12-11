@@ -163,7 +163,7 @@ enum class EnvironmentMode(
 }
 
 /**
- * 4XVR 风格长按摇杆快进/快退微进度预览状态。
+ * 长按摇杆快进/快退微进度预览状态。
  * 保持推动期间仅更新本预览状态而不频繁调用解码器 seekTo，松手瞬间一次精准跳转。
  */
 data class MicroScrubState(
@@ -441,7 +441,7 @@ data class ServerConfig(
     val isLocked: Boolean = false
 ) {
     companion object {
-        const val DEFAULT_USER_AGENT = "SpatialCinemaVR/0.1 (Quest3; HorizonOS)"
+        const val DEFAULT_USER_AGENT = "MiruEX/1.1 (Meta Quest; HorizonOS)"
     }
 }
 

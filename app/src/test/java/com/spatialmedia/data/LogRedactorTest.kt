@@ -14,7 +14,7 @@ class LogRedactorTest {
         val raw = buildString {
             appendLine("Request 1: https://secret.emby.example:8096/emby/Items")
             appendLine("Request 2: http://192.168.1.50:8096/emby/Users")
-            appendLine("Redirect to cdn.115.com for playback")
+            appendLine("Redirect to cdn.example.com for playback")
             appendLine("Retry: https://secret.emby.example:8096/emby/Sessions and 192.168.1.50")
         }
 
@@ -22,7 +22,7 @@ class LogRedactorTest {
 
         assertFalse(redacted.contains("secret.emby.example"))
         assertFalse(redacted.contains("192.168.1.50"))
-        assertFalse(redacted.contains("cdn.115.com"))
+        assertFalse(redacted.contains("cdn.example.com"))
         assertTrue(redacted.contains("https://[HOST_A]:8096/emby/Items"))
         assertTrue(redacted.contains("http://[HOST_B]:8096/emby/Users"))
         assertTrue(redacted.contains("Redirect to [HOST_C] for playback"))
@@ -228,5 +228,25 @@ class LogRedactorTest {
         )
         val report = logger.exportRedactedReport()
         assertFalse(report.contains("example.com"))
+    }
+
+    @Test
+    fun `fast path preserves plain status logs while redacting throwables and mixed-case tokens without lock contention`() {
+        val logger = RedactingDiagnosticLogger(maxEntries = 20)
+        logger.log("Scan", "准备扫描媒体库目录，共发现 128 个文件")
+        logger.log(
+            "Net",
+            "Request failed with bEaReR jwt_secret_token_99 and sk-live1234567890abcd",
+            IllegalStateException("GET https://vault.home.lan:8096/play?api_key=ERR_KEY_777 failed")
+        )
+
+        val report = logger.exportRedactedReport()
+        assertTrue(report.contains("准备扫描媒体库目录，共发现 128 个文件"))
+        assertFalse(report.contains("jwt_secret_token_99"))
+        assertFalse(report.contains("sk-live1234567890abcd"))
+        assertFalse(report.contains("vault.home.lan"))
+        assertFalse(report.contains("ERR_KEY_777"))
+        assertTrue(report.contains("bEaReR [REDACTED]"))
+        assertTrue(report.contains("https://[HOST_A]:8096/play?api_key=[REDACTED]"))
     }
 }

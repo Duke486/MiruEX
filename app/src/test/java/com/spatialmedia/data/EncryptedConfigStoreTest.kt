@@ -365,4 +365,52 @@ class EncryptedConfigStoreTest {
         assertEquals("srv-intact", cachedFallback.activeServerId)
         assertEquals("keep-this-tmdb-key", cachedFallback.tmdbApiKey)
     }
+
+    @Test
+    fun `updateConfig and loadConfig reuse in-memory cache when raw ciphertext snapshot is unchanged and invalidate on external edit`() {
+        val rawCipherMap = linkedMapOf<String, String>()
+        val decryptCount = intArrayOf(0)
+        var version = 0
+        val encryptedLikeStorage = object : KeyValueStorage {
+            override fun peekRawValue(key: String): String? = rawCipherMap[key]
+
+            override fun getString(key: String): String? {
+                val raw = rawCipherMap[key] ?: return null
+                decryptCount[0]++
+                return raw.substringAfter("::")
+            }
+
+            override fun putString(key: String, value: String) {
+                version++
+                rawCipherMap[key] = "iv$version::$value"
+            }
+        }
+
+        val store = EncryptedConfigStore(encryptedLikeStorage)
+        store.saveConfig(AppSecretsConfig(tmdbApiKey = "k-1"))
+        assertEquals(0, decryptCount[0])
+
+        // 连续读取与更新在密文未遭外部修改时应直接命中内存缓存，0 次 Keystore 解密
+        assertEquals("k-1", store.loadConfig().tmdbApiKey)
+        assertEquals(0, decryptCount[0])
+
+        store.updateConfig { it.copy(aiModel = "gpt-4o-mini") }
+        store.updateConfig { it.copy(hideControllersDuringPlayback = true) }
+        assertEquals(0, decryptCount[0])
+        assertEquals(true, store.loadConfig().hideControllersDuringPlayback)
+        assertEquals(0, decryptCount[0])
+
+        // 模拟外部进程/备份恢复直接替换底层密文：缓存必须自动失效并重新解密加载
+        rawCipherMap[EncryptedConfigStore.CONFIG_STORAGE_KEY] =
+            """iv999::{"servers":[],"tmdbApiKey":"external-key"}"""
+        val reloaded = store.loadConfig()
+        assertEquals(1, decryptCount[0])
+        assertEquals("external-key", reloaded.tmdbApiKey)
+
+        // 重新加载后再次命中缓存，不再重复解密
+        val updatedAfterReload = store.updateConfig { it.copy(aiApiKey = "ai-key-2") }
+        assertEquals(1, decryptCount[0])
+        assertEquals("external-key", updatedAfterReload.tmdbApiKey)
+        assertEquals("ai-key-2", updatedAfterReload.aiApiKey)
+    }
 }

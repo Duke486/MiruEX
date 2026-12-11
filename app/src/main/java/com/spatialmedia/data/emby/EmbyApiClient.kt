@@ -239,6 +239,9 @@ class EmbyApiClient(
                 if (includeItemTypes != null) {
                     addQueryParameter("IncludeItemTypes", includeItemTypes)
                 }
+                if (viewMode == LibraryViewMode.EPISODES) {
+                    addQueryParameter("IsMissing", "false")
+                }
             }
             .addQueryParameter("Fields", fields)
             .addQueryParameter("EnableImages", "true")
@@ -483,6 +486,7 @@ class EmbyApiClient(
         val url = apiUrlBuilder(current, "Shows", seriesId, "Episodes")
             .addQueryParameter("UserId", requireUserId(current))
             .addQueryParameter("SeasonId", seasonId)
+            .addQueryParameter("IsMissing", "false")
             .addQueryParameter("Fields", "Overview,Path,MediaSources")
             .build()
         val body = executeGet(url = url, endpointCategory = "episodes", targetServer = current)
@@ -1006,7 +1010,7 @@ class EmbyApiClient(
         private const val SHUFFLE_PLAYABLE_FIELDS =
             "Overview,Genres,Path,OriginalTitle,ProductionYear,CommunityRating,SeriesName,SeriesId,ParentIndexNumber,IndexNumber"
         internal const val DEFAULT_DEVICE_ID = "quest3-spatial-cinema"
-        private const val DEFAULT_CLIENT_NAME = "SpatialCinemaVR"
+        private const val DEFAULT_CLIENT_NAME = "MiruEX"
         private const val DEFAULT_CLIENT_VERSION = "0.1.0"
         private const val DEFAULT_ITEM_COLLECTIONS_LIMIT = 24
         private const val DEFAULT_PRIMARY_MAX_WIDTH = 480

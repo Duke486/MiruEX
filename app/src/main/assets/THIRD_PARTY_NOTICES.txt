@@ -1,0 +1,27 @@
+MiruEX — Third-Party Open Source & API Notices
+==============================================
+
+1. TMDB Attribution
+-------------------
+This product uses the TMDB API but is not endorsed or certified by TMDB.
+本产品使用 TMDB API，但未获得 TMDB 的认可或认证。
+
+2. Platform SDK
+---------------
+- Meta Spatial SDK (0.15.0)
+  Copyright (c) Meta Platforms, Inc. and affiliates.
+  Subject to the Meta Platform Technologies SDK License Agreement.
+
+3. Open Source Components
+-------------------------
+- AndroidX / Jetpack Compose / AndroidX Media3 (1.9.0) — Apache License 2.0
+- Kotlin / Kotlinx Coroutines / Kotlinx Serialization — Apache License 2.0
+- OkHttp (4.12.0) / Okio — Apache License 2.0
+- Coil 3 (3.2.0) — Apache License 2.0
+- libass-android (ass-media / ass-kt 0.5.1) — MIT License (bundles libass [ISC], HarfBuzz [MIT], FreeType [FTL], FriBidi [LGPL-2.1+])
+- Jellyfin Media3 FFmpeg Decoder (1.9.0+1) — GNU GPL v3.0 (wrapper) / FFmpeg
+
+4. License & Disclaimer
+-----------------------
+MiruEX original source code is licensed under GNU GPL v3.0 with a linking exception for the Meta Spatial SDK (see LICENSE and LICENSE-EXCEPTION.md in the repository).
+MiruEX is a local and self-hosted media player client only and provides no media content or data sources.

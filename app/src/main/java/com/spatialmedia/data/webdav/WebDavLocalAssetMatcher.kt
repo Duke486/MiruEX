@@ -31,7 +31,7 @@ data class ParsedTitleAndYear(
 )
 
 /**
- * Infuse-style local media asset matcher for WebDAV directories.
+ * Standard local media asset matcher for WebDAV directories.
  *
  * Identifies streamable video files (excluding disc images like `.iso` and hidden sidecars),
  * matches companion `.nfo`, `poster/folder/cover`, `fanart/backdrop`, and same-name subtitles

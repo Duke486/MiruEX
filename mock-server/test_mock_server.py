@@ -373,7 +373,7 @@ def test_cdn_strict_no_auth_header_leak_rejection(client: TestClient) -> None:
 # 3. Mock WebDAV Service Tests
 # ---------------------------------------------------------------------------
 
-def test_webdav_propfind_and_infuse_layout(client: TestClient) -> None:
+def test_webdav_propfind_and_standard_layout(client: TestClient) -> None:
     # OPTIONS
     opt = client.options("/webdav/")
     assert opt.status_code == 200
@@ -392,7 +392,7 @@ def test_webdav_propfind_and_infuse_layout(client: TestClient) -> None:
     for folder in ("Movies", "TV Shows", "VR180", "Anime"):
         assert folder in display_names
 
-    # PROPFIND inside Infuse movie folder
+    # PROPFIND inside standard movie folder
     movie_dir = "/webdav/Movies/" + quote("Orbital Horizon (2024)") + "/"
     pf_movie = client.request("PROPFIND", movie_dir, headers={"Depth": "1"})
     assert pf_movie.status_code == 207

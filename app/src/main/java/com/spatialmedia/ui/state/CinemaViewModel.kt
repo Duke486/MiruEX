@@ -296,8 +296,15 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
     private val _uiState = MutableStateFlow(CinemaUiState(isLoading = true))
     val uiState: StateFlow<CinemaUiState> = _uiState.asStateFlow()
 
+    private val _voiceAudioLevel = MutableStateFlow(0f)
+    val voiceAudioLevel: StateFlow<Float> = _voiceAudioLevel.asStateFlow()
+
     val playerState: StateFlow<PlayerUiState> = playbackEngine.state
     val assHandler: AssHandler get() = playbackEngine.assHandler
+
+    fun warmupPlaybackEngine() {
+        playbackEngine.warmupIfNeeded()
+    }
 
     init {
         initializeSession()
@@ -612,24 +619,26 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
         }
         val cache = sessionCacheManager.forServer(server.id)
         val libs = if (state.libraries.isNotEmpty()) state.libraries else cache.libraries
-        val cw = if (state.continueWatching.isNotEmpty()) state.continueWatching else cache.continueWatching
-        val randomPicks = if (state.homeRandomPicks.isNotEmpty()) state.homeRandomPicks else cache.homeRandomPicks
+        val useAuthoritativeState = cache.homeShelvesLoaded
+        val cw = if (useAuthoritativeState) state.continueWatching else if (state.continueWatching.isNotEmpty()) state.continueWatching else cache.continueWatching
+        val randomPicks = if (useAuthoritativeState) state.homeRandomPicks else if (state.homeRandomPicks.isNotEmpty()) state.homeRandomPicks else cache.homeRandomPicks
         val latestMovies = if (server.type == SourceType.WEBDAV) {
-            if (state.homeLatestMovies.isNotEmpty()) state.homeLatestMovies else cache.homeLatestMovies
+            if (useAuthoritativeState) state.homeLatestMovies else if (state.homeLatestMovies.isNotEmpty()) state.homeLatestMovies else cache.homeLatestMovies
         } else {
             emptyList()
         }
         val latestShows = if (server.type == SourceType.WEBDAV) {
-            if (state.homeLatestShows.isNotEmpty()) state.homeLatestShows else cache.homeLatestShows
+            if (useAuthoritativeState) state.homeLatestShows else if (state.homeLatestShows.isNotEmpty()) state.homeLatestShows else cache.homeLatestShows
         } else {
             emptyList()
         }
         val embyShelves = if (server.type == SourceType.EMBY) {
-            if (state.latestShelves.isNotEmpty()) state.latestShelves else cache.latestShelves
+            if (useAuthoritativeState) state.latestShelves else if (state.latestShelves.isNotEmpty()) state.latestShelves else cache.latestShelves
         } else {
             emptyList()
         }
         if (libs.isEmpty() && cw.isEmpty() && randomPicks.isEmpty() && latestMovies.isEmpty() && latestShows.isEmpty() && embyShelves.isEmpty()) {
+            homePageSnapshotStore.delete(server.id)
             return
         }
         homePageSnapshotStore.save(
@@ -817,6 +826,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
             cache.homeLatestMovies = persistedHome.homeLatestMovies
             cache.homeLatestShows = persistedHome.homeLatestShows
             cache.webDavLastScanEpochMs = persistedHome.webDavLastScanEpochMs
+            cache.homeShelvesLoaded = true
         }
         val hasInstantHomeSnapshot = targetDest == AppDestination.Home && (
             cache.homeLatestMovies.isNotEmpty() ||
@@ -866,13 +876,40 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                     "(server=${server.id}, libs=${initialLibraries.size}, cw=${cache.continueWatching.size}, " +
                     "movies=${cache.homeLatestMovies.size}, shows=${cache.homeLatestShows.size})"
             )
-            // 已 0ms 呈现上次退出时的完整首页：仅做极轻量连通探测，绝不为了显示首页去反序列化整库！
-            // 用户进入具体媒体库/电影/剧集/详情/播放/刷新时再按需懒加载完整索引。
+            // 已 0ms 呈现上次退出时的完整首页：先做轻量连通探测；
+            // 仅当策略为 SMART_INCREMENTAL 且持久化索引已超 24h TTL（或存在未扫描的新收藏目录）时，才后台静默执行一次增量核查。
             launchWebDavConnectivityCheck(
                 server = server,
                 repo = repo,
                 expectedGen = expectedGen,
-                onConnected = null
+                onConnected = {
+                    val liveServer = _uiState.value.activeServer?.takeIf { it.id == server.id } ?: server
+                    if (sessionGeneration == expectedGen &&
+                        targetLibId != null &&
+                        liveServer.webDavScanPolicy == WebDavScanPolicy.SMART_INCREMENTAL
+                    ) {
+                        val maxAgeMs = WebDavScanDecisionPolicy.maxAgeMsForPolicy(liveServer.webDavScanPolicy)
+                        viewModelScope.launch {
+                            val hasFresh = withContext(Dispatchers.IO) {
+                                repo.hasFreshPersistedIndex(targetLibId, maxAgeMs = maxAgeMs)
+                            }
+                            if (sessionGeneration == expectedGen && !hasFresh) {
+                                launchWebDavLibraryProgressiveLoad(
+                                    serverId = liveServer.id,
+                                    repo = repo,
+                                    libraryId = targetLibId,
+                                    query = _uiState.value.searchQuery,
+                                    sortBy = _uiState.value.sortBy,
+                                    sortDirection = _uiState.value.sortDirection,
+                                    expectedGen = expectedGen,
+                                    forceRefresh = false,
+                                    preserveExistingOnScreen = true,
+                                    userInitiatedScan = false
+                                )
+                            }
+                        }
+                    }
+                }
             )
             return
         }
@@ -1335,7 +1372,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
         }
 
         if (targetDest == AppDestination.WebDavFiles && finalWebDavRepo != null) {
-            // Infuse 逻辑：首次连接 WebDAV 且尚未收藏媒体库目录时，直接进入文件目录浏览器让用户点星收藏
+            // 首次连接 WebDAV 且尚未收藏媒体库目录时，直接进入文件目录浏览器让用户点星收藏
             _uiState.update {
                 it.copy(
                     items = emptyList(),
@@ -1527,17 +1564,16 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                                 repo.getGlobalShuffleItems(limit = HOME_SHELF_LIMIT).getOrDefault(emptyList())
                             }
                             if (sessionGeneration != expectedGen) return@launch
-                            if (randomPicks.isNotEmpty()) {
-                                cache.homeRandomPicks = randomPicks
-                                _uiState.update { state ->
-                                    if (state.activeServer?.id != serverId) state
-                                    else state.copy(homeRandomPicks = randomPicks)
-                                }
+                            cache.homeRandomPicks = randomPicks
+                            _uiState.update { state ->
+                                if (state.activeServer?.id != serverId) state
+                                else state.copy(homeRandomPicks = randomPicks)
                             }
                         }
                     }
                 }
                 if (sessionGeneration == expectedGen) {
+                    cache.homeShelvesLoaded = true
                     schedulePersistHomeSnapshot(serverId)
                 }
             } finally {
@@ -1550,6 +1586,250 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
             }
         }
     }
+
+    /**
+     * WebDAV 扫库、刮削、收藏目录变更完成后的统一权威同步入口：
+     * 1. 彻底失效受影响的列表分页、虚拟分类页（电影/剧集/全局搜索）、详情、分季/单集与目录浏览缓存；
+     * 2. 从仓库最新索引重算「继续观看 / 最新电影 / 最新剧集 / 随机推荐」，立即写入会话缓存与磁盘首页快照；
+     * 3. 若该服务器当前处于活跃状态，同步刷新首页书架、当前可见列表（含电影/剧集/单库/搜索页）及打开中的详情页。
+     */
+    private suspend fun syncWebDavHomeAndVisibleViewAfterChange(
+        server: ServerConfig,
+        repo: WebDavRepository,
+        scannedLibraryId: String,
+        forceRefreshRandom: Boolean,
+        expectedGen: Long?
+    ) {
+        if (expectedGen != null && sessionGeneration != expectedGen) return
+        val serverId = server.id
+        val cache = sessionCacheManager.forServer(serverId)
+        cache.invalidateAfterWebDavCatalogChange(
+            scannedLibraryId = scannedLibraryId,
+            virtualLibraryIds = VIRTUAL_WEBDAV_LIBRARY_IDS
+        )
+
+        val (freshLibraries, freshContinue, freshMovies, freshShows, freshRandom, updatedLastScanMs) = withContext(Dispatchers.IO) {
+            val libs = repo.getLibraries().getOrNull() ?: cache.libraries
+            val cw = repo.getContinueWatching(limit = 16).getOrDefault(emptyList())
+            val movies = repo.getCachedItemsByMediaTypesImmediate(
+                mediaTypes = MOVIE_MEDIA_TYPES,
+                sortBy = MediaSortBy.DATE_CREATED,
+                sortDirection = SortDirection.DESCENDING
+            ).take(HOME_SHELF_LIMIT)
+            val shows = repo.getCachedItemsByMediaTypesImmediate(
+                mediaTypes = SHOW_MEDIA_TYPES,
+                sortBy = MediaSortBy.DATE_CREATED,
+                sortDirection = SortDirection.DESCENDING
+            ).take(HOME_SHELF_LIMIT)
+            val existingRandom = cache.homeRandomPicks
+            val randomPicks = if (forceRefreshRandom || existingRandom.isEmpty()) {
+                repo.getGlobalShuffleItems(limit = HOME_SHELF_LIMIT).getOrDefault(emptyList())
+            } else {
+                // 保留当前随机推荐顺序，同时剔除远端已删除条目并回填最新刮削元数据；若全部失效或不足则重新抽取
+                val allLive = repo.getCachedItemsImmediate(WebDavRepository.AGGREGATED_LIBRARY_ID)
+                val liveById = allLive.associateBy { it.id }
+                val refreshed = existingRandom.mapNotNull { liveById[it.id] }
+                if (refreshed.size == existingRandom.size && refreshed.isNotEmpty()) {
+                    refreshed
+                } else {
+                    repo.getGlobalShuffleItems(limit = HOME_SHELF_LIMIT).getOrDefault(emptyList())
+                }
+            }
+            val scanEpoch = repo.getLastFullScanEpochMs()
+            WebDavHomeSyncPayload(
+                libraries = libs,
+                continueWatching = cw,
+                latestMovies = movies,
+                latestShows = shows,
+                randomPicks = randomPicks,
+                lastScanEpochMs = scanEpoch
+            )
+        }
+        if (expectedGen != null && sessionGeneration != expectedGen) return
+
+        cache.libraries = freshLibraries
+        cache.continueWatching = freshContinue
+        cache.homeLatestMovies = freshMovies
+        cache.homeLatestShows = freshShows
+        cache.homeRandomPicks = freshRandom
+        cache.webDavLastScanEpochMs = updatedLastScanMs
+        cache.homeShelvesLoaded = true
+
+        // 直接原子落盘最新首页快照（即使是非活跃服后台扫库或用户立刻退出也能 0ms 还原最新首页）
+        if (!server.isLocked) {
+            homePageSnapshotStore.save(
+                server = server,
+                libraries = freshLibraries,
+                continueWatching = freshContinue,
+                homeRandomPicks = freshRandom,
+                homeLatestMovies = freshMovies,
+                homeLatestShows = freshShows,
+                latestShelves = emptyList(),
+                webDavLastScanEpochMs = updatedLastScanMs,
+                blocking = false
+            )
+        } else {
+            homePageSnapshotStore.delete(serverId)
+        }
+
+        val currentState = _uiState.value
+        val isActiveServer = currentState.activeServer?.id == serverId
+        _uiState.update { state ->
+            val updatedScanMap = state.webDavLastScanByServerId + (serverId to updatedLastScanMs)
+            if (state.activeServer?.id != serverId) {
+                state.copy(webDavLastScanByServerId = updatedScanMap)
+            } else {
+                state.copy(
+                    libraries = if (freshLibraries.isNotEmpty() || state.activeServer.favoriteDirs.isEmpty()) freshLibraries else state.libraries,
+                    continueWatching = freshContinue,
+                    homeLatestMovies = freshMovies,
+                    homeLatestShows = freshShows,
+                    homeRandomPicks = freshRandom,
+                    isHomeShelvesLoading = false,
+                    webDavLastScanEpochMs = updatedLastScanMs,
+                    webDavLastScanByServerId = updatedScanMap
+                )
+            }
+        }
+        if (!isActiveServer) return
+
+        // 同步刷新当前可见的列表页（电影 / 剧集 / 全局搜索 / 具体收藏媒体库）
+        val liveState = _uiState.value
+        if (liveState.activeServer?.id != serverId) return
+        val liveQuery = liveState.searchQuery
+        val liveSort = liveState.sortBy
+        val liveSortDir = liveState.sortDirection
+        val finalLimit = maxOf(PAGE_SIZE, liveState.items.size)
+
+        val visibleLibraryId = when {
+            liveState.destination is AppDestination.Movies -> VIRTUAL_MOVIES_LIBRARY_ID
+            liveState.destination is AppDestination.Shows -> VIRTUAL_SHOWS_LIBRARY_ID
+            liveState.destination is AppDestination.Home && liveQuery.isNotBlank() -> VIRTUAL_GLOBAL_SEARCH_ID
+            liveState.destination is AppDestination.Library -> (liveState.destination as AppDestination.Library).libraryId
+            else -> liveState.selectedLibraryId ?: scannedLibraryId
+        }
+        val visibleVirtualTypes = mediaTypesForVirtualLibrary(visibleLibraryId)
+        val refreshedPageResult = withContext(Dispatchers.IO) {
+            if (visibleVirtualTypes != null) {
+                runCatchingCancellable {
+                    val all = repo.getCachedItemsByMediaTypesImmediate(
+                        mediaTypes = visibleVirtualTypes,
+                        searchQuery = liveQuery.takeIf { it.isNotBlank() },
+                        sortBy = liveSort,
+                        sortDirection = liveSortDir
+                    )
+                    PaginatedItems(items = all.take(finalLimit), totalCount = all.size)
+                }
+            } else {
+                repo.getItems(
+                    libraryId = visibleLibraryId,
+                    startIndex = 0,
+                    limit = finalLimit,
+                    searchQuery = liveQuery.takeIf { it.isNotBlank() },
+                    sortBy = liveSort,
+                    sortDirection = liveSortDir
+                )
+            }
+        }
+        if (expectedGen != null && sessionGeneration != expectedGen) return
+
+        refreshedPageResult.onSuccess { page ->
+            val cachedPage = cache.putLibraryPage(
+                libraryId = visibleLibraryId,
+                sortBy = liveSort,
+                searchQuery = liveQuery,
+                items = page.items,
+                totalCount = page.totalCount,
+                loadedAtMs = System.currentTimeMillis(),
+                sortDirection = liveSortDir
+            )
+            _uiState.update { state ->
+                val matchesVisible = when {
+                    visibleLibraryId == VIRTUAL_MOVIES_LIBRARY_ID -> state.destination is AppDestination.Movies
+                    visibleLibraryId == VIRTUAL_SHOWS_LIBRARY_ID -> state.destination is AppDestination.Shows
+                    visibleLibraryId == VIRTUAL_GLOBAL_SEARCH_ID -> state.destination is AppDestination.Home && state.searchQuery == liveQuery
+                    else -> state.selectedLibraryId == visibleLibraryId
+                }
+                if (state.activeServer?.id != serverId ||
+                    !matchesVisible ||
+                    state.sortBy != liveSort ||
+                    state.sortDirection != liveSortDir ||
+                    state.searchQuery != liveQuery
+                ) {
+                    state.copy(isLoading = false)
+                } else {
+                    state.copy(
+                        items = cachedPage.items,
+                        totalItemsCount = cachedPage.totalCount,
+                        hasMoreItems = cachedPage.hasMore,
+                        isLoading = false,
+                        isLoadingMore = false
+                    )
+                }
+            }
+        }
+
+        // 若用户正打开某部影片/剧集的详情页，先取消并发中的旧详情加载，再同步刷新其最新元数据或清理已被远端删除的失效详情
+        val openItem = _uiState.value.selectedItem
+        if (openItem != null && _uiState.value.activeServer?.id == serverId) {
+            detailLoadJob?.cancel()
+            episodeDetailHydrateJob?.cancel()
+            episodeDetailHydrateJob = null
+            val detailResult = withContext(Dispatchers.IO) { repo.getItemDetail(openItem.id) }
+            if (expectedGen != null && sessionGeneration != expectedGen) return
+            detailResult.onSuccess { latestItem ->
+                cache.putDetail(latestItem)
+                val updatedSeasons = if (latestItem.type == MediaType.SERIES) {
+                    withContext(Dispatchers.IO) { repo.getSeasons(latestItem.id).getOrNull() }
+                } else {
+                    null
+                }
+                val targetSeasonId = updatedSeasons?.let { list ->
+                    val currentSeasonId = _uiState.value.selectedSeasonId
+                    list.firstOrNull { it.id == currentSeasonId }?.id ?: list.firstOrNull()?.id
+                }
+                val updatedEpisodes = if (latestItem.type == MediaType.SERIES && targetSeasonId != null) {
+                    withContext(Dispatchers.IO) { repo.getEpisodes(latestItem.id, targetSeasonId).getOrNull() }
+                } else {
+                    null
+                }
+                if (expectedGen != null && sessionGeneration != expectedGen) return
+                if (updatedSeasons != null) {
+                    cache.putSeasons(latestItem.id, updatedSeasons)
+                }
+                if (targetSeasonId != null && updatedEpisodes != null) {
+                    cache.putEpisodes(latestItem.id, targetSeasonId, updatedEpisodes)
+                }
+                _uiState.update { state ->
+                    if (state.activeServer?.id != serverId || state.selectedItem?.id != latestItem.id) state
+                    else state.copy(
+                        selectedItem = latestItem,
+                        seasons = updatedSeasons ?: state.seasons,
+                        selectedSeasonId = targetSeasonId ?: state.selectedSeasonId,
+                        episodes = updatedEpisodes ?: state.episodes
+                    )
+                }
+            }.onFailure { err ->
+                if (err is NoSuchElementException) {
+                    _uiState.update { state ->
+                        if (state.activeServer?.id != serverId || state.selectedItem?.id != openItem.id) state
+                        else clearDetailOverlayFields(state).copy(
+                            statusMessage = "「${openItem.title}」已从远端移除"
+                        )
+                    }
+                }
+            }
+        }
+    }
+
+    private data class WebDavHomeSyncPayload(
+        val libraries: List<MediaLibrary>,
+        val continueWatching: List<MediaItem>,
+        val latestMovies: List<MediaItem>,
+        val latestShows: List<MediaItem>,
+        val randomPicks: List<MediaItem>,
+        val lastScanEpochMs: Long
+    )
 
     /**
      * 首页「随机推荐」书架一键「换一批」。
@@ -1956,7 +2236,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
 
         webDavScanJob = viewModelScope.launch {
             try {
-            // 第一步：毫秒级校验持久化索引新鲜度（遵循 Infuse 扫库策略）并读取本地缓存立即上屏
+            // 第一步：毫秒级校验持久化索引新鲜度（遵循智能扫库策略）并读取本地缓存立即上屏
             val maxAgeMs = WebDavScanDecisionPolicy.maxAgeMsForPolicy(policy)
             val (hasFreshPersisted, lastScanMs, immediate) = withContext(Dispatchers.IO) {
                 val fresh = repo.hasFreshPersistedIndex(libraryId = libraryId, maxAgeMs = maxAgeMs)
@@ -2089,11 +2369,14 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
             var batchUiFlushJob: Job? = null
             val scanScope = this
 
+            val shouldVerifyRemoteDirs = forceRefresh || userInitiatedScan || !hasFreshPersisted
             val scanResult = try {
                 withContext(Dispatchers.IO) {
                     repo.indexLibraryProgressive(
                         libraryId = libraryId,
                         forceRefresh = forceRefresh,
+                        resetSessionScanState = shouldVerifyRemoteDirs,
+                        verifyAllDirectories = shouldVerifyRemoteDirs,
                         onProgress = { progress ->
                             if (sessionGeneration != expectedGen) return@indexLibraryProgressive
                             val banner = buildWebDavScanBanner(progress)
@@ -2105,6 +2388,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                         onItemsBatch = { batchItems ->
                             if (sessionGeneration != expectedGen) return@indexLibraryProgressive
                             synchronized(discoveredMap) {
+                                discoveredMap.clear()
                                 for (item in batchItems) {
                                     discoveredMap[item.id] = item
                                 }
@@ -2187,106 +2471,40 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
             if (sessionGeneration != expectedGen) return@launch
 
             scanResult.onSuccess {
+                val activeServerSnapshot = _uiState.value.activeServer?.takeIf { it.id == serverId }
+                    ?: _uiState.value.servers.firstOrNull { it.id == serverId }
                 cache.markWebDavLibraryIndexed(libraryId)
                 if (libraryId == WebDavRepository.AGGREGATED_LIBRARY_ID) {
-                    _uiState.value.activeServer
-                        ?.takeIf { it.id == serverId }
+                    activeServerSnapshot
                         ?.favoriteDirs
                         ?.forEach { favDir ->
                             cache.markWebDavLibraryIndexed(WebDavPathUtils.normalizePath(favDir))
                         }
                 }
-                val updatedLastScanMs = withContext(Dispatchers.IO) {
-                    repo.getLastFullScanEpochMs()
-                }
-                if (sessionGeneration != expectedGen) return@launch
-                cache.webDavLastScanEpochMs = updatedLastScanMs
-
-                val currentState = _uiState.value
-                val liveQuery = currentState.searchQuery
-                val liveSort = currentState.sortBy
-                val liveSortDir = currentState.sortDirection
-                val finalLimit = maxOf(PAGE_SIZE, currentState.items.size)
-
-                // 从内存索引取权威分页（<2ms）并同步最新继续观看
-                val finalPageResult = withContext(Dispatchers.IO) {
-                    repo.getItems(
-                        libraryId = libraryId,
-                        startIndex = 0,
-                        limit = finalLimit,
-                        searchQuery = liveQuery.takeIf { it.isNotBlank() },
-                        sortBy = liveSort,
-                        sortDirection = liveSortDir
+                _uiState.update { state ->
+                    if (state.activeServer?.id != serverId) state
+                    else state.copy(
+                        isTestingServer = false,
+                        serverConnectionStatus = ServerConnectionStatus.CONNECTED,
+                        serverConnectionError = null
                     )
                 }
-                val continueResult = withContext(Dispatchers.IO) {
-                    repo.getContinueWatching(limit = 16)
+
+                // 统一失效旧分页/虚拟库/详情/剧集缓存，并立刻刷新首页全部书架、当前可见列表、打开中的详情页及磁盘首页快照
+                if (activeServerSnapshot != null) {
+                    syncWebDavHomeAndVisibleViewAfterChange(
+                        server = activeServerSnapshot,
+                        repo = repo,
+                        scannedLibraryId = libraryId,
+                        forceRefreshRandom = true,
+                        expectedGen = expectedGen
+                    )
                 }
                 if (sessionGeneration != expectedGen) return@launch
-
-                val updatedContinue = continueResult.getOrNull()
-                if (updatedContinue != null) {
-                    cache.continueWatching = updatedContinue
-                }
-
-                // 同步刷新首页「最新电影 / 最新剧集 / 随机推荐」书架
-                launchHomeShelvesFetch(
-                    serverId = serverId,
-                    repo = repo,
-                    expectedGen = expectedGen,
-                    forceRefreshRandom = cache.homeRandomPicks.isEmpty()
-                )
-
-                finalPageResult.onSuccess { page ->
-                    val cached = cache.putLibraryPage(
-                        libraryId = libraryId,
-                        sortBy = liveSort,
-                        searchQuery = liveQuery,
-                        items = page.items,
-                        totalCount = page.totalCount,
-                        loadedAtMs = System.currentTimeMillis(),
-                        sortDirection = liveSortDir
-                    )
-                    val reachedEnd = page.items.isEmpty() || cached.items.size >= cached.totalCount
-                    _uiState.update { state ->
-                        val base = state.copy(
-                            continueWatching = updatedContinue ?: state.continueWatching,
-                            webDavLastScanEpochMs = updatedLastScanMs,
-                            webDavLastScanByServerId = state.webDavLastScanByServerId + (serverId to updatedLastScanMs),
-                            isTestingServer = if (state.activeServer?.id == serverId) false else state.isTestingServer,
-                            serverConnectionStatus = if (state.activeServer?.id == serverId) {
-                                ServerConnectionStatus.CONNECTED
-                            } else {
-                                state.serverConnectionStatus
-                            },
-                            serverConnectionError = if (state.activeServer?.id == serverId) {
-                                null
-                            } else {
-                                state.serverConnectionError
-                            }
-                        )
-                        if (base.activeServer?.id != serverId ||
-                            base.selectedLibraryId != libraryId ||
-                            base.sortBy != liveSort ||
-                            base.sortDirection != liveSortDir ||
-                            base.searchQuery != liveQuery
-                        ) {
-                            base.copy(isLoading = false)
-                        } else {
-                            base.copy(
-                                items = cached.items,
-                                totalItemsCount = cached.totalCount,
-                                hasMoreItems = !reachedEnd,
-                                isLoading = false,
-                                isLoadingMore = false
-                            )
-                        }
-                    }
-                }
 
                 onScanCompleted?.invoke()
 
-                if (liveQuery.isBlank() && tmdbApiClient.isConfigured()) {
+                if (tmdbApiClient.isConfigured()) {
                     launchWebDavScrape(
                         libraryId = libraryId,
                         forceRescrape = false,
@@ -2428,7 +2646,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
             return
         }
 
-        // Infuse 统一首页（WebDAV 与 Emby 一视同仁）：继续观看 + 随机推荐 + 最新电影 + 最新剧集 + 媒体库
+        // 统一精选首页（WebDAV 与 Emby 一视同仁）：继续观看 + 随机推荐 + 最新电影 + 最新剧集 + 媒体库
         val cache = sessionCacheManager.forServer(server.id)
         val targetLib = if (server.type == SourceType.WEBDAV) {
             libraries.firstOrNull { it.id == WebDavRepository.AGGREGATED_LIBRARY_ID }?.id
@@ -2457,6 +2675,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
         cache.embyFolderStack = emptyList()
         cache.lastSearchQuery = ""
 
+        val useAuthoritativeHomeCache = cache.homeShelvesLoaded
         _uiState.update { state ->
             state.copy(
                 destination = AppDestination.Home,
@@ -2466,13 +2685,14 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                 webDavCategoryFilter = WebDavLibraryCategory.ALL,
                 webDavGenreFilter = null,
                 latestShelves = if (isEmby) {
-                    if (cachedShelves.isNotEmpty()) cachedShelves else state.latestShelves
+                    if (cachedShelves.isNotEmpty() || useAuthoritativeHomeCache) cachedShelves else state.latestShelves
                 } else {
                     emptyList()
                 },
-                homeRandomPicks = if (cache.homeRandomPicks.isNotEmpty()) cache.homeRandomPicks else state.homeRandomPicks,
-                homeLatestMovies = if (isEmby) emptyList() else if (cachedMovies.isNotEmpty()) cachedMovies else state.homeLatestMovies,
-                homeLatestShows = if (isEmby) emptyList() else if (cachedShows.isNotEmpty()) cachedShows else state.homeLatestShows,
+                homeRandomPicks = if (cache.homeRandomPicks.isNotEmpty() || useAuthoritativeHomeCache) cache.homeRandomPicks else state.homeRandomPicks,
+                homeLatestMovies = if (isEmby) emptyList() else if (cachedMovies.isNotEmpty() || useAuthoritativeHomeCache) cachedMovies else state.homeLatestMovies,
+                homeLatestShows = if (isEmby) emptyList() else if (cachedShows.isNotEmpty() || useAuthoritativeHomeCache) cachedShows else state.homeLatestShows,
+                continueWatching = if (cache.continueWatching.isNotEmpty() || useAuthoritativeHomeCache) cache.continueWatching else state.continueWatching,
                 selectedItem = null,
                 seasons = emptyList(),
                 selectedSeasonId = null,
@@ -2486,14 +2706,14 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                 totalItemsCount = cachedPage?.totalCount ?: state.totalItemsCount,
                 hasMoreItems = cachedPage?.hasMore ?: state.hasMoreItems,
                 isLoading = false,
-                isHomeShelvesLoading = !hasCachedHomeShelves && libraries.isNotEmpty(),
+                isHomeShelvesLoading = !hasCachedHomeShelves && !useAuthoritativeHomeCache && libraries.isNotEmpty(),
                 isLoadingMore = false
             )
         }
 
         // Emby 返回首页时后台静默同步「继续观看」与各媒体库书架；
-        // WebDAV 若首页快照已在屏则直接复用，绝不反复全量读库！
-        if (isEmby || !hasCachedHomeShelves) {
+        // WebDAV 若首页快照已在屏则直接复用，仅当尚未加载过首页书架时补拉一次！
+        if (isEmby || (!hasCachedHomeShelves && !useAuthoritativeHomeCache)) {
             viewModelScope.launch {
                 val continueResult = withContext(Dispatchers.IO) {
                     repo.getContinueWatching(limit = 16)
@@ -2528,7 +2748,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     /**
-     * Infuse 独立「电影」分类浏览页：支持多维排序、正序/倒序、未观看/已观看/VR筛选与类型胶囊。
+     * 独立「电影」分类浏览页：支持多维排序、正序/倒序、未观看/已观看/VR筛选与类型胶囊。
      */
     fun selectMovies() {
         selectTypedDestination(
@@ -2538,7 +2758,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     /**
-     * Infuse 独立「剧集」分类浏览页：支持多维排序、正序/倒序、未观看/已观看筛选与类型胶囊。
+     * 独立「剧集」分类浏览页：支持多维排序、正序/倒序、未观看/已观看筛选与类型胶囊。
      */
     fun selectShows() {
         selectTypedDestination(
@@ -3079,45 +3299,47 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
             else -> state.selectedLibraryId ?: state.libraries.firstOrNull()?.id ?: return
         }
 
-        // 同时静默刷新继续观看与首页各书架
-        viewModelScope.launch {
-            val cw = withContext(Dispatchers.IO) { repo.getContinueWatching(limit = 16) }.getOrNull()
-            if (sessionGeneration != expectedGen || cw == null) return@launch
-            sessionCacheManager.forServer(server.id).continueWatching = cw
-            _uiState.update { current ->
-                if (current.activeServer?.id != server.id) current
-                else current.copy(continueWatching = cw)
-            }
-        }
-        if (state.destination == AppDestination.Home && state.libraries.isNotEmpty()) {
-            launchHomeShelvesFetch(
-                serverId = server.id,
-                repo = repo,
-                expectedGen = expectedGen,
-                forceRefreshRandom = true
-            )
-        }
-        // Emby 首页手动刷新：仅刷新媒体库列表、继续观看、随机推荐与各媒体库书架，绝不额外拉取单库 60 条分页
-        if (server.type == SourceType.EMBY && state.destination == AppDestination.Home) {
+        // Emby 手动刷新：立刻失效列表分页与 10 分钟详情/分季/单集缓存，并同步刷新继续观看、首页书架与各媒体库最新栏
+        if (server.type == SourceType.EMBY) {
+            sessionCacheManager.forServer(server.id).invalidateAfterEmbyRefresh()
             viewModelScope.launch {
-                val libsRes = withContext(Dispatchers.IO) { repo.getLibraries() }
-                if (sessionGeneration != expectedGen) return@launch
-                val refreshedLibs = libsRes.getOrNull()?.takeIf { it.isNotEmpty() } ?: state.libraries
-                sessionCacheManager.forServer(server.id).libraries = refreshedLibs
+                val cw = withContext(Dispatchers.IO) { repo.getContinueWatching(limit = 16) }.getOrNull()
+                if (sessionGeneration != expectedGen || cw == null) return@launch
+                sessionCacheManager.forServer(server.id).continueWatching = cw
                 _uiState.update { current ->
                     if (current.activeServer?.id != server.id) current
-                    else current.copy(libraries = refreshedLibs)
-                }
-                if (refreshedLibs.isNotEmpty()) {
-                    launchEmbyLatestShelvesFetch(
-                        serverId = server.id,
-                        repo = repo,
-                        libraries = refreshedLibs,
-                        expectedGen = expectedGen
-                    )
+                    else current.copy(continueWatching = cw)
                 }
             }
-            return
+            if (state.destination == AppDestination.Home && state.libraries.isNotEmpty()) {
+                launchHomeShelvesFetch(
+                    serverId = server.id,
+                    repo = repo,
+                    expectedGen = expectedGen,
+                    forceRefreshRandom = true
+                )
+            }
+            if (state.destination == AppDestination.Home) {
+                viewModelScope.launch {
+                    val libsRes = withContext(Dispatchers.IO) { repo.getLibraries() }
+                    if (sessionGeneration != expectedGen) return@launch
+                    val refreshedLibs = libsRes.getOrNull()?.takeIf { it.isNotEmpty() } ?: state.libraries
+                    sessionCacheManager.forServer(server.id).libraries = refreshedLibs
+                    _uiState.update { current ->
+                        if (current.activeServer?.id != server.id) current
+                        else current.copy(libraries = refreshedLibs)
+                    }
+                    if (refreshedLibs.isNotEmpty()) {
+                        launchEmbyLatestShelvesFetch(
+                            serverId = server.id,
+                            repo = repo,
+                            libraries = refreshedLibs,
+                            expectedGen = expectedGen
+                        )
+                    }
+                }
+                return
+            }
         }
 
         val currentViewMode = if (server.type == SourceType.EMBY && state.destination is AppDestination.Library) {
@@ -3131,8 +3353,14 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
             null
         }
 
-        // WebDAV 在「电影/剧集」页点击更新片库时，先对聚合库执行增量扫描，扫描完成后再重载当前虚拟库分页
-        if (repo is WebDavRepository && (targetLibId == VIRTUAL_MOVIES_LIBRARY_ID || targetLibId == VIRTUAL_SHOWS_LIBRARY_ID)) {
+        // WebDAV 在「首页 / 电影 / 剧集」页点击「更新片库」时：
+        // 直接对全部收藏媒体库执行真增量目录核查（不提前读旧首页数据竞态），扫完统一刷新首页书架与当前页面！
+        if (repo is WebDavRepository && (
+                state.destination == AppDestination.Home ||
+                    targetLibId == VIRTUAL_MOVIES_LIBRARY_ID ||
+                    targetLibId == VIRTUAL_SHOWS_LIBRARY_ID
+                )
+        ) {
             val aggId = state.libraries.firstOrNull { it.id == WebDavRepository.AGGREGATED_LIBRARY_ID }?.id
                 ?: state.libraries.firstOrNull()?.id
             if (aggId != null) {
@@ -3140,41 +3368,15 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                     server = server,
                     repo = repo,
                     libraryId = aggId,
-                    query = "",
+                    query = state.searchQuery,
                     sortBy = state.sortBy,
                     sortDirection = state.sortDirection,
                     expectedGen = expectedGen,
-                    forceRefresh = true,
+                    forceRefresh = false,
                     preserveExistingOnScreen = true,
                     viewMode = LibraryViewMode.ALL,
                     folderId = null,
-                    userInitiatedScan = true,
-                    onScanCompleted = {
-                        if (sessionGeneration != expectedGen) return@loadLibraryContent
-                        val live = _uiState.value
-                        if (live.activeServer?.id != server.id) return@loadLibraryContent
-                        val cache = sessionCacheManager.forServer(server.id)
-                        cache.clearLibraryPages(VIRTUAL_MOVIES_LIBRARY_ID)
-                        cache.clearLibraryPages(VIRTUAL_SHOWS_LIBRARY_ID)
-                        val liveStillMatches = (targetLibId == VIRTUAL_MOVIES_LIBRARY_ID && live.destination is AppDestination.Movies) ||
-                            (targetLibId == VIRTUAL_SHOWS_LIBRARY_ID && live.destination is AppDestination.Shows)
-                        if (liveStillMatches) {
-                            loadLibraryContent(
-                                server = server,
-                                repo = repo,
-                                libraryId = targetLibId,
-                                query = live.searchQuery,
-                                sortBy = live.sortBy,
-                                sortDirection = live.sortDirection,
-                                expectedGen = expectedGen,
-                                forceRefresh = true,
-                                preserveExistingOnScreen = true,
-                                viewMode = currentViewMode,
-                                folderId = currentFolderId,
-                                userInitiatedScan = true
-                            )
-                        }
-                    }
+                    userInitiatedScan = true
                 )
                 return
             }
@@ -3188,7 +3390,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
             sortBy = state.sortBy,
             sortDirection = state.sortDirection,
             expectedGen = expectedGen,
-            forceRefresh = true,
+            forceRefresh = server.type == SourceType.EMBY,
             preserveExistingOnScreen = true,
             viewMode = currentViewMode,
             folderId = currentFolderId,
@@ -3354,7 +3556,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    // --- Infuse 风格 WebDAV 文件目录浏览、星标收藏、固定捷径与扫库控制 ---
+    // --- WebDAV 文件目录浏览、星标收藏、固定捷径与扫库控制 ---
 
     fun setWebDavCategoryFilter(category: WebDavLibraryCategory) {
         _uiState.update { state ->
@@ -3784,6 +3986,8 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                 repo.indexLibraryProgressive(
                     libraryId = libraryId,
                     forceRefresh = forceRefresh,
+                    resetSessionScanState = true,
+                    verifyAllDirectories = true,
                     onProgress = { progress ->
                         val baseBanner = buildWebDavScanBanner(progress)
                         _uiState.update { state ->
@@ -3798,22 +4002,23 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
             }
 
             scanResult.onSuccess { items ->
-                val updatedLastScanMs = withContext(Dispatchers.IO) { repo.getLastFullScanEpochMs() }
                 val cache = sessionCacheManager.forServer(server.id)
-                cache.clearLibraryPages(libraryId)
-                cache.clearLibraryPages(WebDavRepository.AGGREGATED_LIBRARY_ID)
-                cache.webDavLastScanEpochMs = updatedLastScanMs
                 cache.markWebDavLibraryIndexed(libraryId)
                 if (libraryId == WebDavRepository.AGGREGATED_LIBRARY_ID) {
                     server.favoriteDirs.forEach { fav ->
                         cache.markWebDavLibraryIndexed(WebDavPathUtils.normalizePath(fav))
                     }
                 }
+                syncWebDavHomeAndVisibleViewAfterChange(
+                    server = server,
+                    repo = repo,
+                    scannedLibraryId = libraryId,
+                    forceRefreshRandom = true,
+                    expectedGen = null
+                )
                 val summary = "「${server.name}」$modeLabel 完成：共发现 ${items.size} 部媒体（$scopeLabel）"
                 _uiState.update { state ->
                     state.copy(
-                        webDavLastScanByServerId = state.webDavLastScanByServerId + (server.id to updatedLastScanMs),
-                        webDavLastScanEpochMs = if (state.activeServer?.id == server.id) updatedLastScanMs else state.webDavLastScanEpochMs,
                         scraperNotice = summary,
                         statusMessage = summary,
                         activeTaskBanner = LibraryTaskBanner(
@@ -3826,12 +4031,22 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                         )
                     )
                 }
-                delay(2_400L)
-                _uiState.update { state ->
-                    if (state.activeTaskBanner?.isActive == false) {
-                        state.copy(activeTaskBanner = null)
-                    } else {
-                        state
+                if (tmdbApiClient.isConfigured()) {
+                    launchWebDavScrape(
+                        libraryId = libraryId,
+                        forceRescrape = false,
+                        silentWhenNothingNew = true,
+                        targetServer = server,
+                        targetRepo = repo
+                    )
+                } else {
+                    delay(2_400L)
+                    _uiState.update { state ->
+                        if (state.activeTaskBanner?.isActive == false) {
+                            state.copy(activeTaskBanner = null)
+                        } else {
+                            state
+                        }
                     }
                 }
             }.onFailure { error ->
@@ -3932,6 +4147,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
 
             result.onSuccess {
                 sessionCacheManager.forServer(server.id).clearMediaCatalogCaches()
+                homePageSnapshotStore.delete(server.id)
                 _uiState.update { state ->
                     val stillActive = state.activeServer?.id == server.id
                     val updatedMap = state.webDavLastScanByServerId + (server.id to 0L)
@@ -3940,7 +4156,12 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                             items = emptyList(),
                             totalItemsCount = 0,
                             hasMoreItems = false,
+                            homeLatestMovies = emptyList(),
+                            homeLatestShows = emptyList(),
+                            homeRandomPicks = emptyList(),
+                            continueWatching = emptyList(),
                             isLoading = false,
+                            isHomeShelvesLoading = false,
                             webDavLastScanEpochMs = 0L,
                             webDavLastScanByServerId = updatedMap,
                             scrapeProgress = null,
@@ -4203,6 +4424,15 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
             }
 
             if (!isActiveTarget || _uiState.value.activeServer?.id != finalServer.id) {
+                if (!added) {
+                    syncWebDavHomeAndVisibleViewAfterChange(
+                        server = finalServer,
+                        repo = repo,
+                        scannedLibraryId = WebDavRepository.AGGREGATED_LIBRARY_ID,
+                        forceRefreshRandom = true,
+                        expectedGen = null
+                    )
+                }
                 _uiState.update { state ->
                     state.copy(
                         servers = savedConfig.servers,
@@ -4226,13 +4456,25 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                     items = if (newLibraries.isEmpty()) emptyList() else state.items,
                     totalItemsCount = if (newLibraries.isEmpty()) 0 else state.totalItemsCount,
                     hasMoreItems = if (newLibraries.isEmpty()) false else state.hasMoreItems,
+                    homeLatestMovies = if (newLibraries.isEmpty()) emptyList() else state.homeLatestMovies,
+                    homeLatestShows = if (newLibraries.isEmpty()) emptyList() else state.homeLatestShows,
+                    homeRandomPicks = if (newLibraries.isEmpty()) emptyList() else state.homeRandomPicks,
                     scraperNotice = noticeText,
                     statusMessage = noticeText
                 )
             }
 
-            // 刚收藏目录时在后台流式预索引并增量刮削该目录（不阻塞文件目录浏览，支持随时取消）
-            if (added) {
+            if (!added) {
+                // 取消收藏目录后立刻刷新首页与可见列表，避免被移除目录的影片继续残留在首页
+                syncWebDavHomeAndVisibleViewAfterChange(
+                    server = finalServer,
+                    repo = repo,
+                    scannedLibraryId = WebDavRepository.AGGREGATED_LIBRARY_ID,
+                    forceRefreshRandom = true,
+                    expectedGen = expectedGen
+                )
+            } else {
+                // 刚收藏目录时在后台流式预索引并增量刮削该目录（不阻塞文件目录浏览，支持随时取消）
                 webDavScanJob?.cancel()
                 activeScanServerId = finalServer.id
                 _uiState.update {
@@ -4253,6 +4495,8 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                         repo.indexLibraryProgressive(
                             libraryId = normalizedPath,
                             forceRefresh = false,
+                            resetSessionScanState = true,
+                            verifyAllDirectories = true,
                             onProgress = { progress ->
                                 if (sessionGeneration != expectedGen) return@indexLibraryProgressive
                                 _uiState.update { state ->
@@ -4266,13 +4510,13 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
 
                     preScanResult.onSuccess {
                         cache.markWebDavLibraryIndexed(normalizedPath)
-                        val updatedLastScanMs = withContext(Dispatchers.IO) { repo.getLastFullScanEpochMs() }
-                        if (sessionGeneration != expectedGen) return@launch
-                        cache.webDavLastScanEpochMs = updatedLastScanMs
-                        _uiState.update { state ->
-                            if (state.activeServer?.id != finalServer.id) state
-                            else state.copy(webDavLastScanEpochMs = updatedLastScanMs)
-                        }
+                        syncWebDavHomeAndVisibleViewAfterChange(
+                            server = finalServer,
+                            repo = repo,
+                            scannedLibraryId = normalizedPath,
+                            forceRefreshRandom = true,
+                            expectedGen = expectedGen
+                        )
                         if (tmdbApiClient.isConfigured()) {
                             launchWebDavScrape(
                                 libraryId = normalizedPath,
@@ -4584,12 +4828,14 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
         val expectedGen = sessionGeneration
         lastVoiceAudioLevel = 0f
         lastVoiceAudioLevelEmitMs = 0L
+        _voiceAudioLevel.value = 0f
         voiceSearchClient.startListening(
             config = config,
             listener = object : DoubaoVoiceSearchClient.Listener {
                 override fun onConnecting() {
                     lastVoiceAudioLevel = 0f
                     lastVoiceAudioLevelEmitMs = 0L
+                    _voiceAudioLevel.value = 0f
                     viewModelScope.launch(Dispatchers.Main.immediate) {
                         if (sessionGeneration != expectedGen) return@launch
                         _uiState.update {
@@ -4631,12 +4877,8 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                     }
                     lastVoiceAudioLevel = level
                     lastVoiceAudioLevelEmitMs = nowMs
-                    viewModelScope.launch(Dispatchers.Main.immediate) {
-                        if (sessionGeneration != expectedGen) return@launch
-                        _uiState.update { state ->
-                            if (state.voiceSearch.phase != VoiceSearchPhase.LISTENING) state
-                            else state.copy(voiceSearch = state.voiceSearch.copy(audioLevel = level))
-                        }
+                    if (_uiState.value.voiceSearch.phase == VoiceSearchPhase.LISTENING) {
+                        _voiceAudioLevel.value = level
                     }
                 }
 
@@ -4660,6 +4902,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                 override fun onFinalizing() {
                     lastVoiceAudioLevel = 0f
                     lastVoiceAudioLevelEmitMs = 0L
+                    _voiceAudioLevel.value = 0f
                     viewModelScope.launch(Dispatchers.Main.immediate) {
                         if (sessionGeneration != expectedGen) return@launch
                         _uiState.update { state ->
@@ -4676,6 +4919,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                 override fun onCompleted(finalText: String) {
                     lastVoiceAudioLevel = 0f
                     lastVoiceAudioLevelEmitMs = 0L
+                    _voiceAudioLevel.value = 0f
                     viewModelScope.launch(Dispatchers.Main.immediate) {
                         if (sessionGeneration != expectedGen) return@launch
                         val resolved = finalText.trim()
@@ -4698,6 +4942,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                 override fun onError(message: String) {
                     lastVoiceAudioLevel = 0f
                     lastVoiceAudioLevelEmitMs = 0L
+                    _voiceAudioLevel.value = 0f
                     viewModelScope.launch(Dispatchers.Main.immediate) {
                         if (sessionGeneration != expectedGen) return@launch
                         _uiState.update { state ->
@@ -4732,6 +4977,9 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun finishVoiceSearch() {
+        lastVoiceAudioLevel = 0f
+        lastVoiceAudioLevelEmitMs = 0L
+        _voiceAudioLevel.value = 0f
         if (voiceSearchClient.isRunning()) {
             voiceSearchClient.finishListening()
         } else {
@@ -4740,11 +4988,17 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
     }
 
     fun cancelVoiceSearch() {
+        lastVoiceAudioLevel = 0f
+        lastVoiceAudioLevelEmitMs = 0L
+        _voiceAudioLevel.value = 0f
         voiceSearchClient.cancel()
         _uiState.update { it.copy(voiceSearch = VoiceSearchUiState(phase = VoiceSearchPhase.IDLE)) }
     }
 
     fun onVoiceSearchPermissionDenied() {
+        lastVoiceAudioLevel = 0f
+        lastVoiceAudioLevelEmitMs = 0L
+        _voiceAudioLevel.value = 0f
         voiceSearchClient.cancel()
         _uiState.update {
             it.copy(
@@ -6494,7 +6748,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
         val wasPlaying = playbackEngine.state.value.isPlaying
         playbackEngine.togglePlayPause()
         if (wasPlaying) {
-            // 暂停时自动展开播控栏，对标 Apple TV / Skybox VR
+            // 暂停时自动展开播控栏，方便快速操作
             _uiState.update { it.copy(playerHudVisible = true) }
             hudAutoHideJob?.cancel()
             showQuickFeedback("已暂停", 1_400L)
@@ -6520,7 +6774,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
         }
     }
 
-    // --- 4XVR 风格摇杆长按微进度预览与松手精准跳转 ---
+    // --- 摇杆长按微进度预览与松手精准跳转 ---
 
     fun updateMicroScrubPreview(state: MicroScrubState) {
         if (!playbackEngine.state.value.isActive) return
@@ -7919,89 +8173,33 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                 }
 
                 if (batch.results.isNotEmpty()) {
-                    cache.clearLibraryPages(VIRTUAL_MOVIES_LIBRARY_ID)
-                    cache.clearLibraryPages(VIRTUAL_SHOWS_LIBRARY_ID)
-                    launchHomeShelvesFetch(
-                        serverId = serverId,
+                    syncWebDavHomeAndVisibleViewAfterChange(
+                        server = server,
                         repo = repo,
-                        expectedGen = expectedGen,
-                        forceRefreshRandom = cache.homeRandomPicks.isEmpty()
+                        scannedLibraryId = libraryId,
+                        forceRefreshRandom = false,
+                        expectedGen = if (isActiveAtLaunch) expectedGen else null
                     )
-                    val currentState = _uiState.value
-                    val liveQuery = currentState.searchQuery
-                    val liveSort = currentState.sortBy
-                    val liveSortDir = currentState.sortDirection
-                    val keepCount = maxOf(PAGE_SIZE, currentState.items.size)
-                    val refreshedPage = withContext(Dispatchers.IO) {
-                        repo.getItems(
-                            libraryId = libraryId,
-                            startIndex = 0,
-                            limit = keepCount,
-                            searchQuery = liveQuery.takeIf { it.isNotBlank() },
-                            sortBy = liveSort,
-                            sortDirection = liveSortDir
-                        )
-                    }
                     if (isActiveAtLaunch && sessionGeneration != expectedGen) return@launch
 
-                    refreshedPage.onSuccess { page ->
-                        val cached = cache.putLibraryPage(
-                            libraryId = libraryId,
-                            sortBy = liveSort,
-                            searchQuery = liveQuery,
-                            items = page.items,
-                            totalCount = page.totalCount,
-                            loadedAtMs = System.currentTimeMillis(),
-                            sortDirection = liveSortDir
-                        )
-                        _uiState.update { state ->
-                            val updatedSelected = state.selectedItem?.let { sel ->
-                                page.items.firstOrNull { it.id == sel.id } ?: cache.getDetail(sel.id) ?: sel
-                            }
-                            val shouldUpdateVisibleList = state.activeServer?.id == serverId &&
-                                state.selectedLibraryId == libraryId &&
-                                state.sortBy == liveSort &&
-                                state.sortDirection == liveSortDir &&
-                                state.searchQuery == liveQuery
-                            state.copy(
-                                items = if (shouldUpdateVisibleList) cached.items else state.items,
-                                totalItemsCount = if (shouldUpdateVisibleList) cached.totalCount else state.totalItemsCount,
-                                hasMoreItems = if (shouldUpdateVisibleList) cached.hasMore else state.hasMoreItems,
-                                selectedItem = updatedSelected,
-                                scrapeProgress = batch.progress,
-                                aiTokenBudget = budget,
-                                scraperNotice = batch.progress.statusMessage.ifBlank {
-                                    "智能刮削完成，已匹配 ${batch.progress.matchedCount} 部影片"
+                    _uiState.update { state ->
+                        state.copy(
+                            scrapeProgress = batch.progress,
+                            aiTokenBudget = budget,
+                            scraperNotice = batch.progress.statusMessage.ifBlank {
+                                "智能刮削完成，已匹配 ${batch.progress.matchedCount} 部影片"
+                            },
+                            activeTaskBanner = LibraryTaskBanner(
+                                title = "智能刮削完成",
+                                detail = batch.progress.statusMessage.ifBlank {
+                                    "已匹配 ${batch.progress.matchedCount}/${batch.progress.totalCount} 部影片"
                                 },
-                                activeTaskBanner = LibraryTaskBanner(
-                                    title = "智能刮削完成",
-                                    detail = batch.progress.statusMessage.ifBlank {
-                                        "已匹配 ${batch.progress.matchedCount}/${batch.progress.totalCount} 部影片"
-                                    },
-                                    fraction = 1f,
-                                    isActive = false,
-                                    canCancel = false,
-                                    canInspectDetails = true
-                                )
+                                fraction = 1f,
+                                isActive = false,
+                                canCancel = false,
+                                canInspectDetails = true
                             )
-                        }
-                    }.onFailure {
-                        _uiState.update { state ->
-                            state.copy(
-                                scrapeProgress = batch.progress,
-                                aiTokenBudget = budget,
-                                activeTaskBanner = LibraryTaskBanner(
-                                    title = "智能刮削完成",
-                                    detail = batch.progress.statusMessage.ifBlank {
-                                        "已匹配 ${batch.progress.matchedCount}/${batch.progress.totalCount} 部影片"
-                                    },
-                                    fraction = 1f,
-                                    isActive = false,
-                                    canCancel = false,
-                                    canInspectDetails = true
-                                )
-                            )
-                        }
+                        )
                     }
 
                     // 若当前正停留在刚刮削完的剧集详情页，静默刷新其单集剧照
@@ -8021,22 +8219,34 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                             silent = true
                         )
                     }
-                } else if (!silentWhenNothingNew) {
-                    _uiState.update {
-                        it.copy(
-                            scrapeProgress = batch.progress,
-                            aiTokenBudget = budget,
-                            scraperNotice = "当前媒体库所有影片已刮削完成，无需重复请求 TMDB。",
-                            statusMessage = "当前媒体库已是最新刮削状态",
-                            activeTaskBanner = LibraryTaskBanner(
-                                title = "智能刮削完成",
-                                detail = "当前媒体库所有影片均为最新元数据",
-                                fraction = 1f,
-                                isActive = false,
-                                canCancel = false,
-                                canInspectDetails = true
-                            )
+                } else {
+                    if (forceRescrape) {
+                        syncWebDavHomeAndVisibleViewAfterChange(
+                            server = server,
+                            repo = repo,
+                            scannedLibraryId = libraryId,
+                            forceRefreshRandom = true,
+                            expectedGen = if (isActiveAtLaunch) expectedGen else null
                         )
+                        if (isActiveAtLaunch && sessionGeneration != expectedGen) return@launch
+                    }
+                    if (!silentWhenNothingNew) {
+                        _uiState.update {
+                            it.copy(
+                                scrapeProgress = batch.progress,
+                                aiTokenBudget = budget,
+                                scraperNotice = "当前媒体库所有影片已刮削完成，无需重复请求 TMDB。",
+                                statusMessage = "当前媒体库已是最新刮削状态",
+                                activeTaskBanner = LibraryTaskBanner(
+                                    title = "智能刮削完成",
+                                    detail = "当前媒体库所有影片均为最新元数据",
+                                    fraction = 1f,
+                                    isActive = false,
+                                    canCancel = false,
+                                    canInspectDetails = true
+                                )
+                            )
+                        }
                     }
                 }
 
@@ -8242,6 +8452,10 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                         val server = LanConfigServer(
                             configStore = configStore,
                             logger = logger,
+                            isPrivacyUnlockedProvider = {
+                                _uiState.value.isPrivacyUnlocked ||
+                                    !PrivacyLockHelper.hasConfiguredPin(configStore.loadConfig().privacyPinHash)
+                            },
                             onConfigSaved = { updatedConfig ->
                                 handleLanConfigSaved(updatedConfig)
                             }
@@ -8355,7 +8569,7 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
                 runCatching {
                     val dir = appContext.getExternalFilesDir(null) ?: appContext.filesDir
                     val stamp = SimpleDateFormat("yyyyMMdd-HHmmss", Locale.US).format(Date())
-                    val outFile = File(dir, "spatialcinema-redacted-$stamp.log")
+                    val outFile = File(dir, "miruex-redacted-$stamp.log")
                     outFile.writeText(report)
                     outFile.name
                 }.getOrNull()
@@ -8985,6 +9199,11 @@ class CinemaViewModel(application: Application) : AndroidViewModel(application) 
         const val VIRTUAL_MOVIES_LIBRARY_ID = "__movies__"
         const val VIRTUAL_SHOWS_LIBRARY_ID = "__shows__"
         const val VIRTUAL_GLOBAL_SEARCH_ID = "__search_all__"
+        private val VIRTUAL_WEBDAV_LIBRARY_IDS = setOf(
+            VIRTUAL_MOVIES_LIBRARY_ID,
+            VIRTUAL_SHOWS_LIBRARY_ID,
+            VIRTUAL_GLOBAL_SEARCH_ID
+        )
         private const val LATEST_SHELF_LIMIT = 12
         private const val HOME_SHELF_LIMIT = 12
         private const val SHUFFLE_QUEUE_LIMIT = 50

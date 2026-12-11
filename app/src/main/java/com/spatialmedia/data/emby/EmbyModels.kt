@@ -60,7 +60,9 @@ data class EmbyItemDto(
     @SerialName("MediaSources") val mediaSources: List<EmbyMediaSourceDto> = emptyList(),
     @SerialName("IsFolder") val isFolder: Boolean = false,
     @SerialName("DateCreated") val dateCreated: String? = null,
-    @SerialName("PartCount") val partCount: Int? = null
+    @SerialName("PartCount") val partCount: Int? = null,
+    @SerialName("LocationType") val locationType: String? = null,
+    @SerialName("IsMissing") val isMissing: Boolean = false
 )
 
 @Serializable
@@ -149,7 +151,7 @@ data class EmbyTranscodingProfile(
 
 @Serializable
 data class EmbyDeviceProfile(
-    @SerialName("Name") val name: String = "SpatialCinemaVR-Quest3",
+    @SerialName("Name") val name: String = "MiruEX-Quest",
     @SerialName("MaxStreamingBitrate") val maxStreamingBitrate: Long = 140_000_000L,
     @SerialName("MaxStaticBitrate") val maxStaticBitrate: Long = 140_000_000L,
     @SerialName("DirectPlayProfiles") val directPlayProfiles: List<EmbyDirectPlayProfile> = emptyList(),
@@ -159,7 +161,7 @@ data class EmbyDeviceProfile(
     companion object {
         fun permissiveDirectPlay(): EmbyDeviceProfile = EmbyDeviceProfile(
             directPlayProfiles = listOf(
-                // 通配 DirectPlayProfile（对齐 Infuse / Jellyfin Android 标准）：
+                // 通配 DirectPlayProfile（对齐主流媒体客户端标准）：
                 // videoCodec / audioCodec 置空，避免漏写 pcm_s24le / dca / truehd / mpeg4 等编码名被服务端拒绝直连
                 EmbyDirectPlayProfile(
                     container = "",

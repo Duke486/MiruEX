@@ -7,19 +7,19 @@ package com.spatialmedia.ui.state
  *   绝不卸载底层视图，从而保证前进/后退/开关视频后 100% 保持原滚动位置与列表状态。
  */
 sealed interface AppDestination {
-    /** Infuse 风格精选首页（继续观看 + 随机推荐 + 最新电影 + 最新剧集 + 媒体库）。 */
+    /** 精选首页（继续观看 + 随机推荐 + 最新电影 + 最新剧集 + 媒体库）。 */
     data object Home : AppDestination
 
-    /** Infuse 风格「电影」独立分类浏览页（支持类型筛选、多维排序、正序/倒序与搜索）。 */
+    /** 「电影」独立分类浏览页（支持类型筛选、多维排序、正序/倒序与搜索）。 */
     data object Movies : AppDestination
 
-    /** Infuse 风格「剧集」独立分类浏览页（支持类型筛选、多维排序、正序/倒序与搜索）。 */
+    /** 「剧集」独立分类浏览页（支持类型筛选、多维排序、正序/倒序与搜索）。 */
     data object Shows : AppDestination
 
     /** 指定媒体库（Emby 单库 / WebDAV 全部影片聚合或单个星标目录）。 */
     data class Library(val libraryId: String) : AppDestination
 
-    /** Infuse 风格 WebDAV 文件目录浏览器与星标管理。 */
+    /** WebDAV 文件目录浏览器与星标管理。 */
     data object WebDavFiles : AppDestination
 
     fun routeKey(): String = when (this) {

@@ -130,7 +130,7 @@ class WebDavStrmAndLocalPriorityTest {
         val raw = "\uFEFF" + """
             #EXTM3U
             # 注释行
-            https://alist.example.com:5244/d/115/电影/流浪地球2 (2023).mkv?sign=abc%201|User-Agent=CustomSTRM%2F1.0&Referer=https%3A%2F%2Fref.example.com%2F
+            https://alist.example.com:5244/d/cloudA/电影/流浪地球2 (2023).mkv?sign=abc%201|User-Agent=CustomSTRM%2F1.0&Referer=https%3A%2F%2Fref.example.com%2F
             https://backup.example.com/d/流浪地球2.mkv
         """.trimIndent()
 
@@ -142,7 +142,7 @@ class WebDavStrmAndLocalPriorityTest {
         assertNotNull(parsed)
         parsed!!
         assertEquals(
-            "https://alist.example.com:5244/d/115/%E7%94%B5%E5%BD%B1/%E6%B5%81%E6%B5%AA%E5%9C%B0%E7%90%832%20(2023).mkv?sign=abc%201",
+            "https://alist.example.com:5244/d/cloudA/%E7%94%B5%E5%BD%B1/%E6%B5%81%E6%B5%AA%E5%9C%B0%E7%90%832%20(2023).mkv?sign=abc%201",
             parsed.primaryUrl
         )
         assertEquals("CustomSTRM/1.0", parsed.userAgentOverride)
@@ -284,7 +284,7 @@ class WebDavStrmAndLocalPriorityTest {
             }
         }
 
-        val strm302EntryUrl = redirect302Server.url("/d/115/Interstellar.2014.VR180.SBS.mkv").toString()
+        val strm302EntryUrl = redirect302Server.url("/d/cloudA/Interstellar.2014.VR180.SBS.mkv").toString()
 
         dirs["/"] = listOf(Entry("STRM影院", isDirectory = true, etag = "\"strm-root\""))
         dirs["/STRM影院"] = listOf(

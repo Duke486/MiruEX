@@ -2,16 +2,16 @@
 
 > **开工前必读**：在修改任何 `spatial/`、`ui/`、`AndroidManifest.xml` 或空间交互代码前，必须完整阅读本文档与 [docs/meta-spatial-sdk-lessons.md](docs/meta-spatial-sdk-lessons.md)。
 
-## 0. 最高工程纪律（来自用户的严肃训斥，永久生效）
+## 0. 最高工程纪律（永久生效）
 
-> 用户原话警醒：**“严格按 Meta 规范开发，先搞明白文档再写，别写了改、改了写，记住了！”**
+> 核心原则：**严格按 Meta 官方规范开发，先查阅官方文档与官方样板再编写代码，避免盲目试错。**
 
 - **严禁凭印象/经验盲猜 Meta Spatial SDK / Horizon OS / OpenXR API 行为。**
 - 改动任何 SDK 特性（输入法、面板注册、坐标系、视角重置、曲率、音频/视频层、Manifest 权限）之前，**必须先查阅**：
   1. Meta 官方样板库 `meta-quest/Meta-Spatial-SDK-Samples`（重点：`PremiumMediaSample`、`MediaPlayerSample`、`UISetSample`、`geo_voyage`）；
   2. Meta 官方文档索引 `https://developers.meta.com/vr/llmstxt/documentation/spatial-sdk/llms.txt/`；
-  3. 本地已下载的 `meta-spatial-sdk-0.15.0` / `meta-spatial-sdk-toolkit-0.15.0` JAR 字节码（`javap`）。
-- 未查清官方文档与底层实现前，**禁止盲目试错发包**。
+  3. SDK 公开 API 文档、消费者 ProGuard 规则与真机 `logcat` / `dumpsys` 实测诊断结果。
+- 未查清官方文档与规范前，**禁止盲目试错发包**。
 
 ## 1. 产品底线（禁止回退）
 

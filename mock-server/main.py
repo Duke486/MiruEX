@@ -6,7 +6,7 @@ Implements three mock protocols in a single FastAPI application:
   2. Mock 302 STRM & UA Verification Chain (/Videos/{id}/stream -> 302 ->
      /cdn/stream/{token} with UA check, 403 expiry toggle, auth-header leak
      rejection, and RFC 9110 HTTP Byte-Range 206 streaming).
-  3. Mock WebDAV Service (/webdav/...) with PROPFIND XML multistatus, Infuse
+  3. Mock WebDAV Service (/webdav/...) with PROPFIND XML multistatus, standard
      directory layout (.nfo, poster.png, .srt), VR180 clips, and messy anime
      filenames for scraper testing.
 """
@@ -533,7 +533,7 @@ def _build_initial_catalog() -> dict[str, dict[str, Any]]:
 
 
 # ---------------------------------------------------------------------------
-# Mock WebDAV Virtual Tree (Infuse layout + VR180 + messy anime filenames)
+# Mock WebDAV Virtual Tree (standard layout + VR180 + messy anime filenames)
 # ---------------------------------------------------------------------------
 
 @dataclass

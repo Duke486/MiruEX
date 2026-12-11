@@ -2,7 +2,7 @@ package com.spatialmedia.ui.components
 
 import android.graphics.Bitmap
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.animate
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
@@ -13,9 +13,10 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.interaction.HoverInteraction
+import androidx.compose.foundation.interaction.Interaction
 import androidx.compose.foundation.interaction.MutableInteractionSource
-import androidx.compose.foundation.interaction.collectIsHoveredAsState
-import androidx.compose.foundation.interaction.collectIsPressedAsState
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxScope
@@ -47,29 +48,49 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.Stable
 import androidx.compose.runtime.State
 import androidx.compose.runtime.compositionLocalOf
-import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableFloatStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
-import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.composed
 import androidx.compose.ui.draw.alpha
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawWithCache
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size as ComposeSize
+import androidx.compose.ui.geometry.isSimple
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.FilterQuality
+import androidx.compose.ui.graphics.GraphicsLayerScope
+import androidx.compose.ui.graphics.Outline
 import androidx.compose.ui.graphics.Shape
-import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.graphics.drawOutline
+import androidx.compose.ui.graphics.drawscope.Stroke
 import androidx.compose.ui.graphics.vector.ImageVector
+import androidx.compose.ui.input.pointer.PointerEvent
 import androidx.compose.ui.input.pointer.PointerEventPass
 import androidx.compose.ui.input.pointer.PointerEventType
-import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.Measurable
+import androidx.compose.ui.layout.MeasureResult
+import androidx.compose.ui.layout.MeasureScope
+import androidx.compose.ui.node.LayoutModifierNode
+import androidx.compose.ui.node.ModifierNodeElement
+import androidx.compose.ui.node.ObserverModifierNode
+import androidx.compose.ui.node.PointerInputModifierNode
+import androidx.compose.ui.node.invalidateLayer
+import androidx.compose.ui.node.invalidatePlacement
+import androidx.compose.ui.node.observeReads
+import androidx.compose.ui.platform.InspectorInfo
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.TextStyle
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Constraints
 import androidx.compose.ui.unit.Dp
+import androidx.compose.ui.unit.IntSize
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.compose.ui.zIndex
@@ -86,6 +107,9 @@ import com.spatialmedia.spatial.ControllerDriftFilter
 import com.spatialmedia.ui.state.LibraryTaskBanner
 import com.spatialmedia.ui.theme.SpatialPalette
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -135,6 +159,74 @@ private val chineseClockDateFormat = object : ThreadLocal<SimpleDateFormat>() {
 val LocalHandTrackingActive = compositionLocalOf { false }
 
 /**
+ * 零静息协程交互源：直接在 `emit` / `tryEmit` 同步维护悬停与按压状态，
+ * 消除 `collectIsHoveredAsState` / `collectIsPressedAsState` 每张卡片常驻 2 条收集协程与 `SharedFlow` 分配。
+ */
+private class TrackingMutableInteractionSource : MutableInteractionSource {
+    private var delegate: MutableInteractionSource? = null
+    private var hoverInteractions: ArrayList<HoverInteraction.Enter>? = null
+    private var pressInteractions: ArrayList<PressInteraction.Press>? = null
+
+    val hoveredState = mutableStateOf(false)
+    val pressedState = mutableStateOf(false)
+
+    override val interactions: Flow<Interaction>
+        get() = (delegate ?: MutableInteractionSource().also { delegate = it }).interactions
+
+    override suspend fun emit(interaction: Interaction) {
+        track(interaction)
+        delegate?.emit(interaction)
+    }
+
+    override fun tryEmit(interaction: Interaction): Boolean {
+        track(interaction)
+        return delegate?.tryEmit(interaction) ?: true
+    }
+
+    private fun track(interaction: Interaction) {
+        when (interaction) {
+            is HoverInteraction.Enter -> {
+                val list = hoverInteractions ?: ArrayList<HoverInteraction.Enter>(1).also { hoverInteractions = it }
+                list.add(interaction)
+                hoveredState.value = true
+            }
+            is HoverInteraction.Exit -> {
+                val list = hoverInteractions
+                if (list != null) {
+                    list.remove(interaction.enter)
+                    hoveredState.value = list.isNotEmpty()
+                } else {
+                    hoveredState.value = false
+                }
+            }
+            is PressInteraction.Press -> {
+                val list = pressInteractions ?: ArrayList<PressInteraction.Press>(1).also { pressInteractions = it }
+                list.add(interaction)
+                pressedState.value = true
+            }
+            is PressInteraction.Release -> {
+                val list = pressInteractions
+                if (list != null) {
+                    list.remove(interaction.press)
+                    pressedState.value = list.isNotEmpty()
+                } else {
+                    pressedState.value = false
+                }
+            }
+            is PressInteraction.Cancel -> {
+                val list = pressInteractions
+                if (list != null) {
+                    list.remove(interaction.press)
+                    pressedState.value = list.isNotEmpty()
+                } else {
+                    pressedState.value = false
+                }
+            }
+        }
+    }
+}
+
+/**
  * 空间射线悬停与按压双态封装（对齐 visionOS 视线聚焦与轻捏手感）。
  */
 @Stable
@@ -149,47 +241,72 @@ class SpatialHoverState(
 
 @Composable
 fun rememberSpatialHoverState(): SpatialHoverState {
-    val interactionSource = remember { MutableInteractionSource() }
-    val hoveredState = interactionSource.collectIsHoveredAsState()
-    val pressedState = interactionSource.collectIsPressedAsState()
-    return remember(interactionSource, hoveredState, pressedState) {
-        SpatialHoverState(interactionSource, hoveredState, pressedState)
+    return remember {
+        val trackingSource = TrackingMutableInteractionSource()
+        SpatialHoverState(
+            interactionSource = trackingSource,
+            hoveredState = trackingSource.hoveredState,
+            pressedState = trackingSource.pressedState
+        )
     }
 }
 
 /**
  * Compose 面板抗手柄摇杆漂移滚轮守卫（`PointerEventPass.Initial`）：
  * 拦截处于用户设定死区内的微漂移 `PointerEventType.Scroll`，防止左导航栏或播控抽屉自行乱滚。
- * 通过 `rememberUpdatedState` 兼容实时更新的 `Set<Long>` 或并发集合，零重启开销。
+ * 基于 `PointerInputModifierNode` 实现，零 `Modifier.composed` 子组合开销、零常驻协程。
  */
-fun Modifier.antiDriftScrollGuard(hoveredEntityIds: Set<Long>): Modifier = composed {
-    val latestHoveredIds by rememberUpdatedState(hoveredEntityIds)
-    this.pointerInput(Unit) {
-        awaitPointerEventScope {
-            while (true) {
-                val event = awaitPointerEvent(PointerEventPass.Initial)
-                if (event.type == PointerEventType.Scroll) {
-                    var dx = 0f
-                    var dy = 0f
-                    val changes = event.changes
-                    for (i in changes.indices) {
-                        val delta = changes[i].scrollDelta
-                        dx += delta.x
-                        dy += delta.y
-                    }
-                    if (ControllerDriftFilter.shouldSuppressComposeScroll(latestHoveredIds, dx, dy)) {
-                        for (i in changes.indices) {
-                            changes[i].consume()
-                        }
-                    }
+fun Modifier.antiDriftScrollGuard(hoveredEntityIds: Set<Long>): Modifier =
+    this.then(AntiDriftScrollGuardElement(hoveredEntityIds))
+
+private data class AntiDriftScrollGuardElement(
+    val hoveredEntityIds: Set<Long>
+) : ModifierNodeElement<AntiDriftScrollGuardNode>() {
+    override fun create(): AntiDriftScrollGuardNode = AntiDriftScrollGuardNode(hoveredEntityIds)
+
+    override fun update(node: AntiDriftScrollGuardNode) {
+        node.hoveredEntityIds = hoveredEntityIds
+    }
+
+    override fun InspectorInfo.inspectableProperties() {
+        name = "antiDriftScrollGuard"
+        properties["hoveredEntityIds"] = hoveredEntityIds
+    }
+}
+
+private class AntiDriftScrollGuardNode(
+    var hoveredEntityIds: Set<Long>
+) : Modifier.Node(), PointerInputModifierNode {
+
+    override val shouldAutoInvalidate: Boolean = false
+
+    override fun onPointerEvent(
+        pointerEvent: PointerEvent,
+        pass: PointerEventPass,
+        bounds: IntSize
+    ) {
+        if (pass == PointerEventPass.Initial && pointerEvent.type == PointerEventType.Scroll) {
+            var dx = 0f
+            var dy = 0f
+            val changes = pointerEvent.changes
+            for (i in changes.indices) {
+                val delta = changes[i].scrollDelta
+                dx += delta.x
+                dy += delta.y
+            }
+            if (ControllerDriftFilter.shouldSuppressComposeScroll(hoveredEntityIds, dx, dy)) {
+                for (i in changes.indices) {
+                    changes[i].consume()
                 }
             }
         }
     }
+
+    override fun onCancelPointerInput() = Unit
 }
 
 /**
- * Infuse / visionOS 零卡顿环境流光背景模糊变换（Coil 3 `Transformation`）：
+ * 空间零卡顿环境流光背景模糊变换（Coil 3 `Transformation`）：
  * - 作用于极低分辨率解码图（`72 × 40` = 仅 2,880 像素），在 `Dispatchers.Default` 上一次性执行
  *   3 遍可分离整型水平+垂直盒式模糊（半径 6，等效丝滑高斯模糊），耗时 < 0.2ms 并常驻 Coil 内存缓存；
  * - 彻底取代 Compose 全屏 `Modifier.blur(58.dp)`，消除 3.65MP Swapchain 每帧 GPU 模糊阻塞；
@@ -320,41 +437,33 @@ fun rememberBoundedImageRequest(
     }
 }
 
+private val SpatialHoverTweenSpec = tween<Float>(durationMillis = 90)
+
 /**
- * 空间悬停微上浮 + 按压干脆回弹修饰符（单时钟纯绘制期 graphicsLayer 缩放，零重组、零重排）。
+ * 空间悬停微上浮 + 按压干脆回弹修饰符（`Modifier.Node` 纯绘制期 GPU 图层缩放，零 `composed`、零静息协程）。
  */
 fun Modifier.spatialHoverScale(
     hovered: Boolean,
     pressed: Boolean = false,
     targetScale: Float = 1.032f,
     pressedScale: Float = 0.975f
-): Modifier = composed {
-    val targetProgress = when {
-        pressed -> -1f
-        hovered -> 1f
-        else -> 0f
-    }
-    val progressState = animateFloatAsState(
-        targetValue = targetProgress,
-        animationSpec = tween(durationMillis = 90),
-        label = "spatialTactileProgress"
+): Modifier = this.then(
+    SpatialHoverTransformElement(
+        hoverState = null,
+        enabled = true,
+        hovered = hovered,
+        pressed = pressed,
+        liftDp = 0.dp,
+        hoverScale = targetScale,
+        pressedScale = pressedScale,
+        shape = null,
+        applyZIndex = false
     )
-    this.graphicsLayer {
-        val progress = progressState.value
-        val scale = if (progress >= 0f) {
-            1f + (targetScale - 1f) * progress
-        } else {
-            1f + (pressedScale - 1f) * (-progress)
-        }
-        scaleX = scale
-        scaleY = scale
-    }
-}
+)
 
 /**
  * Apple visionOS 卡片悬浮上浮体系（90Hz 单时钟纯绘制期 GPU 变换，彻底跳过组合与布局阶段）：
- * - 单一 `animateFloatAsState`（`tween(90)`）同时驱动 `scale` 与 `translationY`，
- *   仅在 `graphicsLayer` lambda 内部读取动画状态值，杜绝可见卡片群的组合期开销；
+ * - 基于 `LayoutModifierNode` + 按需短生命周期 `animate(tween(90))` 实现，静止卡片进入视口零协程创建；
  * - 严禁每帧动画 `shadowElevation`（Android HWUI 会触发逐帧阴影网格重建导致 Quest 掉帧）；
  * - 射线悬停时平滑缩放（默认 1.032x）并沿 Y 轴轻盈上浮（默认 5dp）+ `zIndex` 提权；
  * - 扳机/A 键按下时无过冲干脆回弹压低（默认 0.975x）。
@@ -366,36 +475,351 @@ fun Modifier.spatialHoverLift(
     hoverScale: Float = 1.032f,
     pressedScale: Float = 0.975f,
     shape: Shape = SpatialPalette.CardShape
-): Modifier = composed {
-    val targetProgress = when {
+): Modifier = this.then(
+    SpatialHoverTransformElement(
+        hoverState = null,
+        enabled = true,
+        hovered = hovered,
+        pressed = pressed,
+        liftDp = liftDp,
+        hoverScale = hoverScale,
+        pressedScale = pressedScale,
+        shape = shape,
+        applyZIndex = true
+    )
+)
+
+/**
+ * 零重组版空间悬停上浮修饰符：直接在 `ObserverModifierNode` 内监听 [hoverState]，
+ * 射线扫过卡片时跳过 Composition 阶段，仅按需触发 90ms 图层变换与 `zIndex` 提权。
+ */
+fun Modifier.spatialHoverLift(
+    hoverState: SpatialHoverState,
+    liftDp: Dp = 5.dp,
+    hoverScale: Float = 1.032f,
+    pressedScale: Float = 0.975f,
+    shape: Shape = SpatialPalette.CardShape,
+    enabled: Boolean = true
+): Modifier = this.then(
+    SpatialHoverTransformElement(
+        hoverState = hoverState,
+        enabled = enabled,
+        hovered = false,
+        pressed = false,
+        liftDp = liftDp,
+        hoverScale = hoverScale,
+        pressedScale = pressedScale,
+        shape = shape,
+        applyZIndex = true
+    )
+)
+
+private data class SpatialHoverTransformElement(
+    val hoverState: SpatialHoverState?,
+    val enabled: Boolean,
+    val hovered: Boolean,
+    val pressed: Boolean,
+    val liftDp: Dp,
+    val hoverScale: Float,
+    val pressedScale: Float,
+    val shape: Shape?,
+    val applyZIndex: Boolean
+) : ModifierNodeElement<SpatialHoverTransformNode>() {
+
+    override fun create(): SpatialHoverTransformNode = SpatialHoverTransformNode(
+        hoverState = hoverState,
+        enabled = enabled,
+        hovered = hovered,
+        pressed = pressed,
+        liftDp = liftDp,
+        hoverScale = hoverScale,
+        pressedScale = pressedScale,
+        shape = shape,
+        applyZIndex = applyZIndex
+    )
+
+    override fun update(node: SpatialHoverTransformNode) {
+        node.update(
+            hoverState = hoverState,
+            enabled = enabled,
+            hovered = hovered,
+            pressed = pressed,
+            liftDp = liftDp,
+            hoverScale = hoverScale,
+            pressedScale = pressedScale,
+            shape = shape,
+            applyZIndex = applyZIndex
+        )
+    }
+
+    override fun InspectorInfo.inspectableProperties() {
+        name = "spatialHoverTransform"
+        properties["enabled"] = enabled
+        properties["hovered"] = hovered
+        properties["pressed"] = pressed
+        properties["liftDp"] = liftDp
+        properties["hoverScale"] = hoverScale
+        properties["pressedScale"] = pressedScale
+        properties["shape"] = shape
+        properties["applyZIndex"] = applyZIndex
+    }
+}
+
+private class SpatialHoverTransformNode(
+    var hoverState: SpatialHoverState?,
+    var enabled: Boolean,
+    var hovered: Boolean,
+    var pressed: Boolean,
+    var liftDp: Dp,
+    var hoverScale: Float,
+    var pressedScale: Float,
+    var shape: Shape?,
+    var applyZIndex: Boolean
+) : Modifier.Node(), LayoutModifierNode, ObserverModifierNode {
+
+    override val shouldAutoInvalidate: Boolean = false
+
+    private var currentHovered: Boolean = false
+    private var currentPressed: Boolean = false
+    private var targetProgress: Float = 0f
+    private val progressState = mutableFloatStateOf(0f)
+    private var animationJob: Job? = null
+    private var wasReset: Boolean = false
+
+    private val layerBlock: GraphicsLayerScope.() -> Unit = {
+        val progress = progressState.floatValue
+        val scale = if (progress >= 0f) {
+            1f + (hoverScale - 1f) * progress
+        } else {
+            1f + (pressedScale - 1f) * (-progress)
+        }
+        scaleX = scale
+        scaleY = scale
+        translationY = if (liftDp.value > 0f && progress > 0f) -(liftDp.toPx() * progress) else 0f
+        shape?.let { this.shape = it }
+    }
+
+    override fun onAttach() {
+        wasReset = false
+        syncState(animateChange = false)
+    }
+
+    override fun onObservedReadsChanged() {
+        if (!isAttached) return
+        syncState(animateChange = true)
+    }
+
+    override fun MeasureScope.measure(
+        measurable: Measurable,
+        constraints: Constraints
+    ): MeasureResult {
+        val placeable = measurable.measure(constraints)
+        val z = if (applyZIndex && currentHovered) 2f else 0f
+        return layout(placeable.width, placeable.height) {
+            placeable.placeWithLayer(0, 0, zIndex = z, layerBlock = layerBlock)
+        }
+    }
+
+    fun update(
+        hoverState: SpatialHoverState?,
+        enabled: Boolean,
+        hovered: Boolean,
+        pressed: Boolean,
+        liftDp: Dp,
+        hoverScale: Float,
+        pressedScale: Float,
+        shape: Shape?,
+        applyZIndex: Boolean
+    ) {
+        val oldZ = if (this.applyZIndex && this.currentHovered) 2f else 0f
+        val layerParamsChanged = this.liftDp != liftDp ||
+            this.hoverScale != hoverScale ||
+            this.pressedScale != pressedScale ||
+            this.shape != shape
+        val stateSourceChanged = this.hoverState !== hoverState
+
+        this.hoverState = hoverState
+        this.enabled = enabled
+        this.hovered = hovered
+        this.pressed = pressed
+        this.liftDp = liftDp
+        this.hoverScale = hoverScale
+        this.pressedScale = pressedScale
+        this.shape = shape
+        this.applyZIndex = applyZIndex
+
+        val shouldAnimate = isAttached && !wasReset && !stateSourceChanged
+        wasReset = false
+        val zInvalidatedInSync = syncState(animateChange = shouldAnimate)
+
+        val newZ = if (this.applyZIndex && this.currentHovered) 2f else 0f
+        if (!zInvalidatedInSync && oldZ != newZ) {
+            invalidatePlacement()
+        } else if (layerParamsChanged) {
+            invalidateLayer()
+        }
+    }
+
+    private fun syncState(animateChange: Boolean): Boolean {
+        val oldZ = if (applyZIndex && currentHovered) 2f else 0f
+        val state = hoverState
+        if (state != null) {
+            var readHovered = false
+            var readPressed = false
+            if (isAttached) {
+                observeReads {
+                    readHovered = enabled && state.isHovered
+                    readPressed = enabled && state.isPressed
+                }
+            } else {
+                readHovered = enabled && state.isHovered
+                readPressed = enabled && state.isPressed
+            }
+            currentHovered = readHovered
+            currentPressed = readPressed
+        } else {
+            currentHovered = enabled && hovered
+            currentPressed = enabled && pressed
+        }
+
+        val newTarget = resolveTarget(currentHovered, currentPressed)
+        if (newTarget != targetProgress) {
+            targetProgress = newTarget
+            if (animateChange && isAttached) {
+                animationJob?.cancel()
+                animationJob = coroutineScope.launch {
+                    animate(
+                        initialValue = progressState.floatValue,
+                        targetValue = newTarget,
+                        animationSpec = SpatialHoverTweenSpec
+                    ) { value, _ ->
+                        progressState.floatValue = value
+                    }
+                }
+            } else {
+                animationJob?.cancel()
+                animationJob = null
+                progressState.floatValue = newTarget
+            }
+        } else if (!animateChange) {
+            animationJob?.cancel()
+            animationJob = null
+            progressState.floatValue = newTarget
+        }
+
+        val newZ = if (applyZIndex && currentHovered) 2f else 0f
+        if (isAttached && oldZ != newZ) {
+            invalidatePlacement()
+            return true
+        }
+        return false
+    }
+
+    override fun onDetach() {
+        animationJob?.cancel()
+        animationJob = null
+        progressState.floatValue = targetProgress
+    }
+
+    override fun onReset() {
+        animationJob?.cancel()
+        animationJob = null
+        wasReset = true
+        progressState.floatValue = targetProgress
+    }
+
+    private fun resolveTarget(hovered: Boolean, pressed: Boolean): Float = when {
         pressed -> -1f
         hovered -> 1f
         else -> 0f
     }
-    val progressState = animateFloatAsState(
-        targetValue = targetProgress,
-        animationSpec = tween(durationMillis = 90),
-        label = "spatialLiftProgress"
-    )
-    this
-        .zIndex(if (hovered) 2f else 0f)
-        .graphicsLayer {
-            val progress = progressState.value
-            val scale = if (progress >= 0f) {
-                1f + (hoverScale - 1f) * progress
-            } else {
-                1f + (pressedScale - 1f) * (-progress)
-            }
-            scaleX = scale
-            scaleY = scale
-            translationY = if (progress > 0f) -(liftDp.toPx() * progress) else 0f
-            this.shape = shape
-        }
 }
 
 /**
- * 统一空间交互表面修饰符：
- * - Hover 平滑轻上浮（1.032x）+ 顶光柔白镜面焦点边；
+ * 绘制期悬停柔光与镜面焦点描边修饰符（零重组、零节点增删）：
+ * - 几何轮廓与 `Stroke` 由 `drawWithCache` 按尺寸缓存，仅在尺寸变化时重建；
+ * - 仅在 `onDrawWithContent` 绘制阶段读取 `hoverState.isHovered`，射线快速扫过海报墙时不触发任何节点插入或移除。
+ */
+internal fun Modifier.spatialHoverBorderAndSheen(
+    hoverState: SpatialHoverState,
+    shape: Shape = SpatialPalette.CardShape,
+    selected: Boolean = false,
+    enabled: Boolean = true,
+    drawSheen: Boolean = false,
+    normalBorderWidth: Dp = 0.9.dp,
+    focusedBorderWidth: Dp = 1.4.dp,
+    normalBorderBrush: Brush = SpatialPalette.GlassRimBrush,
+    focusedBorderBrush: Brush = SpatialPalette.FocusRimBrush
+): Modifier = this.drawWithCache {
+    val outline = shape.createOutline(size, layoutDirection, this)
+    val normalStrokePx = normalBorderWidth.toPx()
+    val focusedStrokePx = focusedBorderWidth.toPx()
+    val normalStroke = Stroke(width = normalStrokePx)
+    val focusedStroke = Stroke(width = focusedStrokePx)
+    val normalFallbackStroke = Stroke(width = normalStrokePx * 2f)
+    val focusedFallbackStroke = Stroke(width = focusedStrokePx * 2f)
+
+    onDrawWithContent {
+        drawContent()
+        val isHovered = enabled && hoverState.isHovered
+        if (drawSheen && isHovered) {
+            drawRect(brush = SpatialPalette.CardHoverSheenBrush)
+        }
+        val isFocused = isHovered || selected
+        val brush = if (isFocused) focusedBorderBrush else normalBorderBrush
+        val strokePx = if (isFocused) focusedStrokePx else normalStrokePx
+        val stroke = if (isFocused) focusedStroke else normalStroke
+        val halfStroke = strokePx * 0.5f
+
+        when (outline) {
+            is Outline.Rounded -> {
+                val rr = outline.roundRect
+                if (rr.isSimple) {
+                    val crX = (rr.topLeftCornerRadius.x - halfStroke).coerceAtLeast(0f)
+                    val crY = (rr.topLeftCornerRadius.y - halfStroke).coerceAtLeast(0f)
+                    drawRoundRect(
+                        brush = brush,
+                        topLeft = Offset(halfStroke, halfStroke),
+                        size = ComposeSize(
+                            width = (size.width - strokePx).coerceAtLeast(0f),
+                            height = (size.height - strokePx).coerceAtLeast(0f)
+                        ),
+                        cornerRadius = CornerRadius(crX, crY),
+                        style = stroke
+                    )
+                } else {
+                    drawOutline(
+                        outline = outline,
+                        brush = brush,
+                        style = if (isFocused) focusedFallbackStroke else normalFallbackStroke
+                    )
+                }
+            }
+            is Outline.Rectangle -> {
+                drawRect(
+                    brush = brush,
+                    topLeft = Offset(halfStroke, halfStroke),
+                    size = ComposeSize(
+                        width = (size.width - strokePx).coerceAtLeast(0f),
+                        height = (size.height - strokePx).coerceAtLeast(0f)
+                    ),
+                    style = stroke
+                )
+            }
+            is Outline.Generic -> {
+                drawOutline(
+                    outline = outline,
+                    brush = brush,
+                    style = if (isFocused) focusedFallbackStroke else normalFallbackStroke
+                )
+            }
+        }
+    }
+}
+
+/**
+ * 统一空间交互表面修饰符（零 `Modifier.composed`、零静息协程）：
+ * - Hover 平滑轻上浮（1.032x）+ 绘制期顶光柔白镜面焦点边（可选绘制期柔光高光）；
  * - Press 干脆回弹；
  * - 默认克制顶光发丝边，无噪杂线框。
  */
@@ -407,24 +831,26 @@ fun Modifier.spatialHoverSurface(
     liftDp: Dp = 5.dp,
     selected: Boolean = false,
     enabled: Boolean = true,
-    onClick: (() -> Unit)? = null
-): Modifier = composed {
-    val hovered = hoverState.isHovered && enabled
-    val pressed = hoverState.isPressed && enabled
-    val borderBrush = if (hovered || selected) SpatialPalette.FocusRimBrush else SpatialPalette.GlassRimBrush
-    val borderWidth = if (hovered || selected) 1.4.dp else 0.9.dp
-
+    onClick: (() -> Unit)? = null,
+    drawHoverSheen: Boolean = false
+): Modifier {
     var mod = this
         .spatialHoverLift(
-            hovered = hovered,
-            pressed = pressed,
+            hoverState = hoverState,
             liftDp = liftDp,
             hoverScale = targetScale,
             pressedScale = pressedScale,
-            shape = shape
+            shape = shape,
+            enabled = enabled
         )
         .clip(shape)
-        .border(width = borderWidth, brush = borderBrush, shape = shape)
+        .spatialHoverBorderAndSheen(
+            hoverState = hoverState,
+            shape = shape,
+            selected = selected,
+            enabled = enabled,
+            drawSheen = drawHoverSheen
+        )
         .hoverable(interactionSource = hoverState.interactionSource, enabled = enabled)
 
     if (onClick != null) {
@@ -435,13 +861,13 @@ fun Modifier.spatialHoverSurface(
             onClick = onClick
         )
     }
-    mod
+    return mod
 }
 
 /**
  * Apple visionOS 烟熏黑曜石空间磨砂玻璃主面板容器：
  * - 支持传入可选 [ambientBackdropUrl]，通过 `72 × 40` 低像素解码 + `SoftAmbientBlurTransformation`
- *   一次性离线预模糊缓存 + GPU 双线性上采样渲染 Infuse/visionOS 级克制流光底色（零 `Modifier.blur` 开销），
+ *   一次性离线预模糊缓存 + GPU 双线性上采样渲染克制空间流光底色（零 `Modifier.blur` 开销），
  *   再叠加沉静烟熏磨砂玻璃与顶部镜面高光折光边。
  */
 @Composable
@@ -994,7 +1420,7 @@ private val DV_REGEX = Regex("""(?<![A-Z0-9])(DV|DOVI|DOLBY[.\s_-]?VISION)(?![A-
 private val HDR_REGEX = Regex("""(?<![A-Z0-9])(HDR10\+|HDR10|HDR|HLG)(?![A-Z0-9])""")
 
 /**
- * Apple TV+ / Infuse 8 风格克制技术微标：
+ * 克制空间技术微标：
  * 烟熏暗磨砂胶囊 + 极细白边 + 纯白清晰字体。
  */
 @Composable

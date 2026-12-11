@@ -256,7 +256,7 @@ class EmbyRepositoryTest {
                         {
                           "Id": "src-strm-1",
                           "Protocol": "Http",
-                          "Path": "https://cdn.115.com/direct/Kyoto_VR180_SBS.mp4?sign=abc123",
+                          "Path": "https://cdn.example.com/direct/Kyoto_VR180_SBS.mp4?sign=abc123",
                           "RequiredHttpHeaders": { "Referer": "https://cloud.example.com/" },
                           "MediaStreams": [
                             {
@@ -319,7 +319,7 @@ class EmbyRepositoryTest {
 
         val spec = repo.resolvePlayback(item).getOrThrow()
 
-        assertEquals("https://cdn.115.com/direct/Kyoto_VR180_SBS.mp4?sign=abc123", spec.streamUrl)
+        assertEquals("https://cdn.example.com/direct/Kyoto_VR180_SBS.mp4?sign=abc123", spec.streamUrl)
         assertEquals("sess-vr-123", spec.playSessionId)
         assertEquals("src-strm-1", spec.mediaSourceId)
         assertEquals(120_000L, spec.startPositionMs)
@@ -1543,5 +1543,65 @@ class EmbyRepositoryTest {
         val subUrl = spec.externalSubtitles[0].url.orEmpty()
         assertFalse("根路径回退后字幕地址不应包含 /emby 前缀: $subUrl", subUrl.contains("/emby/"))
         assertTrue(subUrl.contains("api_key=tok%2Bkey%26z%3D9"))
+    }
+
+    @Test
+    fun `getEpisodes requests IsMissing=false and filters out missing or virtual episodes`() = runTest {
+        mockServer.enqueue(
+            MockResponse()
+                .setResponseCode(200)
+                .setBody(
+                    """
+                    {
+                      "Items": [
+                        {
+                          "Id": "ep-real-1",
+                          "Name": "第一集",
+                          "Type": "Episode",
+                          "SeriesId": "ser-1",
+                          "SeasonId": "sea-1",
+                          "ParentIndexNumber": 1,
+                          "IndexNumber": 1,
+                          "LocationType": "FileSystem",
+                          "IsMissing": false
+                        },
+                        {
+                          "Id": "ep-missing-2",
+                          "Name": "远端不存在的缺失集",
+                          "Type": "Episode",
+                          "SeriesId": "ser-1",
+                          "SeasonId": "sea-1",
+                          "ParentIndexNumber": 1,
+                          "IndexNumber": 2,
+                          "LocationType": "Virtual",
+                          "IsMissing": true
+                        },
+                        {
+                          "Id": "ep-virtual-3",
+                          "Name": "虚拟占位集",
+                          "Type": "Episode",
+                          "SeriesId": "ser-1",
+                          "SeasonId": "sea-1",
+                          "ParentIndexNumber": 1,
+                          "IndexNumber": 3,
+                          "LocationType": "Virtual",
+                          "IsMissing": false
+                        }
+                      ],
+                      "TotalRecordCount": 3
+                    }
+                    """.trimIndent()
+                )
+        )
+
+        val repo = EmbyRepository(baseServerConfig(), okHttpClient, logger)
+        val episodes = repo.getEpisodes("ser-1", "sea-1").getOrThrow()
+        assertEquals(listOf("ep-real-1"), episodes.map { it.id })
+
+        val req = mockServer.takeRequest()
+        assertTrue(
+            "getEpisodes 必须携带 IsMissing=false 参数，实际=${req.path}",
+            req.path.orEmpty().contains("IsMissing=false")
+        )
     }
 }

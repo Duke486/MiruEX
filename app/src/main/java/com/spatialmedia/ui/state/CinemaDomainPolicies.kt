@@ -222,7 +222,7 @@ object PlaybackQueuePolicy {
 }
 
 /**
- * Infuse 风格 WebDAV 自动扫库判定策略（纯 Kotlin 逻辑，便于单测验证 TTL 与手动模式免重扫契约）。
+ * WebDAV 自动扫库判定策略（纯 Kotlin 逻辑，便于单测验证 TTL 与手动模式免重扫契约）。
  */
 object WebDavScanDecisionPolicy {
 
@@ -500,7 +500,7 @@ object WebDavPinnedShortcutPolicy {
 }
 
 /**
- * Infuse 8 风格 WebDAV 媒体库本地零延迟分类、3D/VR 识别与类型标签筛选策略（纯 Kotlin 便于 JVM 单测）。
+ * WebDAV 媒体库本地零延迟分类、3D/VR 识别与类型标签筛选策略（纯 Kotlin 便于 JVM 单测）。
  */
 object WebDavLibraryFilterPolicy {
 

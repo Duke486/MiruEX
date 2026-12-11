@@ -17,11 +17,11 @@
   - 修复拖动进度/停止播放取消请求时误驱逐 302 直连缓存的问题；强化跨源重定向同源校验（补齐协议 `scheme` 校验，防止 HTTPS → HTTP 降级泄露鉴权头）。
 - **WebDAV / Emby / 刮削与状态并发修复**
   - 修复 `WebDavClient` Digest `stale=true` 潜在死循环与含 Emoji/增补字符路径的百分号解码损坏；修复整盘 `"/"` 刷新跳过子目录的问题。
-  - 修复 `InfuseFilenameParser` 文件名正则回溯风险（ReDoS）与连字符片名（如 `Spider-Man`）被截断的问题；修复 `AiMetadataFallbackClient` 非法地址配置导致整批刮削中断的问题。
+  - 修复文件名解析器正则回溯风险（ReDoS）与连字符片名（如 `Spider-Man`）被截断的问题；修复 `AiMetadataFallbackClient` 非法地址配置导致整批刮削中断的问题。
   - 为 `EmbyApiClient` 开启 `coerceInputValues = true` 兼容显式 `null` 字段，并在起播与字幕解析中同步适配根路径反代与 URL 参数编码。
   - 修复 `PlayerHudPanel` 拖动进度条期间切换状态导致进度永久冻结的问题；修复 `antiDriftScrollGuard` 悬停重启协程、`CinemaViewModel` 并发起播/切集/跨线程 Repo 池竞态与 `CancellationException` 误吞问题。
 - **安全、隐私锁与语音搜索加固**
-  - 加固 `LanConfigServer`：移除通配 CORS 并增加跨站请求与一次性会话 Token 校验、捕获浏览器空闲预连接超时防炸服、保存配置时严格保留 `isLocked` 隐私锁状态并采用原子写入。
+  - 加固 `LanConfigServer`：移除通配 CORS 并增加跨站请求与一次性会话 Token 校验、捕获浏览器空闲预连接超时防止服务异常退出、保存配置时严格保留 `isLocked` 隐私锁状态并采用原子写入。
   - 补齐 `CinemaViewModel` 各设置/扫库/删服入口的隐私锁门禁；强化 `EncryptedConfigStore` 在 Keystore 瞬时异常下防止覆写清空原有配置；补盲 `LogRedactor` JSON/Token 凭据脱敏并在 Release 禁用 Logcat 调试打印。
   - 修复豆包语音搜索 `AudioRecord` 跨线程并发释放竞态、Fallback 旧 WebSocket 误杀新会话及 GZIP 解压上限防护。
 
@@ -71,7 +71,7 @@
   - 零射线死区紧凑悬浮播控栏 + 独立抽屉，支持摇杆 ±10 秒快进退、1% 精细音量调节、播放队列与剧集自动连播下一集。
 - **Emby + WebDAV + 302 STRM 全链路直连**
   - 完整 Emby 客户端：首页「继续观看 / 我的媒体库 / 各库最新」、大库无限分页、库内多视图、随机播放、剧集三视图选集、播放进度双向同步。
-  - Infuse 级 WebDAV 媒体库：支持目录收藏与「整盘设为媒体库」、独立「固定捷径（免扫库免刮削）」、双扩展名 `.strm` 识别与跨源 302/307 安全跳转（自动剥离跨域鉴权头防 CDN 403、HTTP Basic/Digest 401 自动协商、403/410 直链过期自动重取续播）。
+  - 标准目录规范 WebDAV 媒体库：支持目录收藏与「整盘设为媒体库」、独立「固定捷径（免扫库免刮削）」、双扩展名 `.strm` 识别与跨源 302/307 安全跳转（自动剥离跨域鉴权头防 CDN 403、HTTP Basic/Digest 401 自动协商、403/410 直链过期自动重取续播）。
   - 三级智能刮削：严格优先本地 `.nfo` / 封面，缺失项按需并发查 TMDB 并永久缓存封面，疑难片名可选接自定义 AI 模型批量兜底与手动 TMDB ID 纠偏。
 - **中文语音搜索与零泄露安全架构**
   - 集成火山引擎豆包大模型流式语音搜索，支持 Quest 端麦克风实时中文转写搜片。
